@@ -1,0 +1,529 @@
+import AppKit
+import SwiftUI
+import TubeGuideDomain
+import TubeGuideMacGuideGrid
+import TubeGuideMacHoverHUD
+import TubeGuideMacThemesSettings
+import TubeGuideMacWebPlayer
+import TubeGuideSharedUI
+
+@MainActor
+final class TubeGuideAppDelegate: NSObject, NSApplicationDelegate {
+    var onWillTerminate: (@MainActor () -> Void)?
+
+    func applicationWillTerminate(_ notification: Notification) {
+        onWillTerminate?()
+    }
+}
+
+@main
+struct TubeGuideMacApp: App {
+    @NSApplicationDelegateAdaptor(TubeGuideAppDelegate.self) private var appDelegate
+    private let container = AppContainer()
+
+    var body: some Scene {
+        Window("TubeGuide", id: "main") {
+            TubeGuideRootView(container: container, appDelegate: appDelegate)
+                .preferredColorScheme(.dark)
+                .frame(
+                    minWidth: BroadcastTheme.minWindowWidth,
+                    idealWidth: BroadcastTheme.defaultWindowWidth,
+                    minHeight: BroadcastTheme.minWindowHeight,
+                    idealHeight: BroadcastTheme.defaultWindowHeight
+                )
+        }
+        .defaultSize(
+            width: BroadcastTheme.defaultWindowWidth,
+            height: BroadcastTheme.defaultWindowHeight
+        )
+    }
+}
+
+struct TubeGuideRootView: View {
+    let container: AppContainer
+    let appDelegate: TubeGuideAppDelegate
+
+    var body: some View {
+        @Bindable var bindableContainer = container
+
+        VStack(spacing: 0) {
+            if let warning = container.databaseErrorMessage {
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(BroadcastTheme.premiumGold)
+                    Text(warning)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(BroadcastTheme.textPrimary)
+                        .lineLimit(2)
+                    Spacer()
+                    if !container.isUsingEphemeralFallbackDB {
+                        Button("Dismiss") {
+                            container.databaseErrorMessage = nil
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(BroadcastTheme.liveRed.opacity(0.22))
+                .overlay(alignment: .bottom) {
+                    Rectangle()
+                        .fill(BroadcastTheme.liveRed.opacity(0.6))
+                        .frame(height: 1)
+                }
+            }
+
+            ZStack {
+                if container.startupAuthStep != .ready {
+                    GoogleStartupLoginView(container: container)
+                } else if container.guideViewModel.isFullScreen {
+                    FullScreenPlayerView(
+                        guideViewModel: container.guideViewModel,
+                        controller: container.hoverHUDController,
+                        onTogglePlayPause: {
+                            container.playerDispatcher.send(.togglePlay)
+                        },
+                        onSetVolume: { volume in
+                            container.setPlayerVolume(volume)
+                        },
+                        onToggleMute: {
+                            container.togglePlayerMute()
+                        },
+                        onSeek: { seconds in
+                            container.playerDispatcher.send(.seek(seconds))
+                        },
+                        onSkipVideo: {
+                            Task {
+                                await container.guideViewModel.skipCurrentVideo()
+                                if container.guideViewModel.errorMessage == nil {
+                                    container.markLocalScheduleMutationAndPublishSnapshot()
+                                }
+                            }
+                        },
+                        onSkipVideoWithScope: { scope in
+                            Task {
+                                await container.guideViewModel.skipCurrentVideo(scope: scope)
+                                if container.guideViewModel.errorMessage == nil {
+                                    container.markLocalScheduleMutationAndPublishSnapshot()
+                                }
+                            }
+                        },
+                        onDismissVideo: {
+                            Task {
+                                await container.guideViewModel.dismissCurrentVideo()
+                                if container.guideViewModel.errorMessage == nil {
+                                    container.markLocalScheduleMutationAndPublishSnapshot()
+                                }
+                            }
+                        },
+                        onHideCreatorFromTheme: {
+                            Task {
+                                await container.guideViewModel.hideCurrentCreatorFromTheme()
+                                if container.guideViewModel.errorMessage == nil {
+                                    container.markLocalScheduleMutationAndPublishSnapshot()
+                                }
+                            }
+                        },
+                        onBlockChannelGlobally: {
+                            Task {
+                                await container.guideViewModel.blockCurrentChannelGlobally()
+                                if container.guideViewModel.errorMessage == nil {
+                                    container.markLocalScheduleMutationAndPublishSnapshot()
+                                }
+                            }
+                        },
+                        onCycleAudioNorm: {
+                            Task {
+                                await container.guideViewModel.cycleAudioNormalizationMode()
+                                container.playerDispatcher.send(.setAudioMode(container.guideViewModel.activeAudioMode))
+                            }
+                        },
+                        onRestartFromBeginning: {
+                            container.guideViewModel.restartCurrentVideoFromBeginning()
+                            container.playerDispatcher.send(.restartFromBeginning)
+                        },
+                        onMarkAsWatched: {
+                            Task {
+                                await container.guideViewModel.markCurrentVideoAsWatched()
+                                if container.guideViewModel.errorMessage == nil {
+                                    await container.watchHistoryViewModel.load()
+                                    container.markLocalScheduleMutationAndPublishSnapshot()
+                                }
+                            }
+                        },
+                        onToggleFullScreen: {
+                            container.preserveLivePlaybackTimestampIfActive()
+                            container.guideViewModel.isFullScreen = false
+                        },
+                        onConfirmSponsorSkip: { _ in
+                            if let decision = container.playerDispatcher.confirmPromptedSponsorSkip() {
+                                container.handleSponsorDecision(decision)
+                            }
+                        },
+                        onSelectTheme: { theme in
+                            Task {
+                                await container.guideViewModel.selectTheme(theme.themeId)
+                                container.hoverHUDController.showChannelSurfBanner(for: theme)
+                            }
+                        },
+                        playerSurface: {
+                            embeddedWebPlayer
+                        }
+                    )
+                } else {
+                    MainWindowChromeView(
+                        guideViewModel: container.guideViewModel,
+                        selectedDestination: $bindableContainer.selectedDestination,
+                        isPremiumSignedIn: container.isPremiumSignedIn,
+                        accountEmail: container.accountEmail,
+                        syncStatus: container.syncStatus,
+                        syncActivitySubtitle: container.syncActivityTracker.footerSubtitle,
+                        onToggleFullScreen: {
+                            container.preserveLivePlaybackTimestampIfActive()
+                            container.guideViewModel.isFullScreen = true
+                        },
+                        onRebuildGuide: {
+                            Task { await container.handleRebuildGuideAction() }
+                        },
+                        onSelectSearchSlot: { slot in
+                            Task { await container.guideViewModel.selectSlot(slot) }
+                        },
+                        onSelectActiveTheme: { theme in
+                            container.selectedDestination = .liveGuide
+                            Task { await container.guideViewModel.selectTheme(theme.themeId) }
+                        },
+                        onAccountBadgeTap: {
+                            container.selectedDestination = .settings
+                            container.settingsViewModel.selectedTab = .accountSync
+                        },
+                        onSyncStatusTap: {
+                            container.isPresentingSyncActivity = true
+                        },
+                        liveGuide: {
+                            LiveGuideSplitDeckView(
+                                guideViewModel: container.guideViewModel,
+                                onSeek: { seconds in
+                                    container.playerDispatcher.send(.seek(seconds))
+                                },
+                                onToggleAudioNormalization: {
+                                    Task {
+                                        await container.guideViewModel.cycleAudioNormalizationMode()
+                                        container.playerDispatcher.send(.setAudioMode(container.guideViewModel.activeAudioMode))
+                                    }
+                                },
+                                onSlotAction: { action, slot in
+                                    container.handleSlotContextAction(action, slot: slot)
+                                },
+                                onOpenSetup: {
+                                    if container.isOAuthSignedIn {
+                                        Task {
+                                            do {
+                                                try await container.syncSubscriptionsAndBuildGuide()
+                                            } catch {
+                                                container.selectedDestination = .settings
+                                                container.settingsViewModel.selectedTab = .accountSync
+                                                container.settingsViewModel.errorMessage = error.localizedDescription
+                                            }
+                                        }
+                                    } else {
+                                        container.selectedDestination = .settings
+                                        container.settingsViewModel.selectedTab = .accountSync
+                                    }
+                                },
+                                playerSurface: {
+                                    splitDeckPlayerWithOverlay
+                                }
+                            )
+                        },
+                        themes: {
+                            ThemesAndChannelsView(
+                                viewModel: container.themeEditorViewModel,
+                                onSuggestThemes: {
+                                    container.presentRecommendedThemes()
+                                }
+                            )
+                        },
+                        stats: {
+                            SponsorBlockStatsView(viewModel: container.sponsorBlockStatsViewModel)
+                        },
+                        history: {
+                            WatchHistoryView(
+                                viewModel: container.watchHistoryViewModel,
+                                onSuggestThemes: {
+                                    container.presentRecommendedThemes()
+                                }
+                            )
+                        },
+                        settings: {
+                            SettingsRootView(
+                                viewModel: container.settingsViewModel,
+                                sessionStore: container.sessionStore,
+                                historySyncService: container.historySyncService,
+                                accountContext: container.makeSettingsAccountContext()
+                            )
+                        },
+                        airPlayBadge: {
+                            AirPlayRoutePickerView()
+                                .frame(width: 22, height: 18)
+                        }
+                    )
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .onAppear {
+            let capturedContainer = container
+            appDelegate.onWillTerminate = { [weak capturedContainer] in
+                capturedContainer?.shutdown()
+            }
+            container.ensureActiveOnAppear()
+        }
+        .task {
+            await container.bootstrap()
+        }
+        .sheet(isPresented: $bindableContainer.isPresentingRecommendedThemes) {
+            RecommendedThemesSheetView(
+                viewModel: container.recommendedThemesViewModel,
+                autoAnalyzeOnAppear: false
+            )
+        }
+        .sheet(isPresented: $bindableContainer.isPresentingSyncActivity) {
+            SyncActivitySheetView(
+                tracker: container.syncActivityTracker,
+                cachedVideoCount: container.settingsViewModel.cachedVideoCount,
+                cachedChannelCount: container.settingsViewModel.cachedChannelCount,
+                quotaStatus: container.settingsViewModel.quotaStatus,
+                cloudSyncStatus: container.syncStatus,
+                cloudBackendName: container.cloudSyncBackendName,
+                isOAuthSignedIn: container.isOAuthSignedIn,
+                onRunGuideSync: {
+                    Task {
+                        if container.isOAuthSignedIn {
+                            _ = try? await container.syncSubscriptionsAndBuildGuide(forceSubscriptionSync: false)
+                        } else {
+                            await container.handleRebuildGuideAction()
+                        }
+                    }
+                },
+                onRunICloudSync: {
+                    Task { _ = try? await container.runICloudSyncNow() }
+                },
+                onOpenAccountSettings: {
+                    container.selectedDestination = .settings
+                    container.settingsViewModel.selectedTab = .accountSync
+                }
+            )
+        }
+    }
+
+    private var splitDeckPlayerWithOverlay: some View {
+        ZStack {
+            embeddedWebPlayer
+
+            if container.guideViewModel.activeSlot != nil {
+                PlayerHoverHUDOverlay(
+                    guideViewModel: container.guideViewModel,
+                    controller: container.hoverHUDController,
+                    tracksPointerHover: true,
+                    onTogglePlayPause: {
+                        container.playerDispatcher.send(.togglePlay)
+                    },
+                    onSetVolume: { volume in
+                        container.setPlayerVolume(volume)
+                    },
+                    onToggleMute: {
+                        container.togglePlayerMute()
+                    },
+                    onSkipVideo: {
+                        Task {
+                            await container.guideViewModel.skipCurrentVideo()
+                            if container.guideViewModel.errorMessage == nil {
+                                container.markLocalScheduleMutationAndPublishSnapshot()
+                            }
+                        }
+                    },
+                    onSkipVideoWithScope: { scope in
+                        Task {
+                            await container.guideViewModel.skipCurrentVideo(scope: scope)
+                            if container.guideViewModel.errorMessage == nil {
+                                container.markLocalScheduleMutationAndPublishSnapshot()
+                            }
+                        }
+                    },
+                    onDismissVideo: {
+                        Task {
+                            await container.guideViewModel.dismissCurrentVideo()
+                            if container.guideViewModel.errorMessage == nil {
+                                container.markLocalScheduleMutationAndPublishSnapshot()
+                            }
+                        }
+                    },
+                    onHideCreatorFromTheme: {
+                        Task {
+                            await container.guideViewModel.hideCurrentCreatorFromTheme()
+                            if container.guideViewModel.errorMessage == nil {
+                                container.markLocalScheduleMutationAndPublishSnapshot()
+                            }
+                        }
+                    },
+                    onBlockChannelGlobally: {
+                        Task {
+                            await container.guideViewModel.blockCurrentChannelGlobally()
+                            if container.guideViewModel.errorMessage == nil {
+                                container.markLocalScheduleMutationAndPublishSnapshot()
+                            }
+                        }
+                    },
+                    onCycleAudioNorm: {
+                        Task {
+                            await container.guideViewModel.cycleAudioNormalizationMode()
+                            container.playerDispatcher.send(.setAudioMode(container.guideViewModel.activeAudioMode))
+                        }
+                    },
+                    onRestartFromBeginning: {
+                        container.guideViewModel.restartCurrentVideoFromBeginning()
+                        container.playerDispatcher.send(.restartFromBeginning)
+                    },
+                    onMarkAsWatched: {
+                        Task {
+                            await container.guideViewModel.markCurrentVideoAsWatched()
+                            if container.guideViewModel.errorMessage == nil {
+                                await container.watchHistoryViewModel.load()
+                                container.markLocalScheduleMutationAndPublishSnapshot()
+                            }
+                        }
+                    },
+                    onToggleFullScreen: {
+                        container.preserveLivePlaybackTimestampIfActive()
+                        container.guideViewModel.isFullScreen = true
+                    },
+                    onConfirmSponsorSkip: { _ in
+                        if let decision = container.playerDispatcher.confirmPromptedSponsorSkip() {
+                            container.handleSponsorDecision(decision)
+                        }
+                    }
+                )
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if let undoAction = container.guideViewModel.activeUndoAction {
+                UndoToastBanner(
+                    action: undoAction,
+                    onUndo: {
+                        Task {
+                            await container.guideViewModel.undoLastCurationAction()
+                            if container.guideViewModel.errorMessage == nil {
+                                container.markLocalScheduleMutationAndPublishSnapshot()
+                            }
+                        }
+                    },
+                    onDismiss: {
+                        container.guideViewModel.activeUndoAction = nil
+                    },
+                    onExpired: {
+                        container.guideViewModel.clearExpiredUndoAction()
+                    }
+                )
+                .padding(.bottom, container.hoverHUDController.isHUDVisible ? 52 : 12)
+            }
+        }
+    }
+
+    private func effectiveStartSeconds(for activeSlot: EnrichedEPGSlot) -> Double {
+        let videoId = activeSlot.video.videoId
+        if let saved = container.guideViewModel.startedProgressByVideoId[videoId],
+           saved.isFinite,
+           saved > 0 {
+            return saved
+        }
+        let requested = container.guideViewModel.requestedStartSeconds
+        return (requested.isFinite && requested > 0) ? requested : 0
+    }
+
+    @ViewBuilder
+    private var embeddedWebPlayer: some View {
+        if let activeSlot = container.guideViewModel.activeSlot {
+            YouTubeWebPlayerView(
+                videoId: activeSlot.video.videoId,
+                startSeconds: effectiveStartSeconds(for: activeSlot),
+                playbackRequestId: container.guideViewModel.playbackRequestId,
+                jumpToLiveEdgeIfLive: container.guideViewModel.preferLiveEdgeOnStart,
+                quality: container.guideViewModel.settings.defaultQuality,
+                audioMode: container.guideViewModel.activeAudioMode,
+                volume: container.guideViewModel.playerVolume,
+                isMuted: container.guideViewModel.isPlayerMuted,
+                sponsorSegments: activeSlot.segments,
+                curationSettings: container.guideViewModel.settings,
+                dispatcher: container.playerDispatcher,
+                sessionStore: container.sessionStore,
+                audioDSPProvider: container.audioDSPProvider,
+                onTelemetry: { telemetry in
+                    Task { await container.guideViewModel.handleTelemetry(telemetry) }
+                },
+                onSponsorDecision: { decision in
+                    container.handleSponsorDecision(decision)
+                },
+                onVideoEnded: {
+                    Task { await container.guideViewModel.handleVideoEnded() }
+                },
+                onError: { message in
+                    container.guideViewModel.errorMessage = "Playback error: \(message)"
+                }
+            )
+        } else {
+            let hasAnyScheduledSlots = container.guideViewModel.slotsByTheme.values.contains { !$0.isEmpty }
+            ZStack {
+                Color.black
+                VStack(spacing: 10) {
+                    Image(systemName: hasAnyScheduledSlots ? "play.tv" : "tv")
+                        .font(.system(size: 32, weight: .medium))
+                        .foregroundStyle(hasAnyScheduledSlots ? BroadcastTheme.accentBlue : BroadcastTheme.textMuted)
+                    Text(hasAnyScheduledSlots ? "Select a Channel to Tune In" : "Ready to Populate Your Live Guide")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(BroadcastTheme.textPrimary)
+                    Text(hasAnyScheduledSlots
+                         ? "Untuned channels scroll past without marking videos watched. Click any channel or program below to start watching."
+                         : "Sign in with Google OAuth to sync your subscriptions and cache videos locally into your starter channels.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(BroadcastTheme.textSecondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 360)
+
+                    HStack(spacing: 10) {
+                        if !hasAnyScheduledSlots {
+                            Button(container.isOAuthSignedIn ? "Sync Subscriptions & Build Guide" : "Sign In with Google") {
+                                if container.isOAuthSignedIn {
+                                    Task {
+                                        do {
+                                            try await container.syncSubscriptionsAndBuildGuide(forceSubscriptionSync: false)
+                                        } catch {
+                                            container.selectedDestination = .settings
+                                            container.settingsViewModel.selectedTab = .accountSync
+                                            container.settingsViewModel.errorMessage = error.localizedDescription
+                                        }
+                                    }
+                                } else {
+                                    container.selectedDestination = .settings
+                                    container.settingsViewModel.selectedTab = .accountSync
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(BroadcastTheme.accentBlue)
+                        }
+
+                        Button {
+                            container.presentRecommendedThemes()
+                        } label: {
+                            Label("Suggest Themes from History", systemImage: "wand.and.stars")
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    .padding(.top, 4)
+                }
+                .padding()
+            }
+        }
+    }
+}

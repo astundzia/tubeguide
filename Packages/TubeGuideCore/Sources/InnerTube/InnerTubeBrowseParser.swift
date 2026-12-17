@@ -1,0 +1,591 @@
+import Foundation
+import TubeGuideDomain
+
+// MARK: - Parsed Browse Page Models
+
+/// Parsed single page returned by quota-free InnerTube `/browse` (`FEhistory`).
+public struct InnerTubeHistoryPage: Sendable, Equatable {
+    public var entries: [WatchHistoryEntry]
+    public var continuationToken: String?
+
+    public init(entries: [WatchHistoryEntry], continuationToken: String? = nil) {
+        self.entries = entries
+        self.continuationToken = continuationToken
+    }
+}
+
+/// Parsed single page returned by quota-free InnerTube `/browse` (`FEsubscriptions`).
+public struct InnerTubeSubscriptionsPage: Sendable, Equatable {
+    public var channels: [Channel]
+    public var continuationToken: String?
+
+    public init(channels: [Channel], continuationToken: String? = nil) {
+        self.channels = channels
+        self.continuationToken = continuationToken
+    }
+}
+
+// MARK: - Pure InnerTube Browse Parser
+
+/// Stateless parser extracting watch-history items (`FEhistory`), subscribed channels (`FEsubscriptions`),
+/// and pagination `continuationCommand.token` values from YouTube InnerTube `/browse` JSON payloads.
+public struct InnerTubeBrowseParser: Sendable {
+    public init() {}
+
+    public func parseHistoryPage(data: Data, syncedAt: Int) throws -> InnerTubeHistoryPage {
+        try Self.parseHistoryPage(data: data, syncedAt: syncedAt)
+    }
+
+    public func parseSubscriptionsPage(data: Data) throws -> InnerTubeSubscriptionsPage {
+        try Self.parseSubscriptionsPage(data: data)
+    }
+
+    public static func parseHistoryPage(data: Data, syncedAt: Int) throws -> InnerTubeHistoryPage {
+        let root = try decodeRootObject(from: data, context: "FEhistory")
+        var collected: [WatchHistoryEntry] = []
+
+        for node in browseContentRoots(from: root) {
+            traverseHistoryNode(node, syncedAt: syncedAt, into: &collected)
+        }
+
+        let entries = deduplicateHistoryEntries(collected)
+        let continuationToken = extractContinuationToken(from: root)
+        return InnerTubeHistoryPage(entries: entries, continuationToken: continuationToken)
+    }
+
+    public static func parseSubscriptionsPage(data: Data) throws -> InnerTubeSubscriptionsPage {
+        let root = try decodeRootObject(from: data, context: "FEsubscriptions")
+        var collected: [Channel] = []
+
+        for node in browseContentRoots(from: root) {
+            traverseSubscriptionsNode(node, into: &collected)
+        }
+
+        let channels = deduplicateChannels(collected)
+        let continuationToken = extractContinuationToken(from: root)
+        return InnerTubeSubscriptionsPage(channels: channels, continuationToken: continuationToken)
+    }
+
+    // MARK: - Shared Validation & Duration Helpers
+
+    /// Validates that a YouTube video ID is non-empty, <= 64 bytes, and uses `[A-Za-z0-9_-]`.
+    public static func isValidVideoID(_ candidate: String) -> Bool {
+        guard !candidate.isEmpty, candidate.utf8.count <= 64 else {
+            return false
+        }
+        return hasOnlyIdentifierBytes(candidate)
+    }
+
+    /// Validates that a YouTube channel ID starts with `UC`, is <= 64 bytes, and uses `[A-Za-z0-9_-]`.
+    public static func isValidChannelID(_ candidate: String) -> Bool {
+        guard candidate.hasPrefix("UC"), candidate.utf8.count >= 3, candidate.utf8.count <= 64 else {
+            return false
+        }
+        return hasOnlyIdentifierBytes(candidate)
+    }
+
+    /// Parses a YouTube display timestamp (`MM:SS` or `HH:MM:SS`) into total seconds with overflow safety.
+    public static func parseDurationSeconds(from rawText: String) -> Int? {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let parts = trimmed.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 2 || parts.count == 3 else { return nil }
+
+        var numericParts: [Int] = []
+        numericParts.reserveCapacity(parts.count)
+        for part in parts {
+            guard !part.isEmpty,
+                  part.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }),
+                  let value = Int(part)
+            else {
+                return nil
+            }
+            numericParts.append(value)
+        }
+
+        if numericParts.count == 2 {
+            let (minutes, seconds) = (numericParts[0], numericParts[1])
+            guard seconds < 60 else { return nil }
+            let (mSec, ov1) = minutes.multipliedReportingOverflow(by: 60)
+            guard !ov1 else { return nil }
+            let (total, ov2) = mSec.addingReportingOverflow(seconds)
+            return ov2 ? nil : total
+        } else {
+            let (hours, minutes, seconds) = (numericParts[0], numericParts[1], numericParts[2])
+            guard minutes < 60, seconds < 60 else { return nil }
+            let (hSec, ov1) = hours.multipliedReportingOverflow(by: 3600)
+            guard !ov1 else { return nil }
+            let (mSec, ov2) = minutes.multipliedReportingOverflow(by: 60)
+            guard !ov2 else { return nil }
+            let (hm, ov3) = hSec.addingReportingOverflow(mSec)
+            guard !ov3 else { return nil }
+            let (total, ov4) = hm.addingReportingOverflow(seconds)
+            return ov4 ? nil : total
+        }
+    }
+
+    internal static func deduplicateHistoryEntries(_ entries: [WatchHistoryEntry]) -> [WatchHistoryEntry] {
+        var indexByVideoId: [String: Int] = [:]
+        var deduped: [WatchHistoryEntry] = []
+        deduped.reserveCapacity(entries.count)
+
+        for entry in entries {
+            if let existingIndex = indexByVideoId[entry.videoId] {
+                let current = deduped[existingIndex]
+                if entry.percentWatched > current.percentWatched
+                    || (entry.percentWatched == current.percentWatched && entry.progressSec > current.progressSec)
+                {
+                    deduped[existingIndex] = entry
+                }
+            } else {
+                indexByVideoId[entry.videoId] = deduped.count
+                deduped.append(entry)
+            }
+        }
+        return deduped
+    }
+
+    internal static func deduplicateChannels(_ channels: [Channel]) -> [Channel] {
+        var indexByChannelId: [String: Int] = [:]
+        var deduped: [Channel] = []
+        deduped.reserveCapacity(channels.count)
+
+        for channel in channels {
+            if let existingIndex = indexByChannelId[channel.channelId] {
+                var merged = deduped[existingIndex]
+                if merged.title == merged.channelId, channel.title != channel.channelId {
+                    merged.title = channel.title
+                }
+                if merged.handle == nil {
+                    merged.handle = channel.handle
+                }
+                if merged.thumbnailURL == nil {
+                    merged.thumbnailURL = channel.thumbnailURL
+                }
+                merged.isSubscribed = true
+                deduped[existingIndex] = merged
+            } else {
+                indexByChannelId[channel.channelId] = deduped.count
+                deduped.append(channel)
+            }
+        }
+        return deduped
+    }
+}
+
+// MARK: - Continuation & Generic Tree Helpers
+
+private extension InnerTubeBrowseParser {
+    static func decodeRootObject(from data: Data, context: String) throws -> [String: Any] {
+        guard !data.isEmpty else {
+            throw DomainError.decodingError("Empty InnerTube \(context) response payload.")
+        }
+        let parsed: Any
+        do {
+            parsed = try JSONSerialization.jsonObject(with: data)
+        } catch {
+            throw DomainError.decodingError("Failed to parse InnerTube \(context) JSON: \(error.localizedDescription)")
+        }
+        guard let root = parsed as? [String: Any] else {
+            throw DomainError.decodingError("InnerTube \(context) JSON root must be an object.")
+        }
+        return root
+    }
+
+    static func browseContentRoots(from root: [String: Any]) -> [Any] {
+        let candidateKeys = ["contents", "onResponseReceivedActions", "onResponseReceivedEndpoints", "items"]
+        let roots = candidateKeys.compactMap { root[$0] }
+        return roots.isEmpty ? [root] : roots
+    }
+
+    static func findFirst<Value>(
+        in node: Any?,
+        excludingKey: String? = nil,
+        match: ([String: Any]) -> Value?
+    ) -> Value? {
+        guard let node else { return nil }
+        if let array = node as? [Any] {
+            for element in array {
+                if let found = findFirst(in: element, excludingKey: excludingKey, match: match) {
+                    return found
+                }
+            }
+            return nil
+        }
+        guard let dict = node as? [String: Any] else { return nil }
+        if let matched = match(dict) {
+            return matched
+        }
+        for key in dict.keys.sorted() where key != excludingKey {
+            if let found = findFirst(in: dict[key], excludingKey: excludingKey, match: match) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    static func extractContinuationToken(from root: [String: Any]) -> String? {
+        let roots = browseContentRoots(from: root)
+
+        // Priority 1: Explicit `continuationItemRenderer` wrapping `continuationCommand.token`.
+        for node in roots {
+            if let token = findFirst(in: node, match: { dict -> String? in
+                guard let renderer = dict["continuationItemRenderer"] as? [String: Any] else { return nil }
+                return findFirst(in: renderer, excludingKey: "reloadContinuationData") { inner in
+                    guard let command = inner["continuationCommand"] as? [String: Any] else { return nil }
+                    return nonEmptyTrimmed(command["token"] as? String)
+                }
+            }) {
+                return token
+            }
+        }
+        // Priority 2: Direct `continuationCommand.token` (ignoring reload continuations).
+        for node in roots {
+            if let token = findFirst(in: node, excludingKey: "reloadContinuationData", match: { dict -> String? in
+                guard let command = dict["continuationCommand"] as? [String: Any] else { return nil }
+                return nonEmptyTrimmed(command["token"] as? String)
+            }) {
+                return token
+            }
+        }
+        // Priority 3: Legacy mobile `nextContinuationData.continuation`.
+        for node in roots {
+            if let token = findFirst(in: node, match: { dict -> String? in
+                guard let nextData = dict["nextContinuationData"] as? [String: Any] else { return nil }
+                return nonEmptyTrimmed(nextData["continuation"] as? String)
+            }) {
+                return token
+            }
+        }
+        return nil
+    }
+}
+
+// MARK: - FEhistory & FEsubscriptions Renderers
+
+private extension InnerTubeBrowseParser {
+    static func traverseHistoryNode(_ node: Any, syncedAt: Int, into results: inout [WatchHistoryEntry]) {
+        if let array = node as? [Any] {
+            for element in array {
+                traverseHistoryNode(element, syncedAt: syncedAt, into: &results)
+            }
+            return
+        }
+        guard let dict = node as? [String: Any] else { return }
+
+        var handledKeys: Set<String> = []
+        for key in ["videoRenderer", "compactVideoRenderer"] {
+            if let renderer = dict[key] as? [String: Any] {
+                handledKeys.insert(key)
+                if let entry = parseStandardVideoRenderer(renderer, syncedAt: syncedAt) {
+                    results.append(entry)
+                }
+            }
+        }
+        if let lockup = dict["lockupViewModel"] as? [String: Any] {
+            handledKeys.insert("lockupViewModel")
+            if let entry = parseLockupViewModel(lockup, syncedAt: syncedAt) {
+                results.append(entry)
+            }
+        }
+
+        for key in dict.keys.sorted() where !handledKeys.contains(key) {
+            if let child = dict[key] {
+                traverseHistoryNode(child, syncedAt: syncedAt, into: &results)
+            }
+        }
+    }
+
+    static func parseStandardVideoRenderer(_ renderer: [String: Any], syncedAt: Int) -> WatchHistoryEntry? {
+        guard let videoId = renderer["videoId"] as? String, isValidVideoID(videoId) else {
+            return nil
+        }
+
+        let percentWatched = extractResumePercent(fromOverlays: renderer["thumbnailOverlays"]) ?? 100
+        let durationSec = extractDurationSeconds(fromRenderer: renderer)
+        let progressSec = computeProgressSeconds(totalSeconds: durationSec, percentWatched: percentWatched)
+
+        return WatchHistoryEntry(
+            videoId: videoId,
+            watchedAt: syncedAt,
+            progressSec: progressSec,
+            percentWatched: percentWatched,
+            allowReplay: false,
+            source: .ytHistorySync
+        )
+    }
+
+    static func parseLockupViewModel(_ lockup: [String: Any], syncedAt: Int) -> WatchHistoryEntry? {
+        if let contentType = lockup["contentType"] as? String {
+            let upper = contentType.uppercased()
+            guard upper.contains("VIDEO") || upper.contains("CLIP") else {
+                return nil
+            }
+        }
+
+        guard let videoId = extractLockupVideoID(from: lockup), isValidVideoID(videoId) else {
+            return nil
+        }
+
+        let percentWatched = extractResumePercent(fromOverlays: lockup["thumbnailOverlays"])
+            ?? findFirst(in: lockup["contentImage"]) { dict -> Int? in
+                if let bar = dict["thumbnailOverlayProgressBarViewModel"] as? [String: Any] {
+                    return extractClampedPercent(bar["startPercent"])
+                }
+                if let resume = dict["thumbnailOverlayResumePlaybackRenderer"] as? [String: Any] {
+                    return extractClampedPercent(resume["percentDurationWatched"])
+                }
+                return nil
+            }
+            ?? 100
+
+        let durationSec = extractDurationSeconds(fromRenderer: lockup)
+            ?? findFirst(in: lockup["contentImage"]) { dict -> Int? in
+                if let badge = dict["thumbnailBadgeViewModel"] as? [String: Any],
+                   let text = extractText(from: badge["text"])
+                {
+                    return parseDurationSeconds(from: text)
+                }
+                if let status = dict["thumbnailOverlayTimeStatusRenderer"] as? [String: Any],
+                   let text = extractText(from: status["text"])
+                {
+                    return parseDurationSeconds(from: text)
+                }
+                return nil
+            }
+
+        let progressSec = computeProgressSeconds(totalSeconds: durationSec, percentWatched: percentWatched)
+        return WatchHistoryEntry(
+            videoId: videoId,
+            watchedAt: syncedAt,
+            progressSec: progressSec,
+            percentWatched: percentWatched,
+            allowReplay: false,
+            source: .ytHistorySync
+        )
+    }
+
+    static func extractLockupVideoID(from lockup: [String: Any]) -> String? {
+        if let direct = lockup["videoId"] as? String, isValidVideoID(direct) {
+            return direct
+        }
+        if let contentId = lockup["contentId"] as? String, isValidVideoID(contentId) {
+            return contentId
+        }
+        if let rendererContext = lockup["rendererContext"] as? [String: Any],
+           let commandContext = rendererContext["commandContext"] as? [String: Any],
+           let onTap = commandContext["onTap"] as? [String: Any],
+           let command = onTap["innertubeCommand"] as? [String: Any],
+           let watchEndpoint = command["watchEndpoint"] as? [String: Any],
+           let endpointVideoId = watchEndpoint["videoId"] as? String,
+           isValidVideoID(endpointVideoId)
+        {
+            return endpointVideoId
+        }
+        return nil
+    }
+
+    static func traverseSubscriptionsNode(_ node: Any, into results: inout [Channel]) {
+        if let array = node as? [Any] {
+            for element in array {
+                traverseSubscriptionsNode(element, into: &results)
+            }
+            return
+        }
+        guard let dict = node as? [String: Any] else { return }
+
+        var handledKeys: Set<String> = []
+        for key in ["channelRenderer", "gridChannelRenderer"] {
+            if let renderer = dict[key] as? [String: Any] {
+                handledKeys.insert(key)
+                if let channel = parseChannelRenderer(renderer) {
+                    results.append(channel)
+                }
+            }
+        }
+        if let guideEntry = dict["guideEntryRenderer"] as? [String: Any] {
+            handledKeys.insert("guideEntryRenderer")
+            if let channel = parseGuideEntryRenderer(guideEntry) {
+                results.append(channel)
+            }
+        }
+
+        for key in dict.keys.sorted() where !handledKeys.contains(key) {
+            if let child = dict[key] {
+                traverseSubscriptionsNode(child, into: &results)
+            }
+        }
+    }
+
+    static func parseChannelRenderer(_ renderer: [String: Any]) -> Channel? {
+        let browseEndpoint = (renderer["navigationEndpoint"] as? [String: Any])?["browseEndpoint"] as? [String: Any]
+        let candidateId = nonEmptyTrimmed(renderer["channelId"] as? String)
+            ?? nonEmptyTrimmed(browseEndpoint?["browseId"] as? String)
+        guard let channelId = candidateId, isValidChannelID(channelId) else {
+            return nil
+        }
+
+        return Channel(
+            channelId: channelId,
+            title: extractText(from: renderer["title"]) ?? channelId,
+            handle: extractHandle(from: browseEndpoint?["canonicalBaseUrl"] as? String),
+            thumbnailURL: extractBestThumbnailURL(from: renderer["thumbnail"]),
+            isSubscribed: true
+        )
+    }
+
+    static func parseGuideEntryRenderer(_ renderer: [String: Any]) -> Channel? {
+        let browseEndpoint = (renderer["navigationEndpoint"] as? [String: Any])?["browseEndpoint"] as? [String: Any]
+        guard let browseId = nonEmptyTrimmed(browseEndpoint?["browseId"] as? String),
+              isValidChannelID(browseId)
+        else {
+            return nil
+        }
+
+        let title = extractText(from: renderer["formattedTitle"])
+            ?? extractText(from: renderer["title"])
+            ?? browseId
+
+        return Channel(
+            channelId: browseId,
+            title: title,
+            handle: extractHandle(from: browseEndpoint?["canonicalBaseUrl"] as? String),
+            thumbnailURL: extractBestThumbnailURL(from: renderer["thumbnail"]),
+            isSubscribed: true
+        )
+    }
+}
+
+// MARK: - Primitive Extraction Helpers
+
+private extension InnerTubeBrowseParser {
+    static func extractResumePercent(fromOverlays overlaysAny: Any?) -> Int? {
+        guard let overlays = overlaysAny as? [[String: Any]] else { return nil }
+        for overlay in overlays {
+            if let resume = overlay["thumbnailOverlayResumePlaybackRenderer"] as? [String: Any],
+               let percent = extractClampedPercent(resume["percentDurationWatched"])
+            {
+                return percent
+            }
+        }
+        return nil
+    }
+
+    static func extractDurationSeconds(fromRenderer renderer: [String: Any]) -> Int? {
+        if let lengthText = extractText(from: renderer["lengthText"]),
+           let parsed = parseDurationSeconds(from: lengthText)
+        {
+            return parsed
+        }
+        if let overlays = renderer["thumbnailOverlays"] as? [[String: Any]] {
+            for overlay in overlays {
+                if let timeStatus = overlay["thumbnailOverlayTimeStatusRenderer"] as? [String: Any],
+                   let text = extractText(from: timeStatus["text"]),
+                   let parsed = parseDurationSeconds(from: text)
+                {
+                    return parsed
+                }
+            }
+        }
+        return nil
+    }
+
+    static func extractText(from value: Any?) -> String? {
+        if let string = value as? String {
+            return nonEmptyTrimmed(string)
+        }
+        guard let dict = value as? [String: Any] else { return nil }
+        if let simple = nonEmptyTrimmed(dict["simpleText"] as? String) {
+            return simple
+        }
+        if let content = nonEmptyTrimmed(dict["content"] as? String) {
+            return content
+        }
+        if let runs = dict["runs"] as? [[String: Any]] {
+            let combined = runs.compactMap { $0["text"] as? String }.joined()
+            return nonEmptyTrimmed(combined)
+        }
+        return nil
+    }
+
+    static func extractHandle(from canonicalBaseURL: String?) -> String? {
+        guard let trimmed = nonEmptyTrimmed(canonicalBaseURL) else { return nil }
+        if trimmed.hasPrefix("/@") {
+            let handle = String(trimmed.dropFirst())
+            return handle.count > 1 ? handle : nil
+        }
+        if trimmed.hasPrefix("@") {
+            return trimmed.count > 1 ? trimmed : nil
+        }
+        return nil
+    }
+
+    static func extractBestThumbnailURL(from thumbnailValue: Any?) -> String? {
+        guard let dict = thumbnailValue as? [String: Any],
+              let thumbnails = dict["thumbnails"] as? [[String: Any]],
+              !thumbnails.isEmpty
+        else {
+            return nil
+        }
+
+        var bestURL: String?
+        var bestWidth = -1
+        for item in thumbnails {
+            guard let rawURL = nonEmptyTrimmed(item["url"] as? String) else { continue }
+            let normalized = rawURL.hasPrefix("//") ? "https:\(rawURL)" : rawURL
+            let width = (item["width"] as? NSNumber)?.intValue ?? 0
+            if bestURL == nil || width >= bestWidth {
+                bestURL = normalized
+                bestWidth = width
+            }
+        }
+        return bestURL
+    }
+
+    static func extractClampedPercent(_ value: Any?) -> Int? {
+        if let number = value as? NSNumber {
+            if CFGetTypeID(number) == CFBooleanGetTypeID() {
+                return nil
+            }
+            let doubleValue = number.doubleValue
+            guard doubleValue.isFinite else { return nil }
+            if doubleValue <= 0 { return 0 }
+            if doubleValue >= 100 { return 100 }
+            return Int(doubleValue)
+        }
+        if let string = value as? String,
+           let parsed = Int(string.trimmingCharacters(in: .whitespacesAndNewlines))
+        {
+            return min(100, max(0, parsed))
+        }
+        return nil
+    }
+
+    static func computeProgressSeconds(totalSeconds: Int?, percentWatched: Int) -> Int {
+        guard let totalSeconds, totalSeconds > 0 else { return 0 }
+        return Int(Double(totalSeconds) * Double(percentWatched) / 100.0)
+    }
+
+    static func hasOnlyIdentifierBytes(_ string: String) -> Bool {
+        for byte in string.utf8 {
+            let isDigit = byte >= 0x30 && byte <= 0x39
+            let isUpper = byte >= 0x41 && byte <= 0x5A
+            let isLower = byte >= 0x61 && byte <= 0x7A
+            let isSymbol = byte == 0x2D || byte == 0x5F
+            if !(isDigit || isUpper || isLower || isSymbol) {
+                return false
+            }
+        }
+        return true
+    }
+
+    static func nonEmptyTrimmed(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty
+        else {
+            return nil
+        }
+        return trimmed
+    }
+}

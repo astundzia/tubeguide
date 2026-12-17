@@ -1,0 +1,2165 @@
+import AppKit
+import Foundation
+import Observation
+import TubeGuideAudioDSP
+import TubeGuideAuth
+import TubeGuideCloudSync
+import TubeGuideDomain
+import TubeGuideIngestionAPI
+import TubeGuideIngestionRSS
+import TubeGuideMacGuideGrid
+import TubeGuideMacHistorySync
+import TubeGuideMacHoverHUD
+import TubeGuideMacThemesSettings
+import TubeGuideMacWebPlayer
+import TubeGuidePersistence
+import TubeGuideRemoteAPI
+import TubeGuideScheduler
+import TubeGuideSharedUI
+import TubeGuideSponsorBlock
+import TubeGuideTelemetry
+
+/// Composition root wiring all TubeGuideCore services, startup Google login gate, and macOS SwiftUI ViewModels.
+@MainActor
+@Observable
+final class AppContainer {
+    let store: SQLiteDatabaseStore
+    let sponsorBlockClient: SponsorBlockClient
+    let credentialStore: AdaptiveCredentialStore
+    let oauthConfigStore: OAuthClientConfigurationStore
+    let authService: MacAuthService
+    let rssPoller: RSSFeedPoller
+    let audioDSPProvider: WebAudioDSPProvider
+    let apiClient: YouTubeDataAPIClient
+    let scheduler: EPGScheduler
+    let cloudTransport: AdaptiveCloudSyncTransport
+    let cloudSyncService: CloudSyncService
+    let guideSnapshotCoordinator: GuideSnapshotCoordinator
+    let takeoutImporter: GoogleTakeoutImporter
+    let historySyncService: BackgroundHistorySyncService
+    let sessionStore: WebPlayerSessionStore
+    let playerDispatcher: WebPlayerCommandDispatcher
+    let remoteAPIConfigStore: RemoteAPIConfigurationStore
+    let remoteAPIServer: RemoteAPIServer
+
+    let guideViewModel: GuideViewModel
+    let settingsViewModel: SettingsViewModel
+    let themeEditorViewModel: ThemeEditorViewModel
+    let sponsorBlockStatsViewModel: SponsorBlockStatsViewModel
+    let watchHistoryViewModel: WatchHistoryViewModel
+    let recommendedThemesViewModel: RecommendedThemesViewModel
+    let syncActivityTracker: SyncActivityTracker
+    let hoverHUDController: HoverHUDController
+
+    var startupAuthStep: StartupAuthStep = .checkingSession
+    var selectedDestination: AppDestination = .liveGuide
+    var isPresentingRecommendedThemes: Bool = false
+    var isPresentingSyncActivity: Bool = false
+    var mediaSessionHealth: MediaSessionHealth = MediaSessionHealth()
+    var isPremiumSignedIn: Bool = false
+    var isOAuthSignedIn: Bool = false
+    var isOAuthSignInInProgress: Bool = false
+    var configuredOAuthClientID: String?
+    var oauthConfigSource: OAuthClientConfigSource = .unconfigured
+    var accountEmail: String?
+    var syncStatus: CloudSyncStatus = CloudSyncStatus()
+    var cloudSyncBackendName: String = "Checking iCloud…"
+    var availableCloudBackup: CloudBackupSummary?
+    var isSyncingICloud: Bool = false
+    var didRestoreFromICloudInOnboarding: Bool = false
+    var historySyncStatus: HistorySyncStatus = HistorySyncStatus()
+    var hasUndoableSponsorSkip: Bool = false
+    var isUsingEphemeralFallbackDB: Bool = false
+    var databaseErrorMessage: String?
+    var remoteAPIConfig: RemoteAPIConfiguration
+    var isRemoteAPIRunning: Bool = false
+    var remoteAPIErrorMessage: String?
+
+    var hasConfiguredOAuthClient: Bool {
+        guard let configuredOAuthClientID else { return false }
+        return !configuredOAuthClientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    @ObservationIgnored private var keyMonitor: Any?
+    @ObservationIgnored private var bootstrapPhase2Task: Task<Void, Never>?
+    @ObservationIgnored private var historySyncStartTask: Task<Void, Never>?
+    @ObservationIgnored private var initialICloudSyncTask: Task<Void, Never>?
+    @ObservationIgnored private var rssPollTask: Task<Void, Never>?
+    @ObservationIgnored private var sponsorPrefetchTask: Task<Void, Never>?
+    @ObservationIgnored private var checkedSponsorBlockVideoIds: Set<String> = []
+    @ObservationIgnored private var numericCommitTask: Task<Void, Never>?
+    @ObservationIgnored private var activeOAuthTask: Task<OAuthTokenSet, Error>?
+    @ObservationIgnored private var activeOAuthToken: UUID?
+    @ObservationIgnored private var pendingICloudTail: Task<Void, Never>?
+    @ObservationIgnored private var latestLocalScheduleMutationAt: Int = 0
+    @ObservationIgnored private var didBootstrap: Bool = false
+    @ObservationIgnored private var didStartBackgroundWorkers: Bool = false
+    @ObservationIgnored private var didUserAdvanceOnboarding: Bool = false
+    @ObservationIgnored private var isShutDown: Bool = false
+    private static let cachedMediaSessionReadyKey = "last_known_media_session_ready"
+
+    init() {
+        let database: SQLiteDatabaseStore
+        var fallbackActive = false
+        var dbError: String?
+        do {
+            let opened = try SQLiteDatabaseStore.openWithCorruptionRecovery(
+                url: SQLiteDatabaseStore.defaultDatabaseURL()
+            )
+            database = opened.store
+            if let recovery = opened.recovery {
+                dbError = "Recovered from a damaged local database (backup saved to \(recovery.quarantinedURL.lastPathComponent)). You can restore your themes and history from iCloud in Settings."
+            }
+        } catch {
+            fallbackActive = true
+            dbError = "Could not open local TubeGuide database (\(error.localizedDescription)). Running in temporary in-memory mode — local edits will not persist and iCloud push is paused to protect your cloud backup."
+            do {
+                database = try SQLiteDatabaseStore(inMemory: true)
+            } catch let inMemoryError {
+                fatalError("TubeGuide could not initialize SQLite fallback store: \(inMemoryError.localizedDescription)")
+            }
+        }
+        self.store = database
+        self.isUsingEphemeralFallbackDB = fallbackActive
+        self.databaseErrorMessage = dbError
+
+        let sponsorBlock = SponsorBlockClient()
+        self.sponsorBlockClient = sponsorBlock
+
+        let credentials = AdaptiveCredentialStore()
+        self.credentialStore = credentials
+
+        let configStore = OAuthClientConfigurationStore(credentialStore: credentials)
+        self.oauthConfigStore = configStore
+
+        let resolved = configStore.resolveConfiguration()
+        self.configuredOAuthClientID = resolved.configuration.clientId.isEmpty ? nil : resolved.configuration.clientId
+        self.oauthConfigSource = resolved.source
+
+        let auth = MacAuthService(
+            configuration: resolved.configuration,
+            credentialStore: credentials
+        )
+        self.authService = auth
+
+        self.rssPoller = RSSFeedPoller()
+        self.audioDSPProvider = WebAudioDSPProvider()
+        let api = YouTubeDataAPIClient(auth: auth, store: database)
+        self.apiClient = api
+        // Keep schedule packing 100% local SQLite + CPU (< 15ms) so app launch and guide rebuilds
+        // are instantaneous; SponsorBlock segments prefetch concurrently in the background.
+        let epgScheduler = EPGScheduler(
+            store: database,
+            segmentProvider: sponsorBlock,
+            prefetchSponsorBlockOnSchedule: false
+        )
+        self.scheduler = epgScheduler
+        let adaptiveTransport = AdaptiveCloudSyncTransport()
+        self.cloudTransport = adaptiveTransport
+        let cloudSync = CloudSyncService(
+            store: database,
+            transport: adaptiveTransport
+        )
+        self.cloudSyncService = cloudSync
+        self.guideSnapshotCoordinator = GuideSnapshotCoordinator(
+            store: database,
+            transport: adaptiveTransport
+        )
+        let takeout = GoogleTakeoutImporter(store: database)
+        self.takeoutImporter = takeout
+        let historySync = BackgroundHistorySyncService(
+            store: database,
+            pageLoader: OffscreenWKWebViewHistoryLoader()
+        )
+        self.historySyncService = historySync
+        self.sessionStore = .shared
+        self.playerDispatcher = WebPlayerCommandDispatcher()
+        let apiConfigStore = RemoteAPIConfigurationStore()
+        self.remoteAPIConfigStore = apiConfigStore
+        self.remoteAPIServer = RemoteAPIServer()
+        self.remoteAPIConfig = apiConfigStore.loadOrCreateDefault()
+
+        let guideVM = GuideViewModel(
+            store: database,
+            scheduler: epgScheduler,
+            autoTuneOnLoad: false,
+            freezeUntunedTimelines: true
+        )
+        if UserDefaults.standard.object(forKey: Self.playerVolumeDefaultsKey) != nil {
+            guideVM.setPlayerVolume(UserDefaults.standard.double(forKey: Self.playerVolumeDefaultsKey))
+        }
+        if UserDefaults.standard.bool(forKey: Self.playerMutedDefaultsKey) {
+            guideVM.setPlayerMuted(true)
+        }
+        self.guideViewModel = guideVM
+        let settingsVM = SettingsViewModel(
+            store: database,
+            scheduler: epgScheduler,
+            cloudSync: cloudSync,
+            takeoutImporter: takeout
+        )
+        self.settingsViewModel = settingsVM
+        let themeEditorVM = ThemeEditorViewModel(store: database, scheduler: epgScheduler)
+        self.themeEditorViewModel = themeEditorVM
+        self.sponsorBlockStatsViewModel = SponsorBlockStatsViewModel(store: database)
+        let watchHistoryVM = WatchHistoryViewModel(store: database)
+        self.watchHistoryViewModel = watchHistoryVM
+        self.recommendedThemesViewModel = RecommendedThemesViewModel(
+            store: database,
+            scheduler: epgScheduler,
+            onPrepareMetadata: {
+                _ = try? await historySync.syncWatchHistoryNow()
+                if await auth.isSignedIn() {
+                    let history = (try? await database.fetchAllWatchHistory()) ?? []
+                    let recentIds = history
+                        .sorted { $0.watchedAt > $1.watchedAt }
+                        .prefix(100)
+                        .map(\.videoId)
+                    if !recentIds.isEmpty {
+                        _ = try? await api.enrichUncachedVideos(videoIds: recentIds)
+                    }
+                }
+            },
+            onThemesAdded: { _ in
+                await guideVM.loadGuide(ensureSchedule: false)
+                await themeEditorVM.load()
+                await settingsVM.load(preserveFeedback: true)
+                await watchHistoryVM.load()
+            }
+        )
+        self.syncActivityTracker = SyncActivityTracker()
+        self.hoverHUDController = HoverHUDController()
+
+        settingsVM.onDidSaveSettings = { [weak self] in
+            guard let self else { return }
+            await self.guideViewModel.loadGuide(ensureSchedule: false)
+        }
+        themeEditorVM.onDidMutateThemes = { [weak self] in
+            guard let self else { return }
+            await self.guideViewModel.loadGuide(ensureSchedule: false)
+            await self.settingsViewModel.load(preserveFeedback: true)
+            self.markLocalScheduleMutationAndPublishSnapshot()
+        }
+    }
+
+    func ensureActiveOnAppear() {
+        isShutDown = false
+        installKeyboardMonitor()
+        if didBootstrap && startupAuthStep == .ready {
+            startBackgroundWorkers()
+        }
+        if didBootstrap && remoteAPIConfig.isEnabled && !isRemoteAPIRunning {
+            Task { await startOrReloadRemoteAPIServer() }
+        }
+    }
+
+    func bootstrap() async {
+        isShutDown = false
+        if didBootstrap {
+            ensureActiveOnAppear()
+            return
+        }
+        didBootstrap = true
+
+        if let dbError = databaseErrorMessage {
+            guideViewModel.errorMessage = dbError
+            settingsViewModel.errorMessage = dbError
+            syncActivityTracker.appendLog(stage: "Database", message: dbError, isError: true)
+        }
+
+        if remoteAPIConfig.isEnabled {
+            Task { await startOrReloadRemoteAPIServer() }
+        }
+
+        // PHASE 1 — Instant local launch (< 50ms): zero WebKit IPC, zero network, zero Keychain prompts.
+        if let tokens = try? await authService.currentTokens() {
+            isOAuthSignedIn = true
+            accountEmail = tokens.accountEmail
+        }
+        // If local credential store doesn't have the OAuth Client ID yet (e.g. migrating off
+        // legacy ad-hoc Keychain or setting up a second Mac), auto-hydrate from iCloud Drive.
+        if !hasConfiguredOAuthClient,
+           let syncedOAuth = await cloudTransport.loadOAuthClientConfiguration(),
+           !syncedOAuth.clientId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let restoredConfig = OAuthClientConfiguration(
+                clientId: syncedOAuth.clientId,
+                clientSecret: syncedOAuth.clientSecret
+            )
+            try? await authService.saveAndApplyConfiguration(
+                restoredConfig,
+                configurationStore: oauthConfigStore
+            )
+            let resolved = oauthConfigStore.resolveConfiguration()
+            configuredOAuthClientID = resolved.configuration.clientId.isEmpty ? nil : resolved.configuration.clientId
+            oauthConfigSource = resolved.source
+        }
+        let didSkipOAuth = await loadDidSkipOAuthPreference()
+        let hadCachedMediaSession = await loadCachedMediaSessionReady()
+
+        if hadCachedMediaSession && !didUserAdvanceOnboarding {
+            isPremiumSignedIn = true
+            let fastSnapshot = StartupAuthSnapshot(
+                hasMediaSession: true,
+                hasPremiumMediaCookies: true,
+                hasOAuthTokens: isOAuthSignedIn,
+                hasConfiguredOAuthClient: hasConfiguredOAuthClient,
+                didSkipOAuthForNow: didSkipOAuth
+            )
+            startupAuthStep = StartupAuthGate.resolveStep(for: fastSnapshot, requiresMediaSession: true)
+        }
+
+        // Seed starter themes only if persistent DB is completely empty (never seed into ephemeral fallback DB,
+        // so an emergency in-memory store cannot push fresh defaults over real iCloud data).
+        if !isUsingEphemeralFallbackDB {
+            _ = try? await StarterThemesCatalog.seedIfEmpty(
+                in: store,
+                now: Int(Date().timeIntervalSince1970)
+            )
+        }
+
+        // Hydrate the cached Live Guide immediately from local SQLite so all channels render on Frame 1.
+        await guideViewModel.loadGuide(ensureSchedule: false)
+        installKeyboardMonitor()
+
+        // PHASE 2 — Background non-blocking hydration (WebKit cookies, rolling schedule top-up,
+        // Settings/ThemeEditor hydration, iCloud diagnostics, concurrent SponsorBlock prefetch).
+        bootstrapPhase2Task?.cancel()
+        bootstrapPhase2Task = Task { [weak self] in
+            guard let self, !Task.isCancelled, !self.isShutDown else { return }
+
+            // Top up the 24-hour rolling horizon purely from local SQLite (~10ms).
+            await self.guideViewModel.loadGuide(ensureSchedule: true)
+            guard !Task.isCancelled, !self.isShutDown else { return }
+
+            // Verify real WebKit media session health and iCloud status asynchronously.
+            await self.refreshAccountAndSyncState()
+            guard !Task.isCancelled, !self.isShutDown else { return }
+
+            // Only update `startupAuthStep` if the user has not already completed or manually navigated onboarding.
+            if !self.didUserAdvanceOnboarding && self.startupAuthStep != .ready {
+                let latestDidSkipOAuth = await self.loadDidSkipOAuthPreference()
+                guard !Task.isCancelled, !self.isShutDown, !self.didUserAdvanceOnboarding else { return }
+                let verifiedSnapshot = StartupAuthSnapshot(
+                    hasMediaSession: self.isPremiumSignedIn,
+                    hasPremiumMediaCookies: self.mediaSessionHealth.hasPremiumSessionCookies,
+                    hasOAuthTokens: self.isOAuthSignedIn,
+                    hasConfiguredOAuthClient: self.hasConfiguredOAuthClient,
+                    didSkipOAuthForNow: latestDidSkipOAuth
+                )
+                let resolvedStep = StartupAuthGate.resolveStep(for: verifiedSnapshot, requiresMediaSession: true)
+                if self.startupAuthStep != resolvedStep {
+                    self.startupAuthStep = resolvedStep
+                }
+            }
+
+            await self.settingsViewModel.load(preserveFeedback: true)
+            guard !Task.isCancelled, !self.isShutDown else { return }
+            await self.themeEditorViewModel.load()
+            guard !Task.isCancelled, !self.isShutDown else { return }
+
+            if self.startupAuthStep == .ready {
+                self.startBackgroundWorkers()
+            }
+        }
+    }
+
+    func shutdown() {
+        isShutDown = true
+        didStartBackgroundWorkers = false
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+            self.keyMonitor = nil
+        }
+        bootstrapPhase2Task?.cancel()
+        bootstrapPhase2Task = nil
+        historySyncStartTask?.cancel()
+        historySyncStartTask = nil
+        initialICloudSyncTask?.cancel()
+        initialICloudSyncTask = nil
+        rssPollTask?.cancel()
+        rssPollTask = nil
+        sponsorPrefetchTask?.cancel()
+        sponsorPrefetchTask = nil
+        numericCommitTask?.cancel()
+        numericCommitTask = nil
+        activeOAuthTask?.cancel()
+        activeOAuthTask = nil
+        let historyService = self.historySyncService
+        let apiServer = self.remoteAPIServer
+        isRemoteAPIRunning = false
+        Task {
+            await historyService.stopPeriodicSync()
+            await apiServer.stop()
+        }
+    }
+
+    // MARK: - Local Remote Control REST API
+
+    func startOrReloadRemoteAPIServer() async {
+        guard !isShutDown else { return }
+        remoteAPIErrorMessage = nil
+        guard remoteAPIConfig.isEnabled else {
+            await remoteAPIServer.stop()
+            isRemoteAPIRunning = false
+            return
+        }
+        do {
+            let handler = AppContainerRemoteAPIHandler(container: self)
+            let port = try await remoteAPIServer.start(
+                configuration: remoteAPIConfig,
+                handler: handler
+            )
+            isRemoteAPIRunning = port > 0
+            remoteAPIErrorMessage = nil
+        } catch {
+            isRemoteAPIRunning = false
+            remoteAPIErrorMessage = error.localizedDescription
+        }
+    }
+
+    func updateRemoteAPIConfiguration(isEnabled: Bool, port: Int, allowLAN: Bool) async {
+        let clampedPort = UInt16(min(65535, max(1024, port)))
+        var updated = remoteAPIConfig
+        updated.isEnabled = isEnabled
+        updated.port = clampedPort
+        updated.allowLAN = allowLAN
+        do {
+            try remoteAPIConfigStore.save(updated)
+            remoteAPIConfig = updated
+            await startOrReloadRemoteAPIServer()
+        } catch {
+            remoteAPIErrorMessage = "Failed to save REST API configuration: \(error.localizedDescription)"
+        }
+    }
+
+    func regenerateRemoteAPIToken() async {
+        do {
+            let updated = try remoteAPIConfigStore.regenerateToken()
+            remoteAPIConfig = updated
+            await remoteAPIServer.updateBearerToken(updated.bearerToken)
+            settingsViewModel.statusMessage = "Generated a new REST API bearer token."
+        } catch {
+            remoteAPIErrorMessage = "Failed to regenerate bearer token: \(error.localizedDescription)"
+        }
+    }
+
+    private func loadCachedMediaSessionReady() async -> Bool {
+        guard let stored = try? await store.fetchSetting(key: Self.cachedMediaSessionReadyKey) else {
+            return false
+        }
+        return stored.valueJSON == "true"
+    }
+
+    private func saveCachedMediaSessionReady(_ ready: Bool) async {
+        try? await store.saveSetting(
+            key: Self.cachedMediaSessionReadyKey,
+            valueJSON: ready ? "true" : "false",
+            updatedAt: Int(Date().timeIntervalSince1970)
+        )
+    }
+
+    // MARK: - Startup Google Login Flow & In-App OAuth Configuration
+
+    func refreshAccountAndSyncState() async {
+        let resolved = oauthConfigStore.resolveConfiguration()
+        configuredOAuthClientID = resolved.configuration.clientId.isEmpty ? nil : resolved.configuration.clientId
+        oauthConfigSource = resolved.source
+        await authService.updateConfiguration(resolved.configuration)
+
+        let health = await sessionStore.checkYouTubeSessionHealth()
+        mediaSessionHealth = health
+        isPremiumSignedIn = health.isSignedIn
+        await saveCachedMediaSessionReady(health.isSignedIn)
+
+        if let tokens = try? await authService.currentTokens() {
+            isOAuthSignedIn = true
+            accountEmail = tokens.accountEmail
+        } else {
+            isOAuthSignedIn = false
+            accountEmail = nil
+        }
+
+        syncStatus = await cloudSyncService.syncStatus()
+        cloudSyncBackendName = await cloudTransport.activeBackendDisplayName()
+        availableCloudBackup = await cloudTransport.inspectBackupSummary()
+        historySyncStatus = await historySyncService.status()
+    }
+
+    /// Backs up the user's Desktop OAuth Client ID configuration to private iCloud Drive (if iCloud Sync is enabled)
+    /// so setting up another Mac can restore it automatically. Access/refresh tokens stay strictly local in Keychain.
+    private func backupOAuthConfigToICloudIfEnabled() async {
+        guard !isUsingEphemeralFallbackDB else { return }
+        let settings = (try? await store.fetchCurationSettings()) ?? CurationSettings()
+        guard settings.cloudKitSyncEnabled else { return }
+        let resolved = oauthConfigStore.resolveConfiguration().configuration
+        guard !resolved.clientId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        try? await cloudTransport.saveOAuthClientConfiguration(
+            CloudSyncedOAuthClient(
+                clientId: resolved.clientId,
+                clientSecret: resolved.clientSecret,
+                updatedAt: Int(Date().timeIntervalSince1970)
+            )
+        )
+    }
+
+    /// Exports this Mac's Google OAuth token set and allowlisted `.youtube.com`/`.google.com`
+    /// WebKit cookies to private iCloud Drive (`auth-sessions/<deviceId>.json`, mode `0600`)
+    /// when both iCloud Sync and Auth Session Sync are enabled.
+    private func backupAuthSessionToICloudIfEnabled() async {
+        guard !isUsingEphemeralFallbackDB else { return }
+        let settings = (try? await store.fetchCurationSettings()) ?? CurationSettings()
+        guard settings.cloudKitSyncEnabled && settings.syncAuthSessionsViaICloud else { return }
+
+        let tokens = try? await authService.currentTokens()
+        let cookies = await sessionStore.exportYouTubeSessionCookies()
+        guard tokens != nil || !cookies.isEmpty else { return }
+
+        try? await cloudTransport.saveAuthSession(
+            oauthTokens: tokens,
+            mediaCookies: cookies,
+            updatedAt: Int(Date().timeIntervalSince1970)
+        )
+    }
+
+    /// Restores Google OAuth tokens and YouTube/Google WebKit cookies from private iCloud Drive
+    /// (`auth-sessions/*.json`) when this Mac is missing either plane (or when `force` is true).
+    @discardableResult
+    private func restoreAuthSessionFromICloudIfNeeded(force: Bool) async -> (restoredOAuth: Bool, restoredCookieCount: Int) {
+        let settings = (try? await store.fetchCurationSettings()) ?? CurationSettings()
+        if !force {
+            guard settings.cloudKitSyncEnabled && settings.syncAuthSessionsViaICloud else {
+                return (false, 0)
+            }
+        }
+        guard let synced = await cloudTransport.loadLatestAuthSession() else {
+            return (false, 0)
+        }
+
+        var restoredOAuth = false
+        if (force || !isOAuthSignedIn), let tokens = synced.oauthTokens {
+            if (try? await authService.saveManualTokens(tokens)) != nil {
+                isOAuthSignedIn = true
+                accountEmail = tokens.accountEmail
+                await saveDidSkipOAuthPreference(false)
+                restoredOAuth = true
+            }
+        }
+
+        var restoredCookieCount = 0
+        if (force || !mediaSessionHealth.hasPremiumSessionCookies), !synced.mediaCookies.isEmpty {
+            restoredCookieCount = await sessionStore.importYouTubeSessionCookies(synced.mediaCookies)
+            let refreshedHealth = await sessionStore.checkYouTubeSessionHealth()
+            mediaSessionHealth = refreshedHealth
+            isPremiumSignedIn = refreshedHealth.isSignedIn
+            await saveCachedMediaSessionReady(refreshedHealth.isSignedIn)
+        }
+
+        return (restoredOAuth, restoredCookieCount)
+    }
+
+    /// Removes all synced `auth-sessions/*.json` files from private iCloud Drive.
+    func clearCloudAuthSessions() async throws {
+        try await runSerializedICloudOperation {
+            try await self.cloudTransport.deleteAllAuthSessions()
+            self.availableCloudBackup = await self.cloudTransport.inspectBackupSummary()
+            self.syncActivityTracker.appendLog(
+                stage: "iCloud Sync",
+                message: "Cleared synced Google & YouTube sign-in sessions from iCloud Drive."
+            )
+        }
+    }
+
+    /// Strictly serializes all iCloud sync, restore, and Guide Snapshot operations in FIFO order
+    /// so onboarding restore, background periodic sync, and post-mutation publishes never race.
+    private func runSerializedICloudOperation<T: Sendable>(
+        _ operation: @escaping @MainActor () async throws -> T
+    ) async throws -> T {
+        let previous = pendingICloudTail
+        let task = Task<T, Error> { @MainActor in
+            _ = await previous?.value
+            return try await operation()
+        }
+        pendingICloudTail = Task { @MainActor in
+            _ = try? await task.value
+        }
+        return try await task.value
+    }
+
+    private func currentPreservingActiveVideo() -> (themeId: String, videoId: String)? {
+        guideViewModel.activeSlot.map { (themeId: $0.slot.themeId, videoId: $0.video.videoId) }
+    }
+
+    /// Marks an explicit local schedule mutation eagerly (preventing any in-flight background
+    /// iCloud sync from applying a stale remote snapshot over this mutation) and queues
+    /// publishing an updated Guide Snapshot to iCloud.
+    func markLocalScheduleMutationAndPublishSnapshot() {
+        guard !isUsingEphemeralFallbackDB else { return }
+        let now = max(Int(Date().timeIntervalSince1970), latestLocalScheduleMutationAt + 1)
+        latestLocalScheduleMutationAt = now
+
+        // Record the persistent watermark immediately (outside the serialized iCloud queue)
+        // so any concurrent sync sees the newer local mutation right away.
+        let coordinator = self.guideSnapshotCoordinator
+        Task {
+            await coordinator.recordLocalScheduleMutation(at: now)
+        }
+
+        Task { [weak self] in
+            guard let self else { return }
+            _ = try? await self.runSerializedICloudOperation {
+                guard !self.isUsingEphemeralFallbackDB else { return }
+                await self.guideSnapshotCoordinator.recordLocalScheduleMutation(at: now)
+                _ = try? await self.guideSnapshotCoordinator.publishCurrentGuideSnapshot(now: now)
+                self.availableCloudBackup = await self.cloudTransport.inspectBackupSummary()
+            }
+        }
+    }
+
+    @discardableResult
+    func runICloudSyncNow() async throws -> CloudSyncStatus {
+        guard !isUsingEphemeralFallbackDB else {
+            throw DomainError.syncError(
+                "iCloud sync is paused while running on the temporary fallback database to protect your cloud data."
+            )
+        }
+        return try await runSerializedICloudOperation {
+            guard !self.isUsingEphemeralFallbackDB else {
+                throw DomainError.syncError(
+                    "iCloud sync is paused while running on the temporary fallback database to protect your cloud data."
+                )
+            }
+            self.isSyncingICloud = true
+            defer { self.isSyncingICloud = false }
+
+            let localMutationWatermarkBeforeSync = self.latestLocalScheduleMutationAt
+            self.syncActivityTracker.appendLog(stage: "iCloud Sync", message: "Starting sync via \(self.cloudSyncBackendName)…")
+            await self.backupOAuthConfigToICloudIfEnabled()
+            // Pull missing Google/YouTube sessions from a peer Mac before publishing our own.
+            let sessionRestored = await self.restoreAuthSessionFromICloudIfNeeded(force: false)
+            await self.backupAuthSessionToICloudIfEnabled()
+            do {
+                let updatedStatus = try await self.cloudSyncService.syncNow()
+                let now = Int(Date().timeIntervalSince1970)
+                var snapshotNote = ""
+                if sessionRestored.restoredOAuth || sessionRestored.restoredCookieCount > 0 {
+                    snapshotNote += " • restored Google/YouTube sign-in"
+                }
+
+                if updatedStatus.accountAvailable && updatedStatus.isEnabled {
+                    let hasNewerLocalMutation = self.latestLocalScheduleMutationAt > localMutationWatermarkBeforeSync
+                    let applyOutcome: GuideSnapshotApplyOutcome
+                    if hasNewerLocalMutation {
+                        applyOutcome = .skipped(.supersededByLocalMutation)
+                    } else {
+                        let preserving = self.currentPreservingActiveVideo()
+                        applyOutcome = (try? await self.guideSnapshotCoordinator.applyLatestRemoteSnapshot(
+                            now: now,
+                            preferRemote: false,
+                            preservingActiveVideo: preserving
+                        )) ?? .skipped(.noRemoteSnapshot)
+                    }
+
+                    if applyOutcome.applied {
+                        snapshotNote = " • applied peer Guide Snapshot (\(applyOutcome.slotsApplied) slots)"
+                    } else if let published = try? await self.guideSnapshotCoordinator.publishCurrentGuideSnapshot(now: now) {
+                        snapshotNote = " • published Guide Snapshot (\(published.slots.count) slots)"
+                    }
+                }
+
+                self.syncStatus = updatedStatus
+                self.cloudSyncBackendName = await self.cloudTransport.activeBackendDisplayName()
+                self.availableCloudBackup = await self.cloudTransport.inspectBackupSummary()
+
+                await self.settingsViewModel.load(preserveFeedback: true)
+                await self.themeEditorViewModel.load()
+                await self.watchHistoryViewModel.load()
+                await self.guideViewModel.loadGuide(ensureSchedule: false)
+
+                if updatedStatus.accountAvailable {
+                    self.syncActivityTracker.appendLog(
+                        stage: "iCloud Sync",
+                        message: "Synced cleanly via \(self.cloudSyncBackendName) (\(self.availableCloudBackup?.compactDescription ?? "up to date"))\(snapshotNote)."
+                    )
+                } else {
+                    self.syncActivityTracker.appendLog(
+                        stage: "iCloud Sync",
+                        message: updatedStatus.lastError ?? "iCloud unavailable on this Mac.",
+                        isError: true
+                    )
+                }
+                return updatedStatus
+            } catch {
+                self.syncActivityTracker.appendLog(stage: "iCloud Sync", message: error.localizedDescription, isError: true)
+                throw error
+            }
+        }
+    }
+
+    /// Restores themes, settings, blocked channels, watch history, Desktop OAuth Client ID,
+    /// and the latest live Guide Snapshot (exact EPG slots + referenced videos/channels/SponsorBlock)
+    /// from iCloud so a 2nd Mac sees the identical TV Guide immediately in 1 click.
+    @discardableResult
+    func restoreFromICloud() async throws -> CloudSyncStatus {
+        try await runSerializedICloudOperation {
+            self.isSyncingICloud = true
+            defer { self.isSyncingICloud = false }
+
+            let status = try await self.cloudSyncService.restoreFromRemote()
+            self.syncStatus = status
+            self.cloudSyncBackendName = await self.cloudTransport.activeBackendDisplayName()
+
+            guard status.accountAvailable else {
+                throw DomainError.syncError(status.lastError ?? "iCloud account is unavailable on this Mac.")
+            }
+
+            // Restore OAuth Client ID configuration if local credential store doesn't have one yet.
+            if !self.hasConfiguredOAuthClient,
+               let syncedOAuth = await self.cloudTransport.loadOAuthClientConfiguration(),
+               !syncedOAuth.clientId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let restoredConfig = OAuthClientConfiguration(
+                    clientId: syncedOAuth.clientId,
+                    clientSecret: syncedOAuth.clientSecret
+                )
+                try await self.authService.saveAndApplyConfiguration(restoredConfig, configurationStore: self.oauthConfigStore)
+                let resolved = self.oauthConfigStore.resolveConfiguration()
+                self.configuredOAuthClientID = resolved.configuration.clientId.isEmpty ? nil : resolved.configuration.clientId
+                self.oauthConfigSource = resolved.source
+            }
+
+            // Restore Google OAuth tokens & YouTube WebKit session cookies if synced in iCloud Drive
+            // so a 2nd Mac enters the Live Guide immediately with zero extra sign-in prompts.
+            let sessionRestore = await self.restoreAuthSessionFromICloudIfNeeded(force: true)
+
+            // Apply the freshest remote Guide Snapshot (exact live EPG lineup + referenced videos,
+            // channels, and SponsorBlock segments) so Mac #2 renders Mac #1's exact TV Guide immediately.
+            let now = Int(Date().timeIntervalSince1970)
+            let snapshotOutcome = try await self.guideSnapshotCoordinator.applyLatestRemoteSnapshot(
+                now: now,
+                preferRemote: true,
+                preservingActiveVideo: self.currentPreservingActiveVideo()
+            )
+
+            self.availableCloudBackup = await self.cloudTransport.inspectBackupSummary()
+            self.didRestoreFromICloudInOnboarding = true
+
+            await self.settingsViewModel.load(preserveFeedback: true)
+            await self.themeEditorViewModel.load()
+            await self.watchHistoryViewModel.load()
+            // Preserve the restored snapshot slots verbatim; only run local schedule top-up if no snapshot applied.
+            await self.guideViewModel.loadGuide(ensureSchedule: !snapshotOutcome.applied)
+
+            if sessionRestore.restoredOAuth || sessionRestore.restoredCookieCount > 0 {
+                self.syncActivityTracker.appendLog(
+                    stage: "iCloud Restore",
+                    message: "Restored Google/YouTube sign-in session (OAuth: \(sessionRestore.restoredOAuth ? "yes" : "unchanged"), \(sessionRestore.restoredCookieCount) YouTube cookies)."
+                )
+            }
+            if snapshotOutcome.applied {
+                self.syncActivityTracker.appendLog(
+                    stage: "iCloud Restore",
+                    message: "Restored \(snapshotOutcome.slotsApplied) live guide slots across \(snapshotOutcome.themesUpdated) themes (\(snapshotOutcome.videosMerged) videos, \(snapshotOutcome.sponsorSegmentsMerged) SponsorBlock segments)."
+                )
+            }
+
+            // Re-evaluate startup gate: if both media session & OAuth tokens are now active,
+            // jump straight into the Live Guide without prompting for Google sign-in.
+            if self.startupAuthStep != .ready {
+                let didSkipOAuth = await self.loadDidSkipOAuthPreference()
+                let restoredSnapshot = StartupAuthSnapshot(
+                    hasMediaSession: self.isPremiumSignedIn,
+                    hasPremiumMediaCookies: self.mediaSessionHealth.hasPremiumSessionCookies,
+                    hasOAuthTokens: self.isOAuthSignedIn,
+                    hasConfiguredOAuthClient: self.hasConfiguredOAuthClient,
+                    didSkipOAuthForNow: didSkipOAuth
+                )
+                let nextStep = StartupAuthGate.resolveStep(for: restoredSnapshot, requiresMediaSession: true)
+                if nextStep == .ready {
+                    self.completeOnboardingAndStartWorkers()
+                } else {
+                    self.startupAuthStep = nextStep
+                }
+            }
+            return status
+        }
+    }
+
+    func refreshMediaSessionForOnboarding(autoAdvance: Bool) async {
+        let health = await sessionStore.checkYouTubeSessionHealth()
+        mediaSessionHealth = health
+        isPremiumSignedIn = health.isSignedIn
+        await saveCachedMediaSessionReady(health.isSignedIn)
+        if health.isSignedIn {
+            await backupAuthSessionToICloudIfEnabled()
+        }
+
+        if autoAdvance && health.hasPremiumSessionCookies && startupAuthStep == .googleMediaSignIn {
+            advanceFromMediaSignIn()
+        }
+    }
+
+    func advanceFromMediaSignIn() {
+        didUserAdvanceOnboarding = true
+        if isOAuthSignedIn {
+            completeOnboardingAndStartWorkers()
+        } else {
+            startupAuthStep = .googleOAuthConnect
+        }
+    }
+
+    func saveOAuthCredentials(clientID: String, clientSecret: String?) async throws {
+        let trimmed = clientID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let config: OAuthClientConfiguration
+        if trimmed.hasPrefix("{") {
+            // Also support pasting raw client_secret_*.json directly into the field.
+            config = try OAuthClientConfigurationStore.parseGoogleClientJSON(Data(trimmed.utf8))
+        } else {
+            config = OAuthClientConfiguration(clientId: trimmed, clientSecret: clientSecret)
+        }
+        try await authService.saveAndApplyConfiguration(config, configurationStore: oauthConfigStore)
+        let resolved = oauthConfigStore.resolveConfiguration()
+        configuredOAuthClientID = resolved.configuration.clientId.isEmpty ? nil : resolved.configuration.clientId
+        oauthConfigSource = resolved.source
+        await backupOAuthConfigToICloudIfEnabled()
+    }
+
+    @discardableResult
+    func importOAuthClientJSON(from url: URL) async throws -> String {
+        let imported = try oauthConfigStore.importGoogleClientJSON(from: url)
+        await authService.updateConfiguration(imported)
+        configuredOAuthClientID = imported.clientId
+        oauthConfigSource = .keychain
+        await backupOAuthConfigToICloudIfEnabled()
+        return imported.clientId
+    }
+
+    func cancelGoogleOAuthSignIn() {
+        activeOAuthTask?.cancel()
+        activeOAuthTask = nil
+        activeOAuthToken = nil
+        isOAuthSignInInProgress = false
+        settingsViewModel.statusMessage = nil
+        settingsViewModel.errorMessage = nil
+    }
+
+    func performGoogleOAuthSignIn() async throws {
+        guard await authService.hasConfiguredClientID() else {
+            throw DomainError.invalidInput(
+                "Enter a Google OAuth Client ID or import your client_secret_*.json file first."
+            )
+        }
+
+        // Cancel any lingering earlier loopback listener before starting a new sign-in attempt.
+        activeOAuthTask?.cancel()
+
+        let attemptToken = UUID()
+        activeOAuthToken = attemptToken
+        isOAuthSignInInProgress = true
+        settingsViewModel.errorMessage = nil
+        settingsViewModel.statusMessage = "Waiting for Google sign-in in your browser… (Click Cancel if you closed the browser)"
+
+        let auth = self.authService
+        let task = Task<OAuthTokenSet, Error> {
+            try await auth.authenticateWithLoopback(timeoutSec: 60) { url in
+                _ = await MainActor.run {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+        }
+        activeOAuthTask = task
+
+        defer {
+            if activeOAuthToken == attemptToken {
+                activeOAuthTask = nil
+                activeOAuthToken = nil
+                isOAuthSignInInProgress = false
+            }
+        }
+
+        let tokens: OAuthTokenSet
+        do {
+            tokens = try await task.value
+        } catch is CancellationError {
+            if activeOAuthToken == attemptToken {
+                settingsViewModel.statusMessage = nil
+            }
+            throw CancellationError()
+        }
+
+        isOAuthSignedIn = true
+        accountEmail = tokens.accountEmail
+        await saveDidSkipOAuthPreference(false)
+        await backupAuthSessionToICloudIfEnabled()
+
+        try await syncSubscriptionsAndBuildGuide()
+
+        if startupAuthStep != .ready {
+            completeOnboardingAndStartWorkers()
+        }
+        selectedDestination = .liveGuide
+    }
+
+    /// Full cache-first ingestion & EPG bootstrap pipeline:
+    /// 1. Sync YouTube subscriptions (reusing local DB if already synced within 24h unless forced)
+    /// 2. Poll public Atom RSS feeds concurrently (`0` API quota, conditional `ETag`/`304`)
+    /// 3. Cache-first batch enrichment (`enrichUncachedVideos`) storing ALL playable videos permanently in SQLite
+    /// 4. Assign subscribed channels to starter themes & optionally fill sparse discovery themes within daily budget
+    /// 5. Rebuild the rolling 24-hour Live Guide EPG purely from locally stored videos
+    func syncSubscriptionsAndBuildGuide(forceSubscriptionSync: Bool = true) async throws {
+        guideViewModel.isLoading = true
+        settingsViewModel.errorMessage = nil
+        syncActivityTracker.beginPipeline(
+            headline: "Syncing YouTube subscriptions & refreshing Live Guide…",
+            steps: [
+                (id: "subs", title: "YouTube Subscriptions"),
+                (id: "rss", title: "Zero-Quota RSS Feeds"),
+                (id: "cache", title: "Local Video Metadata Cache"),
+                (id: "themes", title: "Theme Assignment & Discovery"),
+                (id: "epg", title: "24-Hour Live Guide Schedule")
+            ]
+        )
+        defer { guideViewModel.isLoading = false }
+
+        do {
+            let nowUnix = Int(Date().timeIntervalSince1970)
+            _ = try await StarterThemesCatalog.seedIfEmpty(in: store, now: nowUnix)
+
+            let subscribedChannels: [Channel]
+            let lastSubSync = await loadLastSubscriptionsSyncAt()
+            let shouldSyncSubs = forceSubscriptionSync
+                || lastSubSync == nil
+                || (nowUnix - (lastSubSync ?? 0)) >= 86_400
+
+            if shouldSyncSubs {
+                settingsViewModel.statusMessage = "Syncing YouTube subscriptions…"
+                syncActivityTracker.updateStep(id: "subs", state: .running, detail: "Fetching subscribed channels from YouTube Data API…", progressFraction: 0.3)
+                subscribedChannels = try await apiClient.syncSubscriptions()
+                await saveLastSubscriptionsSyncAt(nowUnix)
+                syncActivityTracker.updateStep(id: "subs", state: .completed, detail: "Synced \(subscribedChannels.count) subscribed channels.")
+            } else {
+                subscribedChannels = try await store.fetchSubscribedChannels()
+                syncActivityTracker.updateStep(id: "subs", state: .completed, detail: "Reused \(subscribedChannels.count) locally stored subscriptions (0 quota).")
+            }
+
+            var newlyEnrichedCount = 0
+            var reusedCachedCount = 0
+
+            if !subscribedChannels.isEmpty {
+                settingsViewModel.statusMessage = "Polling zero-quota RSS feeds for \(subscribedChannels.count) subscriptions…"
+                syncActivityTracker.updateStep(id: "rss", state: .running, detail: "Polling Atom feeds for \(subscribedChannels.count) creators (0 API quota)…", progressFraction: 0.4)
+                let results = await rssPoller.pollChannels(subscribedChannels)
+
+                // Collect stubs per channel for balanced round-robin enrichment across all creators.
+                var stubsByChannel: [[RSSVideoStub]] = []
+                var updatedFeeds = 0
+                var notModifiedFeeds = 0
+                for result in results {
+                    switch result.status {
+                    case .updated(let stubs, let etag, let lastModified):
+                        updatedFeeds += 1
+                        try? await store.updateChannelRSSMetadata(
+                            channelId: result.channelId,
+                            etag: etag,
+                            lastModified: lastModified,
+                            lastPolledAt: result.polledAt
+                        )
+                        if !stubs.isEmpty {
+                            stubsByChannel.append(stubs)
+                        }
+                    case .notModified:
+                        notModifiedFeeds += 1
+                        if let existing = subscribedChannels.first(where: { $0.channelId == result.channelId }) {
+                            try? await store.updateChannelRSSMetadata(
+                                channelId: result.channelId,
+                                etag: existing.rssETag,
+                                lastModified: existing.rssLastModified,
+                                lastPolledAt: result.polledAt
+                            )
+                        }
+                    case .failed:
+                        break
+                    }
+                }
+
+                // Gather up to 500 recent balanced IDs; `enrichUncachedVideos` skips every video already stored in SQLite (0 API calls).
+                var candidateIds: [String] = []
+                var seenIds: Set<String> = []
+                let maxBatchSample = 500
+                var depth = 0
+                while candidateIds.count < maxBatchSample {
+                    var addedAtDepth = false
+                    for channelStubs in stubsByChannel {
+                        if depth < channelStubs.count {
+                            let vid = channelStubs[depth].videoId
+                            if seenIds.insert(vid).inserted {
+                                candidateIds.append(vid)
+                                addedAtDepth = true
+                                if candidateIds.count >= maxBatchSample { break }
+                            }
+                        }
+                    }
+                    if !addedAtDepth { break }
+                    depth += 1
+                }
+                syncActivityTracker.updateStep(
+                    id: "rss",
+                    state: .completed,
+                    detail: "Polled \(subscribedChannels.count) feeds (\(updatedFeeds) updated, \(notModifiedFeeds) cached 304) • \(candidateIds.count) candidate videos."
+                )
+
+                if !candidateIds.isEmpty {
+                    settingsViewModel.statusMessage = "Caching metadata for new videos (reusing locally stored videos)…"
+                    syncActivityTracker.updateStep(id: "cache", state: .running, detail: "Checking \(candidateIds.count) videos against local SQLite cache…", progressFraction: 0.4)
+                    let result = try await apiClient.enrichUncachedVideos(videoIds: candidateIds)
+                    reusedCachedCount = result.cached.count
+                    newlyEnrichedCount = result.newlyFetched.count
+                    syncActivityTracker.updateStep(
+                        id: "cache",
+                        state: .completed,
+                        detail: "\(newlyEnrichedCount) newly stored • \(reusedCachedCount) reused from local cache."
+                    )
+                } else {
+                    syncActivityTracker.updateStep(id: "cache", state: .completed, detail: "All RSS videos already up to date.")
+                }
+            } else {
+                syncActivityTracker.updateStep(id: "rss", state: .completed, detail: "No subscribed channels to poll.")
+                syncActivityTracker.updateStep(id: "cache", state: .completed, detail: "Skipped (no RSS candidates).")
+            }
+
+            syncActivityTracker.updateStep(id: "themes", state: .running, detail: "Assigning subscribed creators to matching themes…", progressFraction: 0.25)
+            let allStoredVideos = try await store.fetchAllVideos()
+            try await StarterThemesCatalog.assignSubscribedChannels(
+                subscribedChannels,
+                videos: allStoredVideos,
+                in: store
+            )
+
+            // When discovery is permitted (`preferSubscribedRatio < 1.0`), populate starter themes that
+            // don't yet have enough locally stored videos (search results are cached 48h in SQLite).
+            let settings = try await store.fetchCurationSettings()
+            var discoveredThemesCount = 0
+            if settings.preferSubscribedRatio < 1.0 {
+                let activeThemes = try await store.fetchActiveThemes()
+                let queryableThemes = activeThemes.filter { !$0.discoveryQueries.isEmpty }
+                for (index, theme) in queryableThemes.enumerated() {
+                    let assignedIds = try await store.fetchChannelIds(forTheme: theme.themeId)
+                    let localCount = allStoredVideos.filter {
+                        assignedIds.contains($0.channelId) || $0.discoveryThemeId == theme.themeId
+                    }.count
+                    if localCount < 8 {
+                        let frac = 0.3 + (0.65 * Double(index + 1) / Double(max(1, queryableThemes.count)))
+                        settingsViewModel.statusMessage = "Discovering & caching videos for \(theme.name)…"
+                        syncActivityTracker.updateStep(
+                            id: "themes",
+                            state: .running,
+                            detail: "Discovering & caching videos for \(theme.name)…",
+                            progressFraction: frac
+                        )
+                        do {
+                            let discovered = try await apiClient.discoverVideos(
+                                forTheme: theme,
+                                preferSubscribedRatio: settings.preferSubscribedRatio
+                            )
+                            if !discovered.isEmpty {
+                                discoveredThemesCount += 1
+                            }
+                        } catch {
+                            syncActivityTracker.appendLog(
+                                stage: "Discovery",
+                                message: "Skipped discovery for \(theme.name): \(error.localizedDescription)",
+                                isError: true
+                            )
+                        }
+                    }
+                }
+            }
+            syncActivityTracker.updateStep(
+                id: "themes",
+                state: .completed,
+                detail: discoveredThemesCount > 0
+                    ? "Assigned channels and cached discovery videos for \(discoveredThemesCount) sparse themes."
+                    : "Assigned channels across active themes from local cache."
+            )
+
+            settingsViewModel.statusMessage = "Updating 24-hour Live Guide schedule from local cache…"
+            syncActivityTracker.updateStep(id: "epg", state: .running, detail: "Packing rolling 24-hour schedule & SponsorBlock durations…", progressFraction: 0.5)
+            let scheduleNow = Int(Date().timeIntervalSince1970)
+            let existingUpcomingSlots = ((try? await store.fetchAllSlots(from: scheduleNow, to: scheduleNow + 86_400)) ?? [])
+                .filter { $0.endTime > scheduleNow }
+            if existingUpcomingSlots.isEmpty {
+                await guideViewModel.rebuildGuide()
+                if let rebuildError = guideViewModel.errorMessage {
+                    throw DomainError.syncError(rebuildError)
+                }
+            } else {
+                // Preserve an already-populated schedule (such as a freshly restored iCloud Guide Snapshot)
+                // while topping up any sparse themes and evicting watched/blocked entries.
+                try await scheduler.ensureRollingSchedule(
+                    now: scheduleNow,
+                    preservingActiveVideo: currentPreservingActiveVideo()
+                )
+                await guideViewModel.loadGuide(ensureSchedule: false)
+            }
+            settingsViewModel.markScheduleRebuilt()
+            await themeEditorViewModel.load()
+            await settingsViewModel.load(preserveFeedback: true)
+            await sponsorBlockStatsViewModel.load()
+
+            let totalStored = (try? await store.fetchAllVideos().count) ?? allStoredVideos.count
+            let activeCount = guideViewModel.themes.count
+            let finalSummary = "Synced \(subscribedChannels.count) subscriptions • \(newlyEnrichedCount) newly stored, \(reusedCachedCount) reused from cache (\(totalStored) videos cached locally)."
+            settingsViewModel.statusMessage = finalSummary
+            syncActivityTracker.updateStep(id: "epg", state: .completed, detail: "Scheduled \(activeCount) active channels from \(totalStored) cached videos.")
+            syncActivityTracker.finishPipeline(headline: finalSummary)
+            prefetchSponsorBlockInBackground()
+            markLocalScheduleMutationAndPublishSnapshot()
+        } catch {
+            syncActivityTracker.finishPipeline(headline: "Sync failed", error: error.localizedDescription)
+            throw error
+        }
+    }
+
+    func handleRebuildGuideAction() async {
+        if isOAuthSignedIn {
+            let videosEmpty = ((try? await store.fetchAllVideos()) ?? []).isEmpty
+            if videosEmpty {
+                do {
+                    try await syncSubscriptionsAndBuildGuide(forceSubscriptionSync: false)
+                    return
+                } catch {
+                    settingsViewModel.errorMessage = error.localizedDescription
+                    guideViewModel.errorMessage = error.localizedDescription
+                }
+            }
+        }
+        syncActivityTracker.beginPipeline(
+            headline: "Rebuilding 24-hour Live Guide from local video cache…",
+            steps: [(id: "epg", title: "Rebuild Live Guide Schedule")]
+        )
+        syncActivityTracker.updateStep(id: "epg", state: .running, detail: "Scheduling local cached videos across active themes…", progressFraction: 0.5)
+        await guideViewModel.rebuildGuide()
+        if let rebuildError = guideViewModel.errorMessage {
+            syncActivityTracker.updateStep(id: "epg", state: .failed, detail: rebuildError)
+            syncActivityTracker.finishPipeline(headline: "Guide rebuild failed", error: rebuildError)
+            return
+        }
+        settingsViewModel.markScheduleRebuilt()
+        await settingsViewModel.load(preserveFeedback: true)
+        syncActivityTracker.updateStep(id: "epg", state: .completed, detail: "Rebuilt \(guideViewModel.themes.count) channels from local cache.")
+        syncActivityTracker.finishPipeline(headline: "Guide rebuilt from local cache (\(settingsViewModel.cachedVideoCount) videos cached).")
+        markLocalScheduleMutationAndPublishSnapshot()
+    }
+
+    private func loadLastSubscriptionsSyncAt() async -> Int? {
+        guard let stored = try? await store.fetchSetting(key: "last_subscriptions_sync_at") else {
+            return nil
+        }
+        return Int(stored.valueJSON)
+    }
+
+    private func saveLastSubscriptionsSyncAt(_ unix: Int) async {
+        try? await store.saveSetting(
+            key: "last_subscriptions_sync_at",
+            valueJSON: String(unix),
+            updatedAt: unix
+        )
+    }
+
+    func skipOAuthDuringOnboarding() async {
+        didUserAdvanceOnboarding = true
+        await saveDidSkipOAuthPreference(true)
+        completeOnboardingAndStartWorkers()
+    }
+
+    func enterAppWithoutFullSignIn() async {
+        didUserAdvanceOnboarding = true
+        await saveDidSkipOAuthPreference(true)
+        completeOnboardingAndStartWorkers()
+    }
+
+    func presentStartupLoginFlow() {
+        didUserAdvanceOnboarding = true
+        startupAuthStep = isPremiumSignedIn ? .googleOAuthConnect : .googleMediaSignIn
+    }
+
+    func presentRecommendedThemes() {
+        isPresentingRecommendedThemes = true
+        Task {
+            await recommendedThemesViewModel.analyze(enrichMissingMetadata: true)
+            historySyncStatus = await historySyncService.status()
+            await watchHistoryViewModel.load()
+            await settingsViewModel.load(preserveFeedback: true)
+        }
+    }
+
+    private func completeOnboardingAndStartWorkers() {
+        didUserAdvanceOnboarding = true
+        startupAuthStep = .ready
+        startBackgroundWorkers()
+    }
+
+    private func loadDidSkipOAuthPreference() async -> Bool {
+        guard let stored = try? await store.fetchSetting(key: StartupAuthGate.skippedOAuthSettingKey) else {
+            return false
+        }
+        return stored.valueJSON == "true"
+    }
+
+    private func saveDidSkipOAuthPreference(_ skipped: Bool) async {
+        try? await store.saveSetting(
+            key: StartupAuthGate.skippedOAuthSettingKey,
+            valueJSON: skipped ? "true" : "false",
+            updatedAt: Int(Date().timeIntervalSince1970)
+        )
+    }
+
+    // MARK: - Settings Context
+
+    func makeSettingsAccountContext() -> SettingsAccountContext {
+        SettingsAccountContext(
+            oauthClientID: configuredOAuthClientID,
+            isOAuthSignedIn: isOAuthSignedIn,
+            accountEmail: accountEmail,
+            initialHistorySyncStatus: historySyncStatus,
+            onSaveOAuthCredentials: { [weak self] clientID, clientSecret in
+                guard let self else { return }
+                try await self.saveOAuthCredentials(clientID: clientID, clientSecret: clientSecret)
+            },
+            onImportOAuthClientJSON: { [weak self] url in
+                guard let self else { return "" }
+                return try await self.importOAuthClientJSON(from: url)
+            },
+            onOAuthSignIn: { [weak self] in
+                guard let self else { return }
+                do {
+                    try await self.performGoogleOAuthSignIn()
+                } catch is CancellationError {
+                    self.settingsViewModel.statusMessage = nil
+                } catch {
+                    self.settingsViewModel.statusMessage = nil
+                    self.settingsViewModel.errorMessage = error.localizedDescription
+                }
+            },
+            onCancelOAuthSignIn: { [weak self] in
+                self?.cancelGoogleOAuthSignIn()
+            },
+            onOAuthSignOut: { [weak self] in
+                guard let self else { return }
+                do {
+                    try await self.authService.signOut()
+                    self.isOAuthSignedIn = false
+                    self.accountEmail = nil
+                    self.settingsViewModel.statusMessage = "Signed out of Google OAuth."
+                } catch {
+                    self.settingsViewModel.errorMessage = "Failed to sign out cleanly: \(error.localizedDescription)"
+                }
+            },
+            onSyncSubscriptionsAndBuildGuide: { [weak self] in
+                guard let self else { return }
+                do {
+                    try await self.syncSubscriptionsAndBuildGuide()
+                } catch {
+                    self.settingsViewModel.errorMessage = error.localizedDescription
+                }
+            },
+            onOpenStartupLoginFlow: { [weak self] in
+                self?.presentStartupLoginFlow()
+            },
+            onOpenThemeRecommendations: { [weak self] in
+                self?.presentRecommendedThemes()
+            },
+            onSyncWatchHistoryNow: { [weak self] in
+                guard let self else { return 0 }
+                let count = try await self.historySyncService.syncWatchHistoryNow()
+                self.historySyncStatus = await self.historySyncService.status()
+                await self.watchHistoryViewModel.load()
+                return count
+            },
+            onTakeoutImportCompleted: { [weak self] _ in
+                guard let self else { return }
+                Task {
+                    await self.watchHistoryViewModel.load()
+                    self.presentRecommendedThemes()
+                }
+            },
+            cloudSyncBackendName: cloudSyncBackendName,
+            availableCloudBackupSummary: availableCloudBackup?.compactDescription,
+            hasSyncedCloudAuthSession: availableCloudBackup?.hasSyncedAuthSession ?? false,
+            onSyncICloudNow: { [weak self] in
+                guard let self else { return }
+                do {
+                    _ = try await self.runICloudSyncNow()
+                } catch {
+                    self.settingsViewModel.errorMessage = error.localizedDescription
+                }
+            },
+            onRestoreFromICloud: { [weak self] in
+                guard let self else { return }
+                do {
+                    _ = try await self.restoreFromICloud()
+                    self.settingsViewModel.statusMessage = "Restored themes, live guide, sign-in sessions, settings, and watch history from iCloud."
+                } catch {
+                    self.settingsViewModel.errorMessage = error.localizedDescription
+                }
+            },
+            onClearCloudAuthSessions: { [weak self] in
+                guard let self else { return }
+                do {
+                    try await self.clearCloudAuthSessions()
+                    self.settingsViewModel.statusMessage = "Cleared synced Google & YouTube sessions from iCloud Drive."
+                } catch {
+                    self.settingsViewModel.errorMessage = error.localizedDescription
+                }
+            },
+            onGuideDidChange: { [weak self] in
+                guard let self else { return }
+                await self.guideViewModel.loadGuide(ensureSchedule: false)
+                self.markLocalScheduleMutationAndPublishSnapshot()
+            },
+            onMediaSessionHealthChanged: { [weak self] health in
+                guard let self else { return }
+                self.mediaSessionHealth = health
+                self.isPremiumSignedIn = health.isSignedIn
+                await self.saveCachedMediaSessionReady(health.isSignedIn)
+                if health.isSignedIn {
+                    await self.backupAuthSessionToICloudIfEnabled()
+                }
+            },
+            remoteAPI: RemoteAPISettingsSnapshot(
+                isEnabled: remoteAPIConfig.isEnabled,
+                isRunning: isRemoteAPIRunning,
+                port: Int(remoteAPIConfig.port),
+                allowLAN: remoteAPIConfig.allowLAN,
+                bearerToken: remoteAPIConfig.bearerToken,
+                lastError: remoteAPIErrorMessage
+            ),
+            onUpdateRemoteAPIConfig: { [weak self] isEnabled, port, allowLAN in
+                await self?.updateRemoteAPIConfiguration(isEnabled: isEnabled, port: port, allowLAN: allowLAN)
+            },
+            onRegenerateRemoteAPIToken: { [weak self] in
+                await self?.regenerateRemoteAPIToken()
+            }
+        )
+    }
+
+    private static let playerVolumeDefaultsKey = "com.astundzia.tubeguide.playerVolume"
+    private static let playerMutedDefaultsKey = "com.astundzia.tubeguide.isPlayerMuted"
+
+    func setPlayerVolume(_ volume: Double) {
+        let wasMuted = guideViewModel.isPlayerMuted
+        guideViewModel.setPlayerVolume(volume)
+        UserDefaults.standard.set(guideViewModel.playerVolume, forKey: Self.playerVolumeDefaultsKey)
+        UserDefaults.standard.set(guideViewModel.isPlayerMuted, forKey: Self.playerMutedDefaultsKey)
+        playerDispatcher.send(.setVolume(guideViewModel.playerVolume))
+        if wasMuted != guideViewModel.isPlayerMuted {
+            playerDispatcher.send(.setMuted(guideViewModel.isPlayerMuted))
+        }
+    }
+
+    func setPlayerMuted(_ muted: Bool) {
+        guideViewModel.setPlayerMuted(muted)
+        UserDefaults.standard.set(guideViewModel.playerVolume, forKey: Self.playerVolumeDefaultsKey)
+        UserDefaults.standard.set(guideViewModel.isPlayerMuted, forKey: Self.playerMutedDefaultsKey)
+        playerDispatcher.send(.setVolume(guideViewModel.playerVolume))
+        playerDispatcher.send(.setMuted(guideViewModel.isPlayerMuted))
+    }
+
+    func togglePlayerMute() {
+        guideViewModel.togglePlayerMute()
+        UserDefaults.standard.set(guideViewModel.playerVolume, forKey: Self.playerVolumeDefaultsKey)
+        UserDefaults.standard.set(guideViewModel.isPlayerMuted, forKey: Self.playerMutedDefaultsKey)
+        playerDispatcher.send(.setVolume(guideViewModel.playerVolume))
+        playerDispatcher.send(.setMuted(guideViewModel.isPlayerMuted))
+    }
+
+    // MARK: - Playback & Curation Handlers
+
+    func handleSponsorDecision(_ decision: SponsorBlockDecision) {
+        switch decision {
+        case .seekTo(_, let event):
+            hasUndoableSponsorSkip = true
+            Task {
+                await guideViewModel.recordSponsorSkip(event)
+                await sponsorBlockStatsViewModel.load()
+            }
+        case .promptSkip(let segment):
+            guideViewModel.pendingSponsorPrompt = segment
+        case .clearPrompt:
+            guideViewModel.pendingSponsorPrompt = nil
+        case .setMuted:
+            break
+        case .confirmUnplayable(let videoId):
+            Task {
+                await guideViewModel.handleUnplayableVideo(videoId: videoId)
+            }
+        }
+    }
+
+    func handleSlotContextAction(_ action: EPGSlotContextAction, slot: EnrichedEPGSlot) {
+        Task {
+            switch action {
+            case .playNow:
+                await guideViewModel.selectSlot(slot, startFromBeginning: false)
+            case .swapWithCurrent:
+                await guideViewModel.swapAndPlaySlot(slot)
+                markLocalScheduleMutationAndPublishSnapshot()
+            case .startFromBeginning:
+                await guideViewModel.selectSlot(slot, startFromBeginning: true)
+            case .skipVideo:
+                await guideViewModel.skipSlot(slot, scope: .once)
+                if guideViewModel.errorMessage == nil {
+                    markLocalScheduleMutationAndPublishSnapshot()
+                }
+            case .skipVideo30Days:
+                await guideViewModel.skipSlot(slot, scope: .thirtyDays)
+                if guideViewModel.errorMessage == nil {
+                    markLocalScheduleMutationAndPublishSnapshot()
+                }
+            case .skipVideoForever:
+                await guideViewModel.skipSlot(slot, scope: .forever)
+                if guideViewModel.errorMessage == nil {
+                    markLocalScheduleMutationAndPublishSnapshot()
+                }
+            case .markAsWatched:
+                await guideViewModel.markVideoWatched(videoId: slot.video.videoId, watched: true)
+                await guideViewModel.rebuildGuide()
+                markLocalScheduleMutationAndPublishSnapshot()
+            case .allowReplay:
+                await guideViewModel.setAllowReplay(videoId: slot.video.videoId, allowReplay: true)
+            case .hideCreatorFromTheme:
+                do {
+                    let action = try await scheduler.hideCreatorFromTheme(
+                        themeId: slot.slot.themeId,
+                        channelId: slot.channel.channelId,
+                        currentVideoId: guideViewModel.activeSlot?.video.videoId,
+                        now: guideViewModel.nowUnix
+                    )
+                    guideViewModel.activeUndoAction = action
+                    await guideViewModel.loadGuide(ensureSchedule: false)
+                    markLocalScheduleMutationAndPublishSnapshot()
+                } catch {
+                    guideViewModel.errorMessage = error.localizedDescription
+                }
+            case .blockChannelGlobally:
+                do {
+                    let action = try await scheduler.blockChannelGlobally(
+                        channelId: slot.channel.channelId,
+                        activeThemeId: guideViewModel.activeThemeId,
+                        currentVideoId: guideViewModel.activeSlot?.video.videoId,
+                        now: guideViewModel.nowUnix
+                    )
+                    guideViewModel.activeUndoAction = action
+                    await guideViewModel.loadGuide(ensureSchedule: false)
+                    markLocalScheduleMutationAndPublishSnapshot()
+                } catch {
+                    guideViewModel.errorMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func startBackgroundWorkers() {
+        guard !didStartBackgroundWorkers, !isShutDown else { return }
+        didStartBackgroundWorkers = true
+
+        historySyncStartTask?.cancel()
+        historySyncStartTask = Task { [weak self] in
+            guard let self, !Task.isCancelled, !self.isShutDown else { return }
+            await self.historySyncService.setOnHistorySynced { [weak self] syncedCount in
+                await MainActor.run {
+                    guard let self, !self.isShutDown else { return }
+                    Task {
+                        await self.handleBackgroundWatchHistorySynced(syncedCount: syncedCount)
+                    }
+                }
+            }
+            guard !Task.isCancelled, !self.isShutDown else { return }
+            await self.historySyncService.startPeriodicSync()
+        }
+
+        // Prefetch SponsorBlock segments concurrently in the background for upcoming scheduled videos
+        // so the Live Guide renders instantly on launch while badges & skip segments hydrate smoothly.
+        prefetchSponsorBlockInBackground()
+
+        // Kick off initial bidirectional iCloud Sync automatically if enabled, available,
+        // and NOT running on the emergency fallback DB.
+        initialICloudSyncTask?.cancel()
+        if !isUsingEphemeralFallbackDB {
+            initialICloudSyncTask = Task { [weak self] in
+                guard let self, !Task.isCancelled, !self.isShutDown else { return }
+                let settings = (try? await self.store.fetchCurationSettings()) ?? CurationSettings()
+                guard !Task.isCancelled, !self.isShutDown else { return }
+                if settings.cloudKitSyncEnabled {
+                    _ = try? await self.runICloudSyncNow()
+                }
+            }
+        }
+
+        rssPollTask?.cancel()
+        rssPollTask = Task { [weak self] in
+            // Short initial yield so launch stays 100% focused on instant UI responsiveness.
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            while !Task.isCancelled {
+                // Scope strong `self` strictly inside the poll work so no strong reference
+                // is held across the 15-60 minute sleep interval.
+                let nextInterval: Int? = await {
+                    guard let container = self, !container.isShutDown else { return nil }
+                    let interval = max(300, container.guideViewModel.settings.rssPollIntervalSec)
+                    await container.pollRSSOnce()
+                    return interval
+                }()
+                guard let interval = nextInterval, !Task.isCancelled else { break }
+                try? await Task.sleep(nanoseconds: UInt64(interval) * 1_000_000_000)
+            }
+        }
+    }
+
+    /// Concurrently fetches SponsorBlock segments (8-way bounded) for upcoming uncached scheduled videos
+    /// without blocking launch or guide rebuilds.
+    private func prefetchSponsorBlockInBackground(maxVideos: Int = 40, maxConcurrency: Int = 8) {
+        sponsorPrefetchTask?.cancel()
+        sponsorPrefetchTask = Task { [weak self] in
+            guard let self, !Task.isCancelled, !self.isShutDown else { return }
+            let settings = self.guideViewModel.settings
+            guard settings.sponsorBlockEnabled else { return }
+            let activeCategories = settings.activeSponsorBlockCategories
+            guard !activeCategories.isEmpty else { return }
+
+            // Collect front upcoming slots across all active themes round-robin.
+            var candidates: [Video] = []
+            var seen: Set<String> = []
+            let perThemeLists = self.guideViewModel.themes.map {
+                self.guideViewModel.slotsByTheme[$0.themeId] ?? []
+            }
+            var depth = 0
+            while candidates.count < maxVideos {
+                var addedAtDepth = false
+                for slots in perThemeLists {
+                    if depth < slots.count {
+                        let slot = slots[depth]
+                        let vid = slot.video.videoId
+                        if slot.segments.isEmpty
+                            && !self.checkedSponsorBlockVideoIds.contains(vid)
+                            && seen.insert(vid).inserted {
+                            candidates.append(slot.video)
+                            addedAtDepth = true
+                            if candidates.count >= maxVideos { break }
+                        }
+                    }
+                }
+                if !addedAtDepth { break }
+                depth += 1
+            }
+
+            guard !candidates.isEmpty else { return }
+
+            let sbClient = self.sponsorBlockClient
+            let dbStore = self.store
+            let autoSkipCats = settings.autoSkipCategories
+
+            let outcome: (updatedAny: Bool, completedIds: [String]) = await withTaskGroup(
+                of: (videoId: String, completed: Bool, changed: Bool).self
+            ) { group in
+                var didUpdate = false
+                var completed: [String] = []
+                var nextIdx = 0
+                let initialBatch = min(maxConcurrency, candidates.count)
+
+                func enqueue(_ video: Video) {
+                    group.addTask {
+                        guard !Task.isCancelled else { return (video.videoId, false, false) }
+                        do {
+                            let fetched = try await sbClient.fetchSegments(
+                                videoId: video.videoId,
+                                categories: activeCategories
+                            )
+                            guard !Task.isCancelled else { return (video.videoId, false, false) }
+                            guard !fetched.isEmpty else { return (video.videoId, true, false) }
+                            try await dbStore.replaceSegments(forVideo: video.videoId, segments: fetched)
+                            let effective = sbClient.effectiveDuration(
+                                rawDurationSec: video.rawDurationSec,
+                                segments: fetched,
+                                autoSkipCategories: autoSkipCats
+                            )
+                            if effective != video.effectiveDurationSec {
+                                try await dbStore.updateEffectiveDuration(
+                                    videoId: video.videoId,
+                                    effectiveDurationSec: effective
+                                )
+                            }
+                            return (video.videoId, true, true)
+                        } catch {
+                            return (video.videoId, false, false)
+                        }
+                    }
+                }
+
+                for _ in 0..<initialBatch {
+                    enqueue(candidates[nextIdx])
+                    nextIdx += 1
+                }
+
+                while let result = await group.next() {
+                    if result.completed {
+                        completed.append(result.videoId)
+                    }
+                    if result.changed { didUpdate = true }
+                    if nextIdx < candidates.count, !Task.isCancelled {
+                        enqueue(candidates[nextIdx])
+                        nextIdx += 1
+                    }
+                }
+                return (didUpdate, completed)
+            }
+
+            // Record only videos whose SponsorBlock check actually completed without error/cancellation.
+            for vid in outcome.completedIds {
+                self.checkedSponsorBlockVideoIds.insert(vid)
+            }
+
+            if outcome.updatedAny && !Task.isCancelled && !self.isShutDown {
+                await self.guideViewModel.loadGuide(ensureSchedule: false)
+            }
+        }
+    }
+
+    private func pollRSSOnce() async {
+        guard let channels = try? await store.fetchSubscribedChannels(), !channels.isEmpty else {
+            return
+        }
+        let results = await rssPoller.pollChannels(channels)
+        var candidateStubIds: [String] = []
+        var seenStubIds: Set<String> = []
+        for result in results {
+            switch result.status {
+            case .updated(let stubs, let etag, let lastModified):
+                try? await store.updateChannelRSSMetadata(
+                    channelId: result.channelId,
+                    etag: etag,
+                    lastModified: lastModified,
+                    lastPolledAt: result.polledAt
+                )
+                for stub in stubs where seenStubIds.insert(stub.videoId).inserted {
+                    candidateStubIds.append(stub.videoId)
+                }
+            case .notModified:
+                if let existing = channels.first(where: { $0.channelId == result.channelId }) {
+                    try? await store.updateChannelRSSMetadata(
+                        channelId: result.channelId,
+                        etag: existing.rssETag,
+                        lastModified: existing.rssLastModified,
+                        lastPolledAt: result.polledAt
+                    )
+                }
+            case .failed:
+                break
+            }
+        }
+
+        let existingVideos = (try? await store.fetchVideos(ids: candidateStubIds)) ?? []
+        let richExistingIds = Set(existingVideos.filter { $0.rawDurationSec > 0 }.map(\.videoId))
+        let newVideoIds = candidateStubIds.filter { !richExistingIds.contains($0) }
+
+        if !newVideoIds.isEmpty, await authService.isSignedIn() {
+            _ = try? await apiClient.enrichUncachedVideos(videoIds: newVideoIds)
+            try? await scheduler.ensureRollingSchedule(
+                now: guideViewModel.nowUnix,
+                preservingActiveVideo: currentPreservingActiveVideo()
+            )
+            await guideViewModel.loadGuide(ensureSchedule: false)
+            markLocalScheduleMutationAndPublishSnapshot()
+        }
+    }
+
+    private func handleBackgroundWatchHistorySynced(syncedCount: Int) async {
+        historySyncStatus = await historySyncService.status()
+        syncActivityTracker.appendLog(
+            stage: "Watch History",
+            message: "Synced \(syncedCount) watched videos from YouTube /feed/history; evicting watched slots from guide."
+        )
+        let preserving: (themeId: String, videoId: String)? = guideViewModel.activeSlot.map {
+            (themeId: $0.slot.themeId, videoId: $0.video.videoId)
+        }
+        try? await scheduler.ensureRollingSchedule(
+            now: guideViewModel.nowUnix,
+            preservingActiveVideo: preserving
+        )
+        await guideViewModel.loadGuide(ensureSchedule: false)
+        await watchHistoryViewModel.load()
+        await settingsViewModel.load(preserveFeedback: true)
+        markLocalScheduleMutationAndPublishSnapshot()
+    }
+
+    private func installKeyboardMonitor() {
+        guard keyMonitor == nil else { return }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self else { return event }
+            guard self.startupAuthStep == .ready else { return event }
+            let isTextFieldFocused = (NSApp.keyWindow?.firstResponder as? NSTextView) != nil
+            let hasDismissibleOverlay = self.hoverHUDController.isAnyMenuPresented
+                || self.guideViewModel.isMiniGuideVisible
+            let isModalPresented = self.isPresentingRecommendedThemes
+                || self.isPresentingSyncActivity
+                || (NSApp.keyWindow?.attachedSheet != nil)
+                || (NSApp.modalWindow != nil)
+            let input = KeyEventInput.from(
+                nsEvent: event,
+                isFullScreen: self.guideViewModel.isFullScreen,
+                isTextInputFocused: isTextFieldFocused,
+                hasPendingSponsorPrompt: self.guideViewModel.pendingSponsorPrompt != nil,
+                hasUndoableSponsorSkip: self.hasUndoableSponsorSkip,
+                hasDismissibleOverlay: hasDismissibleOverlay,
+                isModalPresented: isModalPresented
+            )
+            guard let action = KeyboardShortcutRouter.route(input) else {
+                return event
+            }
+            self.dispatchShortcut(action)
+            return nil
+        }
+    }
+
+    private func dispatchShortcut(_ action: PlayerShortcutAction) {
+        switch action {
+        case .toggleFullScreen:
+            preserveLivePlaybackTimestampIfActive()
+            guideViewModel.isFullScreen.toggle()
+        case .togglePlayPause:
+            playerDispatcher.send(.togglePlay)
+        case .toggleMute:
+            togglePlayerMute()
+            hoverHUDController.revealHUDTemporarily()
+        case .surfPreviousChannel:
+            Task {
+                await guideViewModel.surfChannel(delta: -1)
+                if let theme = guideViewModel.activeTheme {
+                    hoverHUDController.showChannelSurfBanner(for: theme)
+                }
+            }
+        case .surfNextChannel:
+            Task {
+                await guideViewModel.surfChannel(delta: 1)
+                if let theme = guideViewModel.activeTheme {
+                    hoverHUDController.showChannelSurfBanner(for: theme)
+                }
+            }
+        case .appendChannelDigit(let digit):
+            numericCommitTask?.cancel()
+            Task { [weak self] in
+                guard let self else { return }
+                await self.guideViewModel.appendNumericDigit(digit)
+                if !self.guideViewModel.numericTuneBuffer.isEmpty {
+                    self.numericCommitTask = Task { [weak self] in
+                        try? await Task.sleep(nanoseconds: 1_200_000_000)
+                        guard !Task.isCancelled else { return }
+                        await self?.guideViewModel.commitNumericBuffer()
+                    }
+                }
+            }
+        case .toggleMiniGuide:
+            guideViewModel.isMiniGuideVisible.toggle()
+        case .skipCurrentVideo:
+            hoverHUDController.handlePointerEntered()
+            hoverHUDController.setSkipMenuPresented(true)
+        case .openBlockChannelMenu:
+            hoverHUDController.handlePointerEntered()
+            hoverHUDController.setOverflowMenuPresented(true)
+            hoverHUDController.setBlockMenuPresented(true)
+        case .cycleAudioNormalization:
+            Task {
+                await guideViewModel.cycleAudioNormalizationMode()
+                playerDispatcher.send(.setAudioMode(guideViewModel.activeAudioMode))
+            }
+        case .confirmSponsorSkip:
+            if let decision = playerDispatcher.confirmPromptedSponsorSkip() {
+                handleSponsorDecision(decision)
+            }
+        case .undoSponsorSkip:
+            if playerDispatcher.undoLastSponsorSkip() != nil {
+                hasUndoableSponsorSkip = false
+            }
+        case .dismissOverlayOrExitFullScreen:
+            if hoverHUDController.isAnyMenuPresented {
+                hoverHUDController.dismissAllMenus()
+            } else if guideViewModel.isMiniGuideVisible {
+                guideViewModel.isMiniGuideVisible = false
+            } else if guideViewModel.isFullScreen {
+                preserveLivePlaybackTimestampIfActive()
+                guideViewModel.isFullScreen = false
+            }
+        }
+    }
+
+    func preserveLivePlaybackTimestampIfActive() {
+        guard let activeSlot = guideViewModel.activeSlot else { return }
+        let videoId = activeSlot.video.videoId
+        let telemetry = guideViewModel.telemetry
+        if telemetry.videoId == videoId,
+           telemetry.currentTimeSec.isFinite,
+           telemetry.currentTimeSec > 0 {
+            guideViewModel.requestedStartSeconds = telemetry.currentTimeSec
+        }
+    }
+}
+
+// MARK: - Remote REST API Control Adapter
+
+@MainActor
+private final class AppContainerRemoteAPIHandler: RemoteAPIControlHandler {
+    private weak var container: AppContainer?
+
+    init(container: AppContainer) {
+        self.container = container
+    }
+
+    func getStatus() async -> RemoteAPIStatusResponse {
+        guard let container else {
+            return RemoteAPIStatusResponse(
+                isPlaying: false,
+                isMuted: false,
+                volume: 1.0,
+                isFullScreen: false,
+                audioNormalizationMode: AudioNormalizationMode.off.rawValue,
+                activeChannel: nil,
+                nowAiring: nil,
+                nextUp: nil
+            )
+        }
+        return Self.buildStatus(from: container)
+    }
+
+    func listChannels() async -> [RemoteAPIChannelSummary] {
+        guard let container else { return [] }
+        return Self.buildChannels(from: container)
+    }
+
+    func skip(scope: VideoSkipScope, themeId: String?, videoId: String?) async throws -> RemoteAPICommandResult {
+        guard let container else {
+            throw RemoteAPIActionError.conflict("TubeGuide app container is unavailable.")
+        }
+        let gm = container.guideViewModel
+        let targetSlot: EnrichedEPGSlot
+        let isCurrent: Bool
+
+        if let videoId {
+            let found: EnrichedEPGSlot?
+            if let themeId {
+                found = gm.slotsByTheme[themeId]?.first { $0.video.videoId == videoId }
+            } else {
+                found = gm.slotsByTheme.values.lazy.flatMap { $0 }.first { $0.video.videoId == videoId }
+            }
+            guard let resolved = found else {
+                throw RemoteAPIActionError.notFound("Video '\(videoId)' is not currently scheduled in the Live Guide.")
+            }
+            targetSlot = resolved
+            isCurrent = false
+        } else {
+            guard let active = gm.activeSlot else {
+                throw RemoteAPIActionError.conflict("No active video is currently playing to skip.")
+            }
+            targetSlot = active
+            isCurrent = true
+        }
+
+        container.hoverHUDController.revealHUDTemporarily()
+        if isCurrent {
+            await gm.skipCurrentVideo(scope: scope)
+        } else {
+            await gm.skipSlot(targetSlot, scope: scope)
+        }
+        if gm.errorMessage == nil {
+            container.markLocalScheduleMutationAndPublishSnapshot()
+        }
+        return RemoteAPICommandResult(
+            action: "skip",
+            message: "Skipped \"\(targetSlot.video.title)\" (\(scope.displayName)).",
+            status: Self.buildStatus(from: container)
+        )
+    }
+
+    func block(scope: RemoteAPIBlockScope, channelId: String?, themeId: String?) async throws -> RemoteAPICommandResult {
+        guard let container else {
+            throw RemoteAPIActionError.conflict("TubeGuide app container is unavailable.")
+        }
+        let gm = container.guideViewModel
+        guard let finalChannelId = channelId ?? gm.activeSlot?.channel.channelId, !finalChannelId.isEmpty else {
+            throw RemoteAPIActionError.conflict("No active channel to block; specify 'channelId' or tune to a channel first.")
+        }
+        let resolvedThemeId = themeId ?? gm.activeThemeId ?? gm.activeSlot?.slot.themeId
+        if scope == .theme && (resolvedThemeId?.isEmpty ?? true) {
+            throw RemoteAPIActionError.badRequest("Specify 'themeId' or tune to a channel when using block scope 'theme'.")
+        }
+
+        switch scope {
+        case .theme:
+            guard let targetThemeId = resolvedThemeId, !targetThemeId.isEmpty else {
+                throw RemoteAPIActionError.badRequest("Specify 'themeId' or tune to a channel when using block scope 'theme'.")
+            }
+            let activeMatchesTarget = gm.activeSlot?.channel.channelId == finalChannelId
+                && (gm.activeThemeId == targetThemeId || gm.activeSlot?.slot.themeId == targetThemeId)
+            if activeMatchesTarget {
+                await gm.hideCurrentCreatorFromTheme()
+            } else {
+                let action = try await container.scheduler.hideCreatorFromTheme(
+                    themeId: targetThemeId,
+                    channelId: finalChannelId,
+                    currentVideoId: gm.activeSlot?.video.videoId,
+                    now: gm.nowUnix
+                )
+                gm.activeUndoAction = action
+                await gm.loadGuide(ensureSchedule: false)
+            }
+        case .global:
+            let activeMatchesTarget = gm.activeSlot?.channel.channelId == finalChannelId
+            if activeMatchesTarget {
+                await gm.blockCurrentChannelGlobally()
+            } else {
+                let action = try await container.scheduler.blockChannelGlobally(
+                    channelId: finalChannelId,
+                    activeThemeId: gm.activeThemeId,
+                    currentVideoId: gm.activeSlot?.video.videoId,
+                    now: gm.nowUnix
+                )
+                gm.activeUndoAction = action
+                await gm.loadGuide(ensureSchedule: false)
+            }
+        }
+
+        if gm.errorMessage == nil {
+            container.markLocalScheduleMutationAndPublishSnapshot()
+        }
+        let scopeDesc = scope == .global ? "globally" : "from theme"
+        return RemoteAPICommandResult(
+            action: "block",
+            message: "Blocked channel '\(finalChannelId)' \(scopeDesc).",
+            status: Self.buildStatus(from: container)
+        )
+    }
+
+    func changeChannel(_ request: RemoteAPIChannelChangeRequest) async throws -> RemoteAPICommandResult {
+        guard let container else {
+            throw RemoteAPIActionError.conflict("TubeGuide app container is unavailable.")
+        }
+        let gm = container.guideViewModel
+
+        if request.untune == true {
+            gm.untuneChannel()
+            return RemoteAPICommandResult(
+                action: "channel",
+                message: "Untuned active channel.",
+                status: Self.buildStatus(from: container)
+            )
+        }
+
+        if let themeId = request.themeId?.trimmingCharacters(in: .whitespacesAndNewlines), !themeId.isEmpty {
+            guard gm.themes.contains(where: { $0.themeId == themeId }) else {
+                throw RemoteAPIActionError.notFound("Theme '\(themeId)' not found.")
+            }
+            await gm.selectTheme(themeId)
+            if let activeTheme = gm.activeTheme {
+                container.hoverHUDController.showChannelSurfBanner(for: activeTheme)
+            }
+            return RemoteAPICommandResult(
+                action: "channel",
+                message: "Tuned to \(gm.activeTheme?.name ?? themeId).",
+                status: Self.buildStatus(from: container)
+            )
+        }
+
+        if let channelNumber = request.channelNumber {
+            guard let matched = gm.themes.first(where: { $0.channelNumber == channelNumber }) else {
+                throw RemoteAPIActionError.notFound("Channel number \(channelNumber) not found.")
+            }
+            await gm.selectTheme(matched.themeId)
+            if let activeTheme = gm.activeTheme {
+                container.hoverHUDController.showChannelSurfBanner(for: activeTheme)
+            }
+            return RemoteAPICommandResult(
+                action: "channel",
+                message: "Tuned to \(gm.activeTheme?.formattedChannelNumber ?? "CH \(channelNumber)").",
+                status: Self.buildStatus(from: container)
+            )
+        }
+
+        if let delta = request.delta, delta != 0 {
+            await gm.surfChannel(delta: delta)
+            if let activeTheme = gm.activeTheme {
+                container.hoverHUDController.showChannelSurfBanner(for: activeTheme)
+            }
+            return RemoteAPICommandResult(
+                action: "channel",
+                message: "Surfed channel by \(delta > 0 ? "+\(delta)" : "\(delta)").",
+                status: Self.buildStatus(from: container)
+            )
+        }
+
+        throw RemoteAPIActionError.badRequest("Specify 'themeId', 'channelNumber', 'delta', or 'untune: true'.")
+    }
+
+    func pause() async -> RemoteAPICommandResult {
+        guard let container else {
+            return RemoteAPICommandResult(ok: false, action: "pause", message: "App unavailable.")
+        }
+        container.playerDispatcher.send(.pause)
+        return RemoteAPICommandResult(
+            action: "pause",
+            message: "Sent pause command to player.",
+            status: Self.buildStatus(from: container)
+        )
+    }
+
+    func play() async -> RemoteAPICommandResult {
+        guard let container else {
+            return RemoteAPICommandResult(ok: false, action: "play", message: "App unavailable.")
+        }
+        container.playerDispatcher.send(.play)
+        return RemoteAPICommandResult(
+            action: "play",
+            message: "Sent play command to player.",
+            status: Self.buildStatus(from: container)
+        )
+    }
+
+    func togglePlay() async -> RemoteAPICommandResult {
+        guard let container else {
+            return RemoteAPICommandResult(ok: false, action: "toggle-play", message: "App unavailable.")
+        }
+        container.playerDispatcher.send(.togglePlay)
+        return RemoteAPICommandResult(
+            action: "toggle-play",
+            message: "Toggled play/pause.",
+            status: Self.buildStatus(from: container)
+        )
+    }
+
+    func setMuted(_ muted: Bool?) async -> RemoteAPICommandResult {
+        guard let container else {
+            return RemoteAPICommandResult(ok: false, action: "mute", message: "App unavailable.")
+        }
+        if let muted {
+            container.setPlayerMuted(muted)
+        } else {
+            container.togglePlayerMute()
+        }
+        container.hoverHUDController.revealHUDTemporarily()
+        let nowMuted = container.guideViewModel.isPlayerMuted
+        return RemoteAPICommandResult(
+            action: "mute",
+            message: nowMuted ? "Muted player." : "Unmuted player.",
+            status: Self.buildStatus(from: container)
+        )
+    }
+
+    func setVolume(_ volume: Double) async -> RemoteAPICommandResult {
+        guard let container else {
+            return RemoteAPICommandResult(ok: false, action: "volume", message: "App unavailable.")
+        }
+        container.setPlayerVolume(volume)
+        container.hoverHUDController.revealHUDTemporarily()
+        let pct = Int((container.guideViewModel.playerVolume * 100.0).rounded())
+        return RemoteAPICommandResult(
+            action: "volume",
+            message: "Set volume to \(pct)%.",
+            status: Self.buildStatus(from: container)
+        )
+    }
+
+    func setOrCycleAudioNorm(_ mode: AudioNormalizationMode?) async throws -> RemoteAPICommandResult {
+        guard let container else {
+            throw RemoteAPIActionError.conflict("TubeGuide app container is unavailable.")
+        }
+        let gm = container.guideViewModel
+        if let mode {
+            var latest = try await container.store.fetchCurationSettings()
+            if let activeThemeId = gm.activeThemeId, latest.perThemeAudioOverrides[activeThemeId] != nil {
+                latest.perThemeAudioOverrides[activeThemeId] = mode
+            } else {
+                latest.audioNormalizationMode = mode
+            }
+            try await container.store.saveCurationSettings(latest, updatedAt: Int(Date().timeIntervalSince1970))
+            gm.settings = latest
+            container.playerDispatcher.send(.setAudioMode(gm.activeAudioMode))
+        } else {
+            await gm.cycleAudioNormalizationMode()
+            container.playerDispatcher.send(.setAudioMode(gm.activeAudioMode))
+        }
+        return RemoteAPICommandResult(
+            action: "audio-norm",
+            message: "Audio normalization set to \(gm.activeAudioMode.displayName).",
+            status: Self.buildStatus(from: container)
+        )
+    }
+
+    // MARK: - Snapshot Builders
+
+    private static func buildChannels(from container: AppContainer) -> [RemoteAPIChannelSummary] {
+        let gm = container.guideViewModel
+        return gm.themes.map { theme in
+            let slots = gm.slotsByTheme[theme.themeId] ?? []
+            return RemoteAPIChannelSummary(
+                themeId: theme.themeId,
+                channelNumber: theme.channelNumber,
+                formattedChannelNumber: theme.formattedChannelNumber,
+                name: theme.name,
+                slotCount: slots.count,
+                nowAiringTitle: slots.first?.video.title
+            )
+        }
+    }
+
+    private static func buildStatus(from container: AppContainer) -> RemoteAPIStatusResponse {
+        let gm = container.guideViewModel
+        let activeChannel: RemoteAPIChannelSummary? = gm.activeTheme.map { theme in
+            let slots = gm.slotsByTheme[theme.themeId] ?? []
+            return RemoteAPIChannelSummary(
+                themeId: theme.themeId,
+                channelNumber: theme.channelNumber,
+                formattedChannelNumber: theme.formattedChannelNumber,
+                name: theme.name,
+                slotCount: slots.count,
+                nowAiringTitle: gm.activeSlot?.video.title ?? slots.first?.video.title
+            )
+        }
+
+        let nowAiring: RemoteAPIVideoSummary? = gm.activeSlot.map { slot in
+            let elapsed: Int
+            if gm.telemetry.videoId == slot.video.videoId && gm.telemetry.currentTimeSec.isFinite {
+                elapsed = max(0, Int(gm.telemetry.currentTimeSec.rounded(.down)))
+            } else {
+                elapsed = max(0, Int(gm.requestedStartSeconds.rounded(.down)))
+            }
+            let duration = gm.telemetry.videoId == slot.video.videoId && gm.telemetry.durationSec > 0
+                ? Int(gm.telemetry.durationSec.rounded())
+                : max(0, slot.video.rawDurationSec)
+            return RemoteAPIVideoSummary(
+                videoId: slot.video.videoId,
+                title: slot.video.title,
+                channelId: slot.channel.channelId,
+                channelTitle: slot.channel.title,
+                elapsedSec: elapsed,
+                durationSec: duration
+            )
+        }
+
+        let nextUp: RemoteAPIVideoSummary? = gm.nextSlot.map { slot in
+            RemoteAPIVideoSummary(
+                videoId: slot.video.videoId,
+                title: slot.video.title,
+                channelId: slot.channel.channelId,
+                channelTitle: slot.channel.title,
+                elapsedSec: 0,
+                durationSec: max(0, slot.video.rawDurationSec)
+            )
+        }
+
+        return RemoteAPIStatusResponse(
+            isPlaying: gm.activeSlot != nil && gm.telemetry.isPlaying,
+            isMuted: gm.isPlayerMuted,
+            volume: gm.playerVolume,
+            isFullScreen: gm.isFullScreen,
+            audioNormalizationMode: gm.activeAudioMode.rawValue,
+            activeChannel: activeChannel,
+            nowAiring: nowAiring,
+            nextUp: nextUp
+        )
+    }
+}

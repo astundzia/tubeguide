@@ -1,0 +1,408 @@
+import Foundation
+import Testing
+import TubeGuideDomain
+import TubeGuideTestSupport
+@testable import TubeGuidePersistence
+
+private func makeTempDirectory() throws -> URL {
+    let dir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("TubeGuidePersistenceTests-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    return dir
+}
+
+@Suite("SQLiteDatabaseStore Schema, Pragmas & Cascades")
+struct SQLiteSchemaAndCascadeTests {
+    @Test("Default macOS database URL points to Application Support")
+    func defaultDatabaseURLPath() {
+        let url = SQLiteDatabaseStore.defaultDatabaseURL()
+        #expect(url.lastPathComponent == "tubeguide.sqlite")
+        #expect(url.deletingLastPathComponent().lastPathComponent == "TubeGuide")
+        #expect(url.path.contains("Application Support"))
+    }
+
+    @Test("File-backed database creates parent directories, enables WAL and foreign keys, and migrates idempotently")
+    func fileBackedInitPragmasAndReopen() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let dbURL = tempDir
+            .appendingPathComponent("nested/subdir", isDirectory: true)
+            .appendingPathComponent("test.sqlite")
+
+        let store = try SQLiteDatabaseStore(url: dbURL)
+        #expect(FileManager.default.fileExists(atPath: dbURL.path))
+        #expect(try await store.journalMode().lowercased() == "wal")
+        #expect(try await store.foreignKeysEnabled() == true)
+        #expect(DatabaseMigrator.latestVersion == 2)
+        #expect(try await store.schemaVersion() == DatabaseMigrator.latestVersion)
+
+        // Verify all 13 tables exist
+        let expectedTables = [
+            "channels",
+            "themes",
+            "theme_channels",
+            "theme_excluded_channels",
+            "theme_keyword_rules",
+            "videos",
+            "sponsor_segments",
+            "watch_history",
+            "epg_schedule",
+            "sponsorblock_stats",
+            "settings",
+            "api_quota_ledger",
+            "discovery_cache"
+        ]
+        for table in expectedTables {
+            let found = try await store.queryScalarString(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = '\(table)';"
+            )
+            #expect(found == table, "Expected table '\(table)' to exist")
+        }
+
+        // Verify required v1 and v2 performance indexes exist
+        let expectedIndexes = [
+            "idx_videos_channel_id",
+            "idx_videos_published_at",
+            "idx_epg_schedule_theme_start",
+            "idx_sponsor_segments_video_id",
+            "idx_watch_history_source_pct",
+            "idx_watch_history_watched_at",
+            "idx_videos_channel_flags",
+            "idx_videos_discovery_theme_id",
+            "idx_videos_published_at_id",
+            "idx_videos_candidates_published",
+            "idx_epg_schedule_theme_end",
+            "idx_epg_schedule_end_time",
+            "idx_epg_schedule_start_end",
+            "idx_sponsorblock_stats_skipped_at"
+        ]
+        for idx in expectedIndexes {
+            let found = try await store.queryScalarString(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND name = '\(idx)';"
+            )
+            #expect(found == idx, "Expected index '\(idx)' to exist")
+        }
+
+        // Seed a channel and verify reopening is idempotent and preserves data
+        let channel = TestFixtures.channel(id: "UC_REOPEN", title: "Persistent Creator")
+        try await store.upsertChannel(channel)
+
+        let reopened = try SQLiteDatabaseStore(url: dbURL)
+        #expect(try await reopened.journalMode().lowercased() == "wal")
+        #expect(try await reopened.foreignKeysEnabled() == true)
+        #expect(try await reopened.schemaVersion() == DatabaseMigrator.latestVersion)
+        let fetched = try await reopened.fetchChannel(id: "UC_REOPEN")
+        #expect(fetched == channel)
+    }
+
+    @Test("Deleting a theme cascades theme_channels, theme_excluded_channels, theme_keyword_rules, epg_schedule and nulls videos.discovery_theme_id")
+    func themeDeletionCascades() async throws {
+        let store = try SQLiteDatabaseStore(inMemory: true)
+        #expect(try await store.foreignKeysEnabled() == true)
+
+        let ch1 = TestFixtures.channel(id: "UC_1", title: "Creator One")
+        let ch2 = TestFixtures.channel(id: "UC_2", title: "Creator Two")
+        try await store.upsertChannels([ch1, ch2])
+
+        let themeA = TestFixtures.theme(id: "theme-a", channelNumber: 2, name: "Tech")
+        let themeB = TestFixtures.theme(id: "theme-b", channelNumber: 4, name: "Science")
+        try await store.upsertTheme(themeA)
+        try await store.upsertTheme(themeB)
+
+        try await store.assignChannel("UC_1", toTheme: "theme-a")
+        try await store.assignChannel("UC_1", toTheme: "theme-b")
+        try await store.excludeChannel("UC_2", fromTheme: "theme-a", excludedAt: 1_700_000_000)
+        try await store.excludeChannel("UC_2", fromTheme: "theme-b", excludedAt: 1_700_000_000)
+        _ = try await store.addKeywordRule(ThemeKeywordRule(themeId: "theme-a", ruleType: .include, pattern: "swift"))
+        _ = try await store.addKeywordRule(ThemeKeywordRule(themeId: "theme-b", ruleType: .exclude, pattern: "clickbait"))
+
+        let video = TestFixtures.video(
+            id: "vid_disc_1",
+            channelId: "UC_1",
+            title: "Discovery Video",
+            discoveryThemeId: "theme-a"
+        )
+        try await store.upsertVideo(video)
+
+        let slotA = EPGSlot(themeId: "theme-a", videoId: "vid_disc_1", startTime: 1000, endTime: 1900, curationScore: 0.85)
+        let slotB = EPGSlot(themeId: "theme-b", videoId: "vid_disc_1", startTime: 1000, endTime: 1900, curationScore: 0.75)
+        try await store.replaceAllSlots(forTheme: "theme-a", with: [slotA])
+        try await store.replaceAllSlots(forTheme: "theme-b", with: [slotB])
+
+        // Delete theme-a
+        try await store.deleteTheme(themeId: "theme-a")
+
+        #expect(try await store.fetchTheme(id: "theme-a") == nil)
+        #expect(try await store.fetchChannelIds(forTheme: "theme-a").isEmpty)
+        #expect(try await store.fetchExcludedChannelIds(forTheme: "theme-a").isEmpty)
+        #expect(try await store.fetchKeywordRules(forTheme: "theme-a").isEmpty)
+        #expect(try await store.fetchSlots(forTheme: "theme-a", from: 0, to: 5000).isEmpty)
+
+        // Video remains intact, but discovery_theme_id is SET NULL
+        let updatedVideo = try #require(try await store.fetchVideo(id: "vid_disc_1"))
+        #expect(updatedVideo.discoveryThemeId == nil)
+
+        // theme-b data remains completely untouched
+        #expect(try await store.fetchChannelIds(forTheme: "theme-b") == ["UC_1"])
+        #expect(try await store.fetchExcludedChannelIds(forTheme: "theme-b") == ["UC_2"])
+        #expect(try await store.fetchKeywordRules(forTheme: "theme-b").count == 1)
+        #expect(try await store.fetchSlots(forTheme: "theme-b", from: 0, to: 5000).count == 1)
+    }
+
+    @Test("Deleting a video cascades sponsor_segments and epg_schedule")
+    func videoDeletionCascadesSponsorSegmentsAndSchedule() async throws {
+        let store = try SQLiteDatabaseStore(inMemory: true)
+        try await store.upsertChannel(TestFixtures.channel(id: "UC_1"))
+        try await store.upsertTheme(TestFixtures.theme(id: "theme-1", channelNumber: 2))
+        try await store.upsertVideos([
+            TestFixtures.video(id: "vid_1", channelId: "UC_1"),
+            TestFixtures.video(id: "vid_2", channelId: "UC_1")
+        ])
+
+        try await store.replaceSegments(forVideo: "vid_1", segments: [
+            SponsorSegment(segmentUUID: "seg-1", videoId: "vid_1", category: .sponsor, actionType: .skip, startSec: 10, endSec: 45, votes: 12),
+            SponsorSegment(segmentUUID: "seg-2", videoId: "vid_1", category: .outro, actionType: .skip, startSec: 850, endSec: 900, votes: 4)
+        ])
+        try await store.replaceSegments(forVideo: "vid_2", segments: [
+            SponsorSegment(segmentUUID: "seg-3", videoId: "vid_2", category: .intro, actionType: .skip, startSec: 0, endSec: 15, votes: 3)
+        ])
+        try await store.replaceAllSlots(forTheme: "theme-1", with: [
+            EPGSlot(themeId: "theme-1", videoId: "vid_1", startTime: 1000, endTime: 1900, curationScore: 0.9),
+            EPGSlot(themeId: "theme-1", videoId: "vid_2", startTime: 1900, endTime: 2800, curationScore: 0.8)
+        ])
+
+        // Delete vid_1 directly and verify ON DELETE CASCADE on sponsor_segments and epg_schedule
+        try await store.executeRawSQL("DELETE FROM videos WHERE video_id = 'vid_1';")
+
+        #expect(try await store.fetchVideo(id: "vid_1") == nil)
+        #expect(try await store.fetchSegments(forVideo: "vid_1").isEmpty)
+        #expect(try await store.fetchSegments(forVideo: "vid_2").count == 1)
+
+        let remainingSlots = try await store.fetchSlots(forTheme: "theme-1", from: 0, to: 5000)
+        #expect(remainingSlots.count == 1)
+        #expect(remainingSlots.first?.videoId == "vid_2")
+    }
+
+    @Test("Upserting parent rows updates in place without triggering ON DELETE CASCADE")
+    func upsertInPlaceDoesNotCascadeDeleteChildren() async throws {
+        let store = try SQLiteDatabaseStore(inMemory: true)
+        let ch = TestFixtures.channel(id: "UC_PARENT", title: "Original Name")
+        let theme = TestFixtures.theme(id: "theme-parent", channelNumber: 3, name: "Original Theme")
+        let video = TestFixtures.video(id: "vid_parent", channelId: "UC_PARENT", title: "Original Video", discoveryThemeId: "theme-parent")
+
+        try await store.upsertChannel(ch)
+        try await store.upsertTheme(theme)
+        try await store.assignChannel("UC_PARENT", toTheme: "theme-parent")
+        try await store.upsertVideo(video)
+        try await store.replaceSegments(forVideo: "vid_parent", segments: [
+            SponsorSegment(segmentUUID: "seg-keep", videoId: "vid_parent", category: .sponsor, startSec: 30, endSec: 60)
+        ])
+        try await store.replaceAllSlots(forTheme: "theme-parent", with: [
+            EPGSlot(themeId: "theme-parent", videoId: "vid_parent", startTime: 2000, endTime: 2900, curationScore: 0.7)
+        ])
+
+        // Update all three parent records via upsert
+        var updatedCh = ch
+        updatedCh.title = "Renamed Creator"
+        try await store.upsertChannel(updatedCh)
+
+        var updatedTheme = theme
+        updatedTheme.name = "Renamed Theme"
+        try await store.upsertTheme(updatedTheme)
+
+        var updatedVideo = video
+        updatedVideo.title = "Renamed Video"
+        try await store.upsertVideo(updatedVideo)
+
+        // All dependent child rows must survive intact
+        #expect(try await store.fetchChannelIds(forTheme: "theme-parent") == ["UC_PARENT"])
+        #expect(try await store.fetchSegments(forVideo: "vid_parent").map(\.segmentUUID) == ["seg-keep"])
+        #expect(try await store.fetchSlots(forTheme: "theme-parent", from: 0, to: 5000).count == 1)
+        #expect(try await store.fetchVideo(id: "vid_parent")?.discoveryThemeId == "theme-parent")
+    }
+
+    @Test("Foreign key constraints reject orphan inserts")
+    func foreignKeyConstraintsEnforced() async throws {
+        let store = try SQLiteDatabaseStore(inMemory: true)
+
+        // Video for nonexistent channel must fail
+        await #expect(throws: DomainError.self) {
+            try await store.upsertVideo(TestFixtures.video(id: "vid_orphan", channelId: "UC_MISSING"))
+        }
+
+        // Assign nonexistent channel to nonexistent theme must fail
+        await #expect(throws: DomainError.self) {
+            try await store.assignChannel("UC_MISSING", toTheme: "theme-missing")
+        }
+
+        // Keyword rule for nonexistent theme must fail
+        await #expect(throws: DomainError.self) {
+            _ = try await store.addKeywordRule(ThemeKeywordRule(themeId: "theme-missing", ruleType: .include, pattern: "rust"))
+        }
+    }
+
+    @Test("Upgrades an existing v1 database to v2 adding missing performance indexes while preserving rows")
+    func migratesFromV1ToV2PreservingData() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let dbURL = tempDir.appendingPathComponent("upgrade-v1.sqlite", isDirectory: false)
+
+        // Create a schema v1-only database directly via SQLiteConnection.
+        do {
+            let conn = try SQLiteConnection(path: dbURL.path)
+            try conn.execute("PRAGMA journal_mode = WAL;")
+            try conn.execute("PRAGMA foreign_keys = ON;")
+            let v1 = try #require(DatabaseMigrator.migrations.first(where: { $0.version == 1 }))
+            try conn.inTransaction {
+                for sql in v1.statements {
+                    try conn.execute(sql)
+                }
+                try conn.execute("PRAGMA user_version = 1;")
+                try conn.execute("""
+                    INSERT INTO channels (channel_id, title, is_subscribed, is_blocked, median_views)
+                    VALUES ('UC_V1', 'Legacy V1 Channel', 1, 0, 12000);
+                    """)
+            }
+        }
+
+        let upgraded = try SQLiteDatabaseStore(url: dbURL)
+        #expect(try await upgraded.schemaVersion() == 2)
+        #expect(try await upgraded.fetchChannel(id: "UC_V1")?.title == "Legacy V1 Channel")
+
+        for idx in [
+            "idx_watch_history_source_pct",
+            "idx_videos_channel_flags",
+            "idx_epg_schedule_theme_end"
+        ] {
+            let found = try await upgraded.queryScalarString(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND name = '\(idx)';"
+            )
+            #expect(found == idx)
+        }
+    }
+
+    @Test("SQLiteConnection.inTransaction keeps transactionDepth accurate when COMMIT fails")
+    func inTransactionDoesNotDoubleDecrementOnCommitFailure() throws {
+        let conn = try SQLiteConnection(path: ":memory:")
+        try conn.execute("PRAGMA foreign_keys = ON;")
+        try DatabaseMigrator.migrate(conn)
+
+        // Force COMMIT TRANSACTION to fail via deferred foreign key violation:
+        // body() succeeds, then COMMIT throws SQLITE_CONSTRAINT_FOREIGNKEY.
+        #expect(throws: DomainError.self) {
+            try conn.inTransaction {
+                try conn.execute("PRAGMA defer_foreign_keys = ON;")
+                try conn.execute("""
+                    INSERT INTO videos (
+                        video_id, channel_id, title, published_at, raw_duration_sec,
+                        effective_duration_sec, fetched_at
+                    ) VALUES ('vid_bad_fk', 'UC_DOES_NOT_EXIST', 'Broken FK', 1000, 600, 600, 1000);
+                    """)
+            }
+        }
+
+        // Depth must return to 0 (never -1), and subsequent transactions must succeed cleanly.
+        #expect(conn.transactionDepth == 0)
+
+        try conn.inTransaction {
+            try conn.execute("""
+                INSERT INTO channels (channel_id, title, is_subscribed, is_blocked, median_views)
+                VALUES ('UC_AFTER_FAIL', 'Recovered Channel', 1, 0, 5000);
+                """)
+        }
+        #expect(conn.transactionDepth == 0)
+        #expect(try conn.queryScalarString("SELECT title FROM channels WHERE channel_id = 'UC_AFTER_FAIL';") == "Recovered Channel")
+
+        // Verify nested savepoint rollback preserves outer transaction depth and data.
+        try conn.inTransaction {
+            #expect(conn.transactionDepth == 1)
+            try conn.execute("""
+                INSERT INTO channels (channel_id, title, is_subscribed, is_blocked, median_views)
+                VALUES ('UC_OUTER', 'Outer Channel', 1, 0, 1000);
+                """)
+
+            do {
+                try conn.inTransaction {
+                    #expect(conn.transactionDepth == 2)
+                    try conn.execute("""
+                        INSERT INTO channels (channel_id, title, is_subscribed, is_blocked, median_views)
+                        VALUES ('UC_INNER_ROLLED_BACK', 'Inner Channel', 1, 0, 1000);
+                        """)
+                    throw DomainError.invalidInput("Simulated inner failure")
+                }
+            } catch is DomainError {
+                // Expected nested rollback
+            }
+
+            #expect(conn.transactionDepth == 1)
+        }
+
+        #expect(conn.transactionDepth == 0)
+        #expect(try conn.queryScalarString("SELECT title FROM channels WHERE channel_id = 'UC_OUTER';") == "Outer Channel")
+        #expect(try conn.queryScalarString("SELECT title FROM channels WHERE channel_id = 'UC_INNER_ROLLED_BACK';") == nil)
+    }
+
+    @Test("openWithCorruptionRecovery quarantines corrupt DB + WAL/SHM sidecars and initializes a fresh on-disk DB")
+    func corruptionDetectionAndQuarantineRecovery() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let dbURL = tempDir.appendingPathComponent("tubeguide.sqlite", isDirectory: false)
+        let walURL = URL(fileURLWithPath: dbURL.path + "-wal", isDirectory: false)
+        let shmURL = URL(fileURLWithPath: dbURL.path + "-shm", isDirectory: false)
+
+        let corruptPayload = Data("this-is-definitely-not-a-valid-sqlite-database-header!".utf8)
+        let walPayload = Data("corrupt-wal-bytes".utf8)
+        let shmPayload = Data("corrupt-shm-bytes".utf8)
+        try corruptPayload.write(to: dbURL)
+        try walPayload.write(to: walURL)
+        try shmPayload.write(to: shmURL)
+
+        // Direct strict init(url:) detects SQLITE_NOTADB and fails fast without moving files.
+        #expect(throws: DomainError.self) {
+            _ = try SQLiteDatabaseStore(url: dbURL)
+        }
+        #expect(FileManager.default.fileExists(atPath: dbURL.path))
+
+        // Recovery opener quarantines corrupt files and creates a clean migrated on-disk DB.
+        let fixedDate = Date(timeIntervalSince1970: 1_765_900_000)
+        let (recoveredStore, recovery) = try SQLiteDatabaseStore.openWithCorruptionRecovery(
+            url: dbURL,
+            now: fixedDate
+        )
+
+        let info = try #require(recovery)
+        #expect(recoveredStore.corruptionRecovery == info)
+        #expect(info.originalURL == dbURL)
+        #expect(info.quarantinedURL.lastPathComponent.hasPrefix("tubeguide.sqlite.corrupt-"))
+        #expect(FileManager.default.fileExists(atPath: info.quarantinedURL.path))
+        #expect(try Data(contentsOf: info.quarantinedURL) == corruptPayload)
+        #expect(info.quarantinedSidecarURLs.count == 2)
+        #expect(info.quarantinedSidecarURLs.contains { $0.path.hasSuffix("-wal") })
+        #expect(info.quarantinedSidecarURLs.contains { $0.path.hasSuffix("-shm") })
+        for sidecarURL in info.quarantinedSidecarURLs {
+            #expect(FileManager.default.fileExists(atPath: sidecarURL.path))
+        }
+
+        // Fresh on-disk DB is healthy, in WAL mode, migrated, and persists new writes.
+        #expect(try await recoveredStore.journalMode().lowercased() == "wal")
+        #expect(try await recoveredStore.schemaVersion() == DatabaseMigrator.latestVersion)
+        let savedChannel = TestFixtures.channel(id: "UC_FRESH", title: "Fresh After Recovery")
+        try await recoveredStore.upsertChannel(savedChannel)
+
+        // Subsequent openWithCorruptionRecovery on the healthy DB performs no quarantine.
+        let (reopenedStore, secondRecovery) = try SQLiteDatabaseStore.openWithCorruptionRecovery(
+            url: dbURL,
+            now: fixedDate
+        )
+        #expect(secondRecovery == nil)
+        #expect(reopenedStore.corruptionRecovery == nil)
+        #expect(try await reopenedStore.fetchChannel(id: "UC_FRESH") == savedChannel)
+
+        // In-memory store remains unaffected.
+        let memStore = try SQLiteDatabaseStore(inMemory: true)
+        #expect(memStore.corruptionRecovery == nil)
+    }
+}

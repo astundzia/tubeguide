@@ -1,0 +1,373 @@
+import Foundation
+import Security
+import TubeGuideDomain
+
+// MARK: - Remote API Configuration
+
+/// Local REST API server configuration persisted strictly on this device (`0600` file permissions,
+/// never synced to iCloud) so each machine maintains an independent bearer token and bind policy.
+public struct RemoteAPIConfiguration: Sendable, Codable, Equatable {
+    public static let defaultPort: UInt16 = 17842
+
+    public var isEnabled: Bool
+    public var port: UInt16
+    /// When `false` (default), binds strictly to `127.0.0.1` loopback.
+    /// When `true`, binds to all interfaces (`0.0.0.0`) so trusted LAN controllers can reach the API.
+    public var allowLAN: Bool
+    public var bearerToken: String
+
+    public init(
+        isEnabled: Bool = true,
+        port: UInt16 = RemoteAPIConfiguration.defaultPort,
+        allowLAN: Bool = false,
+        bearerToken: String = RemoteAPIConfiguration.generateBearerToken()
+    ) {
+        self.isEnabled = isEnabled
+        self.port = port
+        self.allowLAN = allowLAN
+        self.bearerToken = bearerToken
+    }
+
+    /// Generates a cryptographically random 256-bit URL-safe bearer token.
+    public static func generateBearerToken() -> String {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        if status == errSecSuccess {
+            return Data(bytes)
+                .base64EncodedString()
+                .replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_")
+                .replacingOccurrences(of: "=", with: "")
+        }
+        // Cryptographic fallback using two UUIDs if SecRandomCopyBytes is unavailable.
+        return UUID().uuidString.replacingOccurrences(of: "-", with: "")
+            + UUID().uuidString.replacingOccurrences(of: "-", with: "")
+    }
+
+    public var bindHostLabel: String {
+        allowLAN ? "0.0.0.0" : "127.0.0.1"
+    }
+
+    public var exampleBaseURL: String {
+        let host = allowLAN ? "<mac-ip-or-hostname>" : "127.0.0.1"
+        return "http://\(host):\(port)"
+    }
+}
+
+// MARK: - Secure Local File Store (0600)
+
+/// Persists `RemoteAPIConfiguration` to a local `0600` JSON file inside Application Support.
+public struct RemoteAPIConfigurationStore: Sendable {
+    public let fileURL: URL
+
+    public init(fileURL: URL = RemoteAPIConfigurationStore.defaultFileURL()) {
+        self.fileURL = fileURL
+    }
+
+    public static func defaultFileURL() -> URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        return appSupport
+            .appendingPathComponent("TubeGuide", isDirectory: true)
+            .appendingPathComponent("remote-api-config.json", isDirectory: false)
+    }
+
+    public func load() -> RemoteAPIConfiguration? {
+        guard let data = try? Data(contentsOf: fileURL),
+              let config = try? JSONDecoder().decode(RemoteAPIConfiguration.self, from: data),
+              !config.bearerToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        return config
+    }
+
+    public func loadOrCreateDefault() -> RemoteAPIConfiguration {
+        if let existing = load() {
+            return existing
+        }
+        let created = RemoteAPIConfiguration()
+        try? save(created)
+        return created
+    }
+
+    public func save(_ configuration: RemoteAPIConfiguration) throws {
+        let fm = FileManager.default
+        let directory = fileURL.deletingLastPathComponent()
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        try? fm.setAttributes([.posixPermissions: NSNumber(value: 0o700)], ofItemAtPath: directory.path)
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let payload = try encoder.encode(configuration)
+
+        let tempURL = directory.appendingPathComponent(".\(fileURL.lastPathComponent).\(UUID().uuidString).tmp")
+        let fd = open(tempURL.path, O_WRONLY | O_CREAT | O_TRUNC, mode_t(0o600))
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        defer { close(fd) }
+
+        let written = payload.withUnsafeBytes { rawBuffer -> Int in
+            guard let base = rawBuffer.baseAddress, rawBuffer.count > 0 else { return 0 }
+            var total = 0
+            while total < rawBuffer.count {
+                let n = Darwin.write(fd, base.advanced(by: total), rawBuffer.count - total)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    return -1
+                }
+                total += n
+            }
+            return total
+        }
+        guard written == payload.count else {
+            let err = Int(errno)
+            unlink(tempURL.path)
+            throw NSError(domain: NSPOSIXErrorDomain, code: err)
+        }
+        _ = fchmod(fd, mode_t(0o600))
+        _ = fsync(fd)
+
+        if Darwin.rename(tempURL.path, fileURL.path) != 0 {
+            let err = Int(errno)
+            unlink(tempURL.path)
+            throw NSError(domain: NSPOSIXErrorDomain, code: err)
+        }
+    }
+
+    public func regenerateToken() throws -> RemoteAPIConfiguration {
+        var config = loadOrCreateDefault()
+        config.bearerToken = RemoteAPIConfiguration.generateBearerToken()
+        try save(config)
+        return config
+    }
+}
+
+// MARK: - REST Request & Response DTOs
+
+public enum RemoteAPIBlockScope: String, Sendable, Codable, Equatable {
+    case theme
+    case global
+}
+
+public struct RemoteAPISkipRequest: Sendable, Codable, Equatable {
+    public var scope: String?
+    public var themeId: String?
+    public var videoId: String?
+
+    public init(scope: String? = nil, themeId: String? = nil, videoId: String? = nil) {
+        self.scope = scope
+        self.themeId = themeId
+        self.videoId = videoId
+    }
+}
+
+public struct RemoteAPIBlockRequest: Sendable, Codable, Equatable {
+    public var scope: String?
+    public var channelId: String?
+    public var themeId: String?
+
+    public init(scope: String? = nil, channelId: String? = nil, themeId: String? = nil) {
+        self.scope = scope
+        self.channelId = channelId
+        self.themeId = themeId
+    }
+}
+
+public struct RemoteAPIChannelChangeRequest: Sendable, Codable, Equatable {
+    public var themeId: String?
+    public var channelNumber: Int?
+    public var delta: Int?
+    public var untune: Bool?
+
+    public init(
+        themeId: String? = nil,
+        channelNumber: Int? = nil,
+        delta: Int? = nil,
+        untune: Bool? = nil
+    ) {
+        self.themeId = themeId
+        self.channelNumber = channelNumber
+        self.delta = delta
+        self.untune = untune
+    }
+}
+
+public struct RemoteAPIMuteRequest: Sendable, Codable, Equatable {
+    public var muted: Bool?
+
+    public init(muted: Bool? = nil) {
+        self.muted = muted
+    }
+}
+
+public struct RemoteAPIVolumeRequest: Sendable, Codable, Equatable {
+    public var volume: Double?
+    public var percent: Int?
+
+    public init(volume: Double? = nil, percent: Int? = nil) {
+        self.volume = volume
+        self.percent = percent
+    }
+}
+
+public struct RemoteAPIAudioNormRequest: Sendable, Codable, Equatable {
+    public var mode: String?
+
+    public init(mode: String? = nil) {
+        self.mode = mode
+    }
+}
+
+public struct RemoteAPIChannelSummary: Sendable, Codable, Equatable {
+    public var themeId: String
+    public var channelNumber: Int
+    public var formattedChannelNumber: String
+    public var name: String
+    public var slotCount: Int
+    public var nowAiringTitle: String?
+
+    public init(
+        themeId: String,
+        channelNumber: Int,
+        formattedChannelNumber: String,
+        name: String,
+        slotCount: Int,
+        nowAiringTitle: String? = nil
+    ) {
+        self.themeId = themeId
+        self.channelNumber = channelNumber
+        self.formattedChannelNumber = formattedChannelNumber
+        self.name = name
+        self.slotCount = slotCount
+        self.nowAiringTitle = nowAiringTitle
+    }
+}
+
+public struct RemoteAPIVideoSummary: Sendable, Codable, Equatable {
+    public var videoId: String
+    public var title: String
+    public var channelId: String
+    public var channelTitle: String
+    public var elapsedSec: Int
+    public var durationSec: Int
+
+    public init(
+        videoId: String,
+        title: String,
+        channelId: String,
+        channelTitle: String,
+        elapsedSec: Int,
+        durationSec: Int
+    ) {
+        self.videoId = videoId
+        self.title = title
+        self.channelId = channelId
+        self.channelTitle = channelTitle
+        self.elapsedSec = elapsedSec
+        self.durationSec = durationSec
+    }
+}
+
+public struct RemoteAPIStatusResponse: Sendable, Codable, Equatable {
+    public var status: String
+    public var isPlaying: Bool
+    public var isMuted: Bool
+    public var volume: Double
+    public var volumePercent: Int
+    public var isFullScreen: Bool
+    public var audioNormalizationMode: String
+    public var activeChannel: RemoteAPIChannelSummary?
+    public var nowAiring: RemoteAPIVideoSummary?
+    public var nextUp: RemoteAPIVideoSummary?
+
+    public init(
+        status: String = "ok",
+        isPlaying: Bool,
+        isMuted: Bool,
+        volume: Double,
+        isFullScreen: Bool,
+        audioNormalizationMode: String,
+        activeChannel: RemoteAPIChannelSummary?,
+        nowAiring: RemoteAPIVideoSummary?,
+        nextUp: RemoteAPIVideoSummary?
+    ) {
+        let clamped = volume.isFinite ? min(1.0, max(0.0, volume)) : 1.0
+        self.status = status
+        self.isPlaying = isPlaying
+        self.isMuted = isMuted
+        self.volume = (clamped * 1000.0).rounded() / 1000.0
+        self.volumePercent = Int((clamped * 100.0).rounded())
+        self.isFullScreen = isFullScreen
+        self.audioNormalizationMode = audioNormalizationMode
+        self.activeChannel = activeChannel
+        self.nowAiring = nowAiring
+        self.nextUp = nextUp
+    }
+}
+
+public struct RemoteAPIChannelsResponse: Sendable, Codable, Equatable {
+    public var channels: [RemoteAPIChannelSummary]
+
+    public init(channels: [RemoteAPIChannelSummary]) {
+        self.channels = channels
+    }
+}
+
+public struct RemoteAPICommandResult: Sendable, Codable, Equatable {
+    public var ok: Bool
+    public var action: String
+    public var message: String
+    public var status: RemoteAPIStatusResponse?
+
+    public init(
+        ok: Bool = true,
+        action: String,
+        message: String,
+        status: RemoteAPIStatusResponse? = nil
+    ) {
+        self.ok = ok
+        self.action = action
+        self.message = message
+        self.status = status
+    }
+}
+
+public struct RemoteAPIErrorResponse: Sendable, Codable, Equatable {
+    public var error: String
+    public var message: String
+
+    public init(error: String, message: String) {
+        self.error = error
+        self.message = message
+    }
+}
+
+public enum RemoteAPIActionError: Error, LocalizedError, Sendable, Equatable {
+    case badRequest(String)
+    case notFound(String)
+    case conflict(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .badRequest(let msg), .notFound(let msg), .conflict(let msg):
+            return msg
+        }
+    }
+
+    public var httpStatusCode: Int {
+        switch self {
+        case .badRequest: return 400
+        case .notFound: return 404
+        case .conflict: return 409
+        }
+    }
+
+    public var errorCode: String {
+        switch self {
+        case .badRequest: return "bad_request"
+        case .notFound: return "not_found"
+        case .conflict: return "conflict"
+        }
+    }
+}

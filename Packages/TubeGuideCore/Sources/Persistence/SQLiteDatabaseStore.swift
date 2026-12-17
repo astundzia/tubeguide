@@ -1,0 +1,1523 @@
+import Darwin
+import Foundation
+import SQLite3
+import TubeGuideDomain
+
+/// Metadata describing an automatic quarantine and recovery of a corrupt on-disk SQLite database.
+public struct DatabaseCorruptionRecovery: Sendable, Equatable {
+    public let originalURL: URL
+    public let quarantinedURL: URL
+    public let quarantinedSidecarURLs: [URL]
+    public let reason: String
+
+    public init(
+        originalURL: URL,
+        quarantinedURL: URL,
+        quarantinedSidecarURLs: [URL],
+        reason: String
+    ) {
+        self.originalURL = originalURL
+        self.quarantinedURL = quarantinedURL
+        self.quarantinedSidecarURLs = quarantinedSidecarURLs
+        self.reason = reason
+    }
+}
+
+/// Thread-safe actor implementing `DatabaseStore` backed by SQLite3 in WAL mode
+/// with foreign key enforcement and versioned schema migrations.
+public actor SQLiteDatabaseStore: DatabaseStore {
+    private static let curationSettingsKey = "curation_settings"
+    private static let sqlInClauseBatchSize = 500
+    private static let defaultBackupBusyTimeoutSec: TimeInterval = 10.0
+    private static let defaultBackupMaxBusyRetries: Int = 500
+
+    private struct CorruptionDetectedError: Error {
+        let underlyingError: DomainError
+        let reason: String
+    }
+
+    private let connection: SQLiteConnection
+    private let databaseURL: URL?
+    public nonisolated let corruptionRecovery: DatabaseCorruptionRecovery?
+    private let jsonEncoder = JSONEncoder()
+    private let sortedJSONEncoder = SQLiteDatabaseStore.makeSortedJSONEncoder()
+    private let jsonDecoder = JSONDecoder()
+
+    private static func makeSortedJSONEncoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return encoder
+    }
+
+    // MARK: - Default Path & Initialization
+
+    /// Returns the default persistent SQLite database URL for the current platform:
+    /// `~/Library/Application Support/TubeGuide/tubeguide.sqlite` on macOS
+    /// (and `Library/Caches/TubeGuide/tubeguide.sqlite` on tvOS).
+    public static func defaultDatabaseURL() -> URL {
+        #if os(tvOS)
+        let baseDirectory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        #else
+        let baseDirectory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+        #endif
+        return baseDirectory
+            .appendingPathComponent("TubeGuide", isDirectory: true)
+            .appendingPathComponent("tubeguide.sqlite", isDirectory: false)
+    }
+
+    /// Opens or creates a SQLite database at the given file URL, creating parent directories if needed.
+    /// Runs `PRAGMA quick_check(1)` to fail fast if the on-disk database or WAL sidecars are corrupt.
+    public init(url: URL) throws {
+        try Self.ensureParentDirectory(for: url)
+        do {
+            let conn = try Self.openConfiguredConnection(at: url.path, verifyIntegrity: true)
+            self.connection = conn
+            self.databaseURL = url
+            self.corruptionRecovery = nil
+        } catch let corruption as CorruptionDetectedError {
+            throw corruption.underlyingError
+        }
+    }
+
+    /// Opens an in-memory SQLite database when `inMemory` is `true`, or opens the
+    /// platform default persistent database at `defaultDatabaseURL()` when `false`.
+    public init(inMemory: Bool = true) throws {
+        if inMemory {
+            let conn = try Self.openConfiguredConnection(at: ":memory:", verifyIntegrity: false)
+            self.connection = conn
+            self.databaseURL = nil
+            self.corruptionRecovery = nil
+        } else {
+            let url = Self.defaultDatabaseURL()
+            try Self.ensureParentDirectory(for: url)
+            do {
+                let conn = try Self.openConfiguredConnection(at: url.path, verifyIntegrity: true)
+                self.connection = conn
+                self.databaseURL = url
+                self.corruptionRecovery = nil
+            } catch let corruption as CorruptionDetectedError {
+                throw corruption.underlyingError
+            }
+        }
+    }
+
+    private init(
+        connection: SQLiteConnection,
+        databaseURL: URL?,
+        corruptionRecovery: DatabaseCorruptionRecovery?
+    ) {
+        self.connection = connection
+        self.databaseURL = databaseURL
+        self.corruptionRecovery = corruptionRecovery
+    }
+
+    /// Opens an on-disk SQLite database with integrity verification (`PRAGMA quick_check(1)`).
+    /// If `SQLITE_CORRUPT`, `SQLITE_NOTADB`, or an integrity check failure is detected, the corrupt
+    /// database file and any `-wal`/`-shm`/`-journal` sidecars are quarantined to
+    /// `<filename>.corrupt-<timestamp>` and a fresh, migrated on-disk database is initialized in place.
+    /// Non-corruption errors (such as permission errors) are rethrown without moving user files.
+    public static func openWithCorruptionRecovery(
+        url: URL,
+        now: Date = Date()
+    ) throws -> (store: SQLiteDatabaseStore, recovery: DatabaseCorruptionRecovery?) {
+        try ensureParentDirectory(for: url)
+        do {
+            let conn = try openConfiguredConnection(at: url.path, verifyIntegrity: true)
+            let store = SQLiteDatabaseStore(
+                connection: conn,
+                databaseURL: url,
+                corruptionRecovery: nil
+            )
+            return (store, nil)
+        } catch let corruption as CorruptionDetectedError {
+            let recovery = try quarantineCorruptDatabaseFiles(
+                at: url,
+                reason: corruption.reason,
+                now: now
+            )
+            do {
+                let freshConn = try openConfiguredConnection(at: url.path, verifyIntegrity: true)
+                let store = SQLiteDatabaseStore(
+                    connection: freshConn,
+                    databaseURL: url,
+                    corruptionRecovery: recovery
+                )
+                return (store, recovery)
+            } catch let secondCorruption as CorruptionDetectedError {
+                throw secondCorruption.underlyingError
+            }
+        }
+    }
+
+    private static func ensureParentDirectory(for url: URL) throws {
+        let parentDirectory = url.deletingLastPathComponent()
+        do {
+            try FileManager.default.createDirectory(at: parentDirectory, withIntermediateDirectories: true)
+        } catch {
+            throw DomainError.persistenceError("Failed to create database directory at \(parentDirectory.path): \(error.localizedDescription)")
+        }
+    }
+
+    private static func openConfiguredConnection(
+        at path: String,
+        verifyIntegrity: Bool
+    ) throws -> SQLiteConnection {
+        let conn = try SQLiteConnection(path: path)
+        try configureAndMigrate(conn, verifyIntegrity: verifyIntegrity)
+        return conn
+    }
+
+    private static func configureAndMigrate(
+        _ connection: SQLiteConnection,
+        verifyIntegrity: Bool
+    ) throws {
+        try connection.execute("PRAGMA busy_timeout = 5000;")
+
+        if verifyIntegrity {
+            let checkResult: String?
+            do {
+                checkResult = try connection.queryScalarString("PRAGMA quick_check(1);")
+            } catch let error as DomainError {
+                if SQLiteConnection.isCorruptionResultCode(connection.lastErrorCode) {
+                    throw CorruptionDetectedError(
+                        underlyingError: error,
+                        reason: "SQLite integrity check failed (code \(connection.lastErrorCode)): \(connection.lastErrorMessage)"
+                    )
+                }
+                throw error
+            }
+
+            let normalized = checkResult?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            if normalized != "ok" {
+                let detail = checkResult ?? "empty result"
+                let domainError = DomainError.persistenceError(
+                    "SQLite quick_check(1) detected database corruption: \(detail)"
+                )
+                throw CorruptionDetectedError(
+                    underlyingError: domainError,
+                    reason: "PRAGMA quick_check(1) returned: \(detail)"
+                )
+            }
+        }
+
+        do {
+            try connection.execute("PRAGMA journal_mode = WAL;")
+            try connection.execute("PRAGMA foreign_keys = ON;")
+            try DatabaseMigrator.migrate(connection)
+        } catch let error as DomainError {
+            if verifyIntegrity && SQLiteConnection.isCorruptionResultCode(connection.lastErrorCode) {
+                throw CorruptionDetectedError(
+                    underlyingError: error,
+                    reason: "SQLite reported corruption during open/migration (code \(connection.lastErrorCode)): \(connection.lastErrorMessage)"
+                )
+            }
+            throw error
+        }
+    }
+
+    private static func quarantineTimestamp(from date: Date) -> String {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0) ?? .gmt
+        let comps = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
+        return String(
+            format: "%04d%02d%02d-%02d%02d%02dZ",
+            comps.year ?? 1970,
+            comps.month ?? 1,
+            comps.day ?? 1,
+            comps.hour ?? 0,
+            comps.minute ?? 0,
+            comps.second ?? 0
+        )
+    }
+
+    private static func quarantineCorruptDatabaseFiles(
+        at url: URL,
+        reason: String,
+        now: Date
+    ) throws -> DatabaseCorruptionRecovery {
+        let fileManager = FileManager.default
+        let baseStamp = quarantineTimestamp(from: now)
+        var baseQuarantinePath = "\(url.path).corrupt-\(baseStamp)"
+        if fileManager.fileExists(atPath: baseQuarantinePath)
+            || fileManager.fileExists(atPath: baseQuarantinePath + "-wal")
+            || fileManager.fileExists(atPath: baseQuarantinePath + "-shm")
+            || fileManager.fileExists(atPath: baseQuarantinePath + "-journal")
+        {
+            baseQuarantinePath = "\(url.path).corrupt-\(baseStamp)-\(UUID().uuidString.prefix(8))"
+        }
+
+        let quarantinedMainURL = URL(fileURLWithPath: baseQuarantinePath, isDirectory: false)
+        if fileManager.fileExists(atPath: url.path) {
+            do {
+                try fileManager.moveItem(at: url, to: quarantinedMainURL)
+            } catch {
+                throw DomainError.persistenceError(
+                    "Failed to quarantine corrupt database from \(url.path) to \(quarantinedMainURL.path): \(error.localizedDescription)"
+                )
+            }
+        }
+
+        var quarantinedSidecars: [URL] = []
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let sourceSidecarPath = url.path + suffix
+            guard fileManager.fileExists(atPath: sourceSidecarPath) else { continue }
+            let destSidecarURL = URL(fileURLWithPath: baseQuarantinePath + suffix, isDirectory: false)
+            do {
+                try fileManager.moveItem(
+                    at: URL(fileURLWithPath: sourceSidecarPath, isDirectory: false),
+                    to: destSidecarURL
+                )
+                quarantinedSidecars.append(destSidecarURL)
+            } catch {
+                throw DomainError.persistenceError(
+                    "Failed to quarantine corrupt database sidecar \(sourceSidecarPath): \(error.localizedDescription)"
+                )
+            }
+        }
+
+        return DatabaseCorruptionRecovery(
+            originalURL: url,
+            quarantinedURL: quarantinedMainURL,
+            quarantinedSidecarURLs: quarantinedSidecars,
+            reason: reason
+        )
+    }
+
+    // MARK: - Diagnostics & Test Inspection
+
+    public func journalMode() throws -> String {
+        try connection.queryScalarString("PRAGMA journal_mode;") ?? ""
+    }
+
+    public func foreignKeysEnabled() throws -> Bool {
+        (try connection.queryScalarInt("PRAGMA foreign_keys;") ?? 0) != 0
+    }
+
+    public func schemaVersion() throws -> Int {
+        try connection.queryScalarInt("PRAGMA user_version;") ?? 0
+    }
+
+    internal func executeRawSQL(_ sql: String) throws {
+        try connection.execute(sql)
+    }
+
+    internal func queryScalarInt(_ sql: String) throws -> Int? {
+        try connection.queryScalarInt(sql)
+    }
+
+    internal func queryScalarString(_ sql: String) throws -> String? {
+        try connection.queryScalarString(sql)
+    }
+
+    // MARK: - Backup
+
+    public func backupDatabase(to destinationURL: URL) async throws {
+        try await backupDatabase(
+            to: destinationURL,
+            busyTimeoutSec: Self.defaultBackupBusyTimeoutSec,
+            maxBusyRetries: Self.defaultBackupMaxBusyRetries
+        )
+    }
+
+    internal func backupDatabase(
+        to destinationURL: URL,
+        busyTimeoutSec: TimeInterval,
+        maxBusyRetries: Int
+    ) async throws {
+        if let activeURL = databaseURL {
+            let activeFamily = [
+                activeURL,
+                URL(fileURLWithPath: activeURL.path + "-wal", isDirectory: false),
+                URL(fileURLWithPath: activeURL.path + "-shm", isDirectory: false)
+            ]
+            if activeFamily.contains(where: { Self.isSameFilePath($0, destinationURL) }) {
+                throw DomainError.invalidInput("Backup destination URL must differ from the active database URL.")
+            }
+        }
+
+        let fileManager = FileManager.default
+        var destinationIsDir: ObjCBool = false
+        if fileManager.fileExists(atPath: destinationURL.path, isDirectory: &destinationIsDir),
+           destinationIsDir.boolValue
+        {
+            throw DomainError.invalidInput("Backup destination URL must be a file path, not a directory.")
+        }
+
+        let parentDirectory = destinationURL.deletingLastPathComponent()
+        do {
+            try fileManager.createDirectory(at: parentDirectory, withIntermediateDirectories: true)
+        } catch {
+            throw DomainError.persistenceError("Failed to create backup directory at \(parentDirectory.path): \(error.localizedDescription)")
+        }
+
+        // Write to a sibling temporary file in the destination directory so any existing
+        // backup remains intact if backup initialization, stepping, or flushing fails.
+        let tempURL = parentDirectory.appendingPathComponent(
+            ".tubeguide-backup-\(UUID().uuidString).sqlite",
+            isDirectory: false
+        )
+        var didCommitSwap = false
+        defer {
+            if !didCommitSwap {
+                for tempPath in [tempURL.path, tempURL.path + "-wal", tempURL.path + "-shm"]
+                    where fileManager.fileExists(atPath: tempPath)
+                {
+                    try? fileManager.removeItem(atPath: tempPath)
+                }
+            }
+        }
+
+        do {
+            let destinationConnection = try SQLiteConnection(path: tempURL.path)
+
+            guard let backup = sqlite3_backup_init(destinationConnection.pointer, "main", connection.pointer, "main") else {
+                throw DomainError.persistenceError("sqlite3_backup_init failed: \(destinationConnection.lastErrorMessage)")
+            }
+
+            let effectiveMaxRetries = max(1, maxBusyRetries)
+            let deadline = ProcessInfo.processInfo.systemUptime + max(0.01, busyTimeoutSec)
+            var stepResult: Int32 = SQLITE_OK
+            var busyRetries = 0
+            var timedOut = false
+            var cancelled = false
+
+            repeat {
+                if Task.isCancelled {
+                    cancelled = true
+                    break
+                }
+                stepResult = sqlite3_backup_step(backup, -1)
+                if stepResult == SQLITE_BUSY || stepResult == SQLITE_LOCKED {
+                    busyRetries += 1
+                    if busyRetries >= effectiveMaxRetries || ProcessInfo.processInfo.systemUptime >= deadline {
+                        timedOut = true
+                        break
+                    }
+                    sqlite3_sleep(5)
+                }
+            } while stepResult == SQLITE_OK || stepResult == SQLITE_BUSY || stepResult == SQLITE_LOCKED
+
+            let finishResult = sqlite3_backup_finish(backup)
+
+            if cancelled {
+                throw CancellationError()
+            }
+            if timedOut {
+                throw DomainError.persistenceError(
+                    "SQLite backup timed out after \(busyRetries) retries due to lock contention (code \(stepResult))."
+                )
+            }
+            if stepResult != SQLITE_DONE {
+                throw DomainError.persistenceError(
+                    "sqlite3_backup_step failed (code \(stepResult)): \(destinationConnection.lastErrorMessage)"
+                )
+            }
+            if finishResult != SQLITE_OK {
+                throw DomainError.persistenceError(
+                    "sqlite3_backup_finish failed (code \(finishResult)): \(destinationConnection.lastErrorMessage)"
+                )
+            }
+        }
+
+        // Destination SQLiteConnection is now closed; atomically swap the temp file into place.
+        guard Darwin.rename(tempURL.path, destinationURL.path) == 0 else {
+            let err = errno
+            let message = Darwin.strerror(err).map { String(cString: $0) } ?? "errno \(err)"
+            throw DomainError.persistenceError(
+                "Failed to atomically replace backup file at \(destinationURL.path): \(message) (errno \(err))"
+            )
+        }
+        didCommitSwap = true
+
+        // Remove any stale WAL/SHM sidecars left behind from a prior WAL-mode open of destinationURL.
+        for stalePath in [
+            destinationURL.path + "-wal",
+            destinationURL.path + "-shm",
+            tempURL.path + "-wal",
+            tempURL.path + "-shm"
+        ] where fileManager.fileExists(atPath: stalePath) {
+            try? fileManager.removeItem(atPath: stalePath)
+        }
+    }
+
+    private static func isSameFilePath(_ urlA: URL, _ urlB: URL) -> Bool {
+        let canonicalA = urlA.resolvingSymlinksInPath().standardizedFileURL
+        let canonicalB = urlB.resolvingSymlinksInPath().standardizedFileURL
+        if canonicalA.path == canonicalB.path {
+            return true
+        }
+
+        var statA = stat()
+        var statB = stat()
+        if stat(canonicalA.path, &statA) == 0 && stat(canonicalB.path, &statB) == 0 {
+            if statA.st_dev == statB.st_dev && statA.st_ino == statB.st_ino {
+                return true
+            }
+        }
+        if stat(urlA.path, &statA) == 0 && stat(urlB.path, &statB) == 0 {
+            if statA.st_dev == statB.st_dev && statA.st_ino == statB.st_ino {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+// MARK: - ChannelRepository
+
+extension SQLiteDatabaseStore {
+    private static let channelSelectColumns = """
+        channel_id, title, handle, thumbnail_url, is_subscribed, is_blocked,
+        median_views, rss_etag, rss_last_modified, last_polled_at
+        """
+
+    private static let channelUpsertSQL = """
+        INSERT INTO channels (
+            channel_id, title, handle, thumbnail_url, is_subscribed, is_blocked,
+            median_views, rss_etag, rss_last_modified, last_polled_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(channel_id) DO UPDATE SET
+            title = excluded.title,
+            handle = excluded.handle,
+            thumbnail_url = excluded.thumbnail_url,
+            is_subscribed = excluded.is_subscribed,
+            is_blocked = excluded.is_blocked,
+            median_views = excluded.median_views,
+            rss_etag = excluded.rss_etag,
+            rss_last_modified = excluded.rss_last_modified,
+            last_polled_at = excluded.last_polled_at;
+        """
+
+    public func upsertChannel(_ channel: Channel) async throws {
+        let stmt = try connection.prepare(Self.channelUpsertSQL)
+        try bindChannel(channel, to: stmt)
+        try stmt.stepDone()
+    }
+
+    public func upsertChannels(_ channels: [Channel]) async throws {
+        guard !channels.isEmpty else { return }
+        try connection.inTransaction {
+            let stmt = try connection.prepare(Self.channelUpsertSQL)
+            for channel in channels {
+                try bindChannel(channel, to: stmt)
+                try stmt.stepDone()
+                try stmt.reset()
+            }
+        }
+    }
+
+    public func fetchChannel(id: String) async throws -> Channel? {
+        let stmt = try connection.prepare("SELECT \(Self.channelSelectColumns) FROM channels WHERE channel_id = ?;")
+        try stmt.bindText(id, at: 1)
+        guard try stmt.step() else { return nil }
+        return readChannel(from: stmt)
+    }
+
+    public func fetchAllChannels() async throws -> [Channel] {
+        let stmt = try connection.prepare("SELECT \(Self.channelSelectColumns) FROM channels ORDER BY title COLLATE NOCASE ASC, channel_id ASC;")
+        var results: [Channel] = []
+        while try stmt.step() {
+            results.append(readChannel(from: stmt))
+        }
+        return results
+    }
+
+    public func fetchSubscribedChannels() async throws -> [Channel] {
+        let stmt = try connection.prepare("SELECT \(Self.channelSelectColumns) FROM channels WHERE is_subscribed = 1 ORDER BY title COLLATE NOCASE ASC, channel_id ASC;")
+        var results: [Channel] = []
+        while try stmt.step() {
+            results.append(readChannel(from: stmt))
+        }
+        return results
+    }
+
+    public func fetchBlockedChannels() async throws -> [Channel] {
+        let stmt = try connection.prepare("SELECT \(Self.channelSelectColumns) FROM channels WHERE is_blocked = 1 ORDER BY title COLLATE NOCASE ASC, channel_id ASC;")
+        var results: [Channel] = []
+        while try stmt.step() {
+            results.append(readChannel(from: stmt))
+        }
+        return results
+    }
+
+    public func setChannelBlocked(channelId: String, isBlocked: Bool) async throws {
+        let stmt = try connection.prepare("UPDATE channels SET is_blocked = ? WHERE channel_id = ?;")
+        try stmt.bindBool(isBlocked, at: 1)
+        try stmt.bindText(channelId, at: 2)
+        try stmt.stepDone()
+    }
+
+    public func updateChannelRSSMetadata(channelId: String, etag: String?, lastModified: String?, lastPolledAt: Int) async throws {
+        let stmt = try connection.prepare("UPDATE channels SET rss_etag = ?, rss_last_modified = ?, last_polled_at = ? WHERE channel_id = ?;")
+        try stmt.bindText(etag, at: 1)
+        try stmt.bindText(lastModified, at: 2)
+        try stmt.bindInt(lastPolledAt, at: 3)
+        try stmt.bindText(channelId, at: 4)
+        try stmt.stepDone()
+    }
+
+    public func updateChannelMedianViews(channelId: String, medianViews: Int) async throws {
+        let stmt = try connection.prepare("UPDATE channels SET median_views = ? WHERE channel_id = ?;")
+        try stmt.bindInt(medianViews, at: 1)
+        try stmt.bindText(channelId, at: 2)
+        try stmt.stepDone()
+    }
+
+    private func bindChannel(_ channel: Channel, to stmt: SQLiteStatement) throws {
+        try stmt.bindText(channel.channelId, at: 1)
+        try stmt.bindText(channel.title, at: 2)
+        try stmt.bindText(channel.handle, at: 3)
+        try stmt.bindText(channel.thumbnailURL, at: 4)
+        try stmt.bindBool(channel.isSubscribed, at: 5)
+        try stmt.bindBool(channel.isBlocked, at: 6)
+        try stmt.bindInt(channel.medianViews, at: 7)
+        try stmt.bindText(channel.rssETag, at: 8)
+        try stmt.bindText(channel.rssLastModified, at: 9)
+        try stmt.bindInt(channel.lastPolledAt, at: 10)
+    }
+
+    private func readChannel(from stmt: SQLiteStatement) -> Channel {
+        Channel(
+            channelId: stmt.columnString(0),
+            title: stmt.columnString(1),
+            handle: stmt.columnOptionalString(2),
+            thumbnailURL: stmt.columnOptionalString(3),
+            isSubscribed: stmt.columnBool(4),
+            isBlocked: stmt.columnBool(5),
+            medianViews: stmt.columnInt(6),
+            rssETag: stmt.columnOptionalString(7),
+            rssLastModified: stmt.columnOptionalString(8),
+            lastPolledAt: stmt.columnOptionalInt(9)
+        )
+    }
+}
+
+// MARK: - ThemeRepository
+
+extension SQLiteDatabaseStore {
+    private static let themeSelectColumns = """
+        theme_id, channel_number, name, color_hex, icon_name, is_active,
+        min_duration_sec, max_duration_sec, allow_shorts, discovery_queries, sort_order
+        """
+
+    public func upsertTheme(_ theme: Theme) async throws {
+        let queriesJSON = try PersistenceJSONCodec.encodeStringArray(theme.discoveryQueries, using: jsonEncoder)
+        let stmt = try connection.prepare("""
+            INSERT INTO themes (
+                theme_id, channel_number, name, color_hex, icon_name, is_active,
+                min_duration_sec, max_duration_sec, allow_shorts, discovery_queries, sort_order
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(theme_id) DO UPDATE SET
+                channel_number = excluded.channel_number,
+                name = excluded.name,
+                color_hex = excluded.color_hex,
+                icon_name = excluded.icon_name,
+                is_active = excluded.is_active,
+                min_duration_sec = excluded.min_duration_sec,
+                max_duration_sec = excluded.max_duration_sec,
+                allow_shorts = excluded.allow_shorts,
+                discovery_queries = excluded.discovery_queries,
+                sort_order = excluded.sort_order;
+            """)
+        try stmt.bindText(theme.themeId, at: 1)
+        try stmt.bindInt(theme.channelNumber, at: 2)
+        try stmt.bindText(theme.name, at: 3)
+        try stmt.bindText(theme.colorHex, at: 4)
+        try stmt.bindText(theme.iconName, at: 5)
+        try stmt.bindBool(theme.isActive, at: 6)
+        try stmt.bindInt(theme.minDurationSec, at: 7)
+        try stmt.bindInt(theme.maxDurationSec, at: 8)
+        try stmt.bindBool(theme.allowShorts, at: 9)
+        try stmt.bindText(queriesJSON, at: 10)
+        try stmt.bindInt(theme.sortOrder, at: 11)
+        try stmt.stepDone()
+    }
+
+    public func deleteTheme(themeId: String) async throws {
+        let stmt = try connection.prepare("DELETE FROM themes WHERE theme_id = ?;")
+        try stmt.bindText(themeId, at: 1)
+        try stmt.stepDone()
+    }
+
+    public func fetchTheme(id: String) async throws -> Theme? {
+        let stmt = try connection.prepare("SELECT \(Self.themeSelectColumns) FROM themes WHERE theme_id = ?;")
+        try stmt.bindText(id, at: 1)
+        guard try stmt.step() else { return nil }
+        return try readTheme(from: stmt)
+    }
+
+    public func fetchAllThemes() async throws -> [Theme] {
+        let stmt = try connection.prepare("SELECT \(Self.themeSelectColumns) FROM themes ORDER BY sort_order ASC, channel_number ASC;")
+        var results: [Theme] = []
+        while try stmt.step() {
+            results.append(try readTheme(from: stmt))
+        }
+        return results
+    }
+
+    public func fetchActiveThemes() async throws -> [Theme] {
+        let stmt = try connection.prepare("SELECT \(Self.themeSelectColumns) FROM themes WHERE is_active = 1 ORDER BY sort_order ASC, channel_number ASC;")
+        var results: [Theme] = []
+        while try stmt.step() {
+            results.append(try readTheme(from: stmt))
+        }
+        return results
+    }
+
+    public func assignChannel(_ channelId: String, toTheme themeId: String) async throws {
+        let stmt = try connection.prepare("""
+            INSERT INTO theme_channels (theme_id, channel_id)
+            VALUES (?, ?)
+            ON CONFLICT(theme_id, channel_id) DO NOTHING;
+            """)
+        try stmt.bindText(themeId, at: 1)
+        try stmt.bindText(channelId, at: 2)
+        try stmt.stepDone()
+    }
+
+    public func removeChannel(_ channelId: String, fromTheme themeId: String) async throws {
+        let stmt = try connection.prepare("DELETE FROM theme_channels WHERE theme_id = ? AND channel_id = ?;")
+        try stmt.bindText(themeId, at: 1)
+        try stmt.bindText(channelId, at: 2)
+        try stmt.stepDone()
+    }
+
+    public func fetchChannelIds(forTheme themeId: String) async throws -> Set<String> {
+        let stmt = try connection.prepare("SELECT channel_id FROM theme_channels WHERE theme_id = ?;")
+        try stmt.bindText(themeId, at: 1)
+        var ids: Set<String> = []
+        while try stmt.step() {
+            ids.insert(stmt.columnString(0))
+        }
+        return ids
+    }
+
+    public func excludeChannel(_ channelId: String, fromTheme themeId: String, excludedAt: Int) async throws {
+        let stmt = try connection.prepare("""
+            INSERT INTO theme_excluded_channels (theme_id, channel_id, excluded_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(theme_id, channel_id) DO UPDATE SET
+                excluded_at = excluded.excluded_at;
+            """)
+        try stmt.bindText(themeId, at: 1)
+        try stmt.bindText(channelId, at: 2)
+        try stmt.bindInt(excludedAt, at: 3)
+        try stmt.stepDone()
+    }
+
+    public func removeExcludedChannel(_ channelId: String, fromTheme themeId: String) async throws {
+        let stmt = try connection.prepare("DELETE FROM theme_excluded_channels WHERE theme_id = ? AND channel_id = ?;")
+        try stmt.bindText(themeId, at: 1)
+        try stmt.bindText(channelId, at: 2)
+        try stmt.stepDone()
+    }
+
+    public func fetchExcludedChannelIds(forTheme themeId: String) async throws -> Set<String> {
+        let stmt = try connection.prepare("SELECT channel_id FROM theme_excluded_channels WHERE theme_id = ?;")
+        try stmt.bindText(themeId, at: 1)
+        var ids: Set<String> = []
+        while try stmt.step() {
+            ids.insert(stmt.columnString(0))
+        }
+        return ids
+    }
+
+    public func fetchAllThemeExclusions() async throws -> [ThemeExcludedChannel] {
+        let stmt = try connection.prepare("""
+            SELECT theme_id, channel_id, excluded_at
+            FROM theme_excluded_channels
+            ORDER BY excluded_at DESC, theme_id ASC, channel_id ASC;
+            """)
+        var results: [ThemeExcludedChannel] = []
+        while try stmt.step() {
+            results.append(ThemeExcludedChannel(
+                themeId: stmt.columnString(0),
+                channelId: stmt.columnString(1),
+                excludedAt: stmt.columnInt(2)
+            ))
+        }
+        return results
+    }
+
+    public func addKeywordRule(_ rule: ThemeKeywordRule) async throws -> ThemeKeywordRule {
+        var saved = rule
+        if let explicitId = rule.ruleId {
+            let stmt = try connection.prepare("""
+                INSERT INTO theme_keyword_rules (rule_id, theme_id, rule_type, pattern)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(rule_id) DO UPDATE SET
+                    theme_id = excluded.theme_id,
+                    rule_type = excluded.rule_type,
+                    pattern = excluded.pattern;
+                """)
+            try stmt.bindInt64(explicitId, at: 1)
+            try stmt.bindText(rule.themeId, at: 2)
+            try stmt.bindText(rule.ruleType.rawValue, at: 3)
+            try stmt.bindText(rule.pattern, at: 4)
+            try stmt.stepDone()
+            saved.ruleId = explicitId
+        } else {
+            let stmt = try connection.prepare("""
+                INSERT INTO theme_keyword_rules (theme_id, rule_type, pattern)
+                VALUES (?, ?, ?);
+                """)
+            try stmt.bindText(rule.themeId, at: 1)
+            try stmt.bindText(rule.ruleType.rawValue, at: 2)
+            try stmt.bindText(rule.pattern, at: 3)
+            try stmt.stepDone()
+            saved.ruleId = connection.lastInsertRowID
+        }
+        return saved
+    }
+
+    public func deleteKeywordRule(ruleId: Int64) async throws {
+        let stmt = try connection.prepare("DELETE FROM theme_keyword_rules WHERE rule_id = ?;")
+        try stmt.bindInt64(ruleId, at: 1)
+        try stmt.stepDone()
+    }
+
+    public func fetchKeywordRules(forTheme themeId: String) async throws -> [ThemeKeywordRule] {
+        let stmt = try connection.prepare("""
+            SELECT rule_id, theme_id, rule_type, pattern
+            FROM theme_keyword_rules
+            WHERE theme_id = ?
+            ORDER BY rule_id ASC;
+            """)
+        try stmt.bindText(themeId, at: 1)
+        var rules: [ThemeKeywordRule] = []
+        while try stmt.step() {
+            let ruleTypeRaw = stmt.columnString(2)
+            guard let ruleType = ThemeKeywordRule.RuleType(rawValue: ruleTypeRaw) else {
+                throw DomainError.persistenceError("Invalid theme_keyword_rules.rule_type value: '\(ruleTypeRaw)'")
+            }
+            rules.append(ThemeKeywordRule(
+                ruleId: stmt.columnInt64(0),
+                themeId: stmt.columnString(1),
+                ruleType: ruleType,
+                pattern: stmt.columnString(3)
+            ))
+        }
+        return rules
+    }
+
+    private func readTheme(from stmt: SQLiteStatement) throws -> Theme {
+        let queriesJSON = stmt.columnString(9)
+        let queries = try PersistenceJSONCodec.decodeStringArray(queriesJSON, using: jsonDecoder)
+        return Theme(
+            themeId: stmt.columnString(0),
+            channelNumber: stmt.columnInt(1),
+            name: stmt.columnString(2),
+            colorHex: stmt.columnString(3),
+            iconName: stmt.columnString(4),
+            isActive: stmt.columnBool(5),
+            minDurationSec: stmt.columnInt(6),
+            maxDurationSec: stmt.columnInt(7),
+            allowShorts: stmt.columnBool(8),
+            discoveryQueries: queries,
+            sortOrder: stmt.columnInt(10)
+        )
+    }
+}
+
+// MARK: - VideoRepository
+
+extension SQLiteDatabaseStore {
+    private static let videoSelectColumns = """
+        video_id, channel_id, title, description, published_at, raw_duration_sec,
+        effective_duration_sec, view_count, like_count, thumbnail_url, tags_json,
+        category_id, is_short, is_live_or_upcoming, is_unavailable, is_dismissed,
+        discovery_theme_id, fetched_at
+        """
+
+    private static let videoUpsertSQL = """
+        INSERT INTO videos (
+            video_id, channel_id, title, description, published_at, raw_duration_sec,
+            effective_duration_sec, view_count, like_count, thumbnail_url, tags_json,
+            category_id, is_short, is_live_or_upcoming, is_unavailable, is_dismissed,
+            discovery_theme_id, fetched_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(video_id) DO UPDATE SET
+            channel_id = excluded.channel_id,
+            title = excluded.title,
+            description = excluded.description,
+            published_at = excluded.published_at,
+            raw_duration_sec = excluded.raw_duration_sec,
+            effective_duration_sec = excluded.effective_duration_sec,
+            view_count = excluded.view_count,
+            like_count = excluded.like_count,
+            thumbnail_url = excluded.thumbnail_url,
+            tags_json = excluded.tags_json,
+            category_id = excluded.category_id,
+            is_short = excluded.is_short,
+            is_live_or_upcoming = excluded.is_live_or_upcoming,
+            is_unavailable = excluded.is_unavailable,
+            is_dismissed = excluded.is_dismissed,
+            discovery_theme_id = excluded.discovery_theme_id,
+            fetched_at = excluded.fetched_at;
+        """
+
+    public func upsertVideo(_ video: Video) async throws {
+        let stmt = try connection.prepare(Self.videoUpsertSQL)
+        try bindVideo(video, to: stmt)
+        try stmt.stepDone()
+    }
+
+    public func upsertVideos(_ videos: [Video]) async throws {
+        guard !videos.isEmpty else { return }
+        try connection.inTransaction {
+            let stmt = try connection.prepare(Self.videoUpsertSQL)
+            for video in videos {
+                try bindVideo(video, to: stmt)
+                try stmt.stepDone()
+                try stmt.reset()
+            }
+        }
+    }
+
+    public func fetchVideo(id: String) async throws -> Video? {
+        let stmt = try connection.prepare("SELECT \(Self.videoSelectColumns) FROM videos WHERE video_id = ?;")
+        try stmt.bindText(id, at: 1)
+        guard try stmt.step() else { return nil }
+        return try readVideo(from: stmt)
+    }
+
+    public func fetchVideos(ids: [String]) async throws -> [Video] {
+        guard !ids.isEmpty else { return [] }
+        let uniqueIds = Array(Set(ids))
+        var results: [Video] = []
+
+        var offset = 0
+        while offset < uniqueIds.count {
+            let end = min(offset + Self.sqlInClauseBatchSize, uniqueIds.count)
+            let batch = Array(uniqueIds[offset..<end])
+            let placeholders = Array(repeating: "?", count: batch.count).joined(separator: ", ")
+            let stmt = try connection.prepare("SELECT \(Self.videoSelectColumns) FROM videos WHERE video_id IN (\(placeholders));")
+            for (index, videoId) in batch.enumerated() {
+                try stmt.bindText(videoId, at: Int32(index + 1))
+            }
+            while try stmt.step() {
+                results.append(try readVideo(from: stmt))
+            }
+            offset = end
+        }
+
+        results.sort { lhs, rhs in
+            if lhs.publishedAt != rhs.publishedAt {
+                return lhs.publishedAt > rhs.publishedAt
+            }
+            return lhs.videoId < rhs.videoId
+        }
+        return results
+    }
+
+    public func fetchAllVideos() async throws -> [Video] {
+        let stmt = try connection.prepare("SELECT \(Self.videoSelectColumns) FROM videos ORDER BY published_at DESC, video_id ASC;")
+        var results: [Video] = []
+        while try stmt.step() {
+            results.append(try readVideo(from: stmt))
+        }
+        return results
+    }
+
+    public func fetchCandidateVideos() async throws -> [Video] {
+        let stmt = try connection.prepare("""
+            SELECT \(Self.videoSelectColumns)
+            FROM videos
+            WHERE is_unavailable = 0 AND is_live_or_upcoming = 0 AND is_dismissed = 0
+            ORDER BY published_at DESC, video_id ASC;
+            """)
+        var results: [Video] = []
+        while try stmt.step() {
+            results.append(try readVideo(from: stmt))
+        }
+        return results
+    }
+
+    public func updateEffectiveDuration(videoId: String, effectiveDurationSec: Int) async throws {
+        let stmt = try connection.prepare("UPDATE videos SET effective_duration_sec = ? WHERE video_id = ?;")
+        try stmt.bindInt(effectiveDurationSec, at: 1)
+        try stmt.bindText(videoId, at: 2)
+        try stmt.stepDone()
+    }
+
+    public func setVideoDismissed(videoId: String, isDismissed: Bool) async throws {
+        let stmt = try connection.prepare("UPDATE videos SET is_dismissed = ? WHERE video_id = ?;")
+        try stmt.bindBool(isDismissed, at: 1)
+        try stmt.bindText(videoId, at: 2)
+        try stmt.stepDone()
+    }
+
+    public func setVideoUnavailable(videoId: String, isUnavailable: Bool) async throws {
+        let stmt = try connection.prepare("UPDATE videos SET is_unavailable = ? WHERE video_id = ?;")
+        try stmt.bindBool(isUnavailable, at: 1)
+        try stmt.bindText(videoId, at: 2)
+        try stmt.stepDone()
+    }
+
+    private func bindVideo(_ video: Video, to stmt: SQLiteStatement) throws {
+        let tagsJSON = try PersistenceJSONCodec.encodeStringArray(video.tags, using: jsonEncoder)
+        try stmt.bindText(video.videoId, at: 1)
+        try stmt.bindText(video.channelId, at: 2)
+        try stmt.bindText(video.title, at: 3)
+        try stmt.bindText(video.description, at: 4)
+        try stmt.bindInt(video.publishedAt, at: 5)
+        try stmt.bindInt(video.rawDurationSec, at: 6)
+        try stmt.bindInt(video.effectiveDurationSec, at: 7)
+        try stmt.bindInt(video.viewCount, at: 8)
+        try stmt.bindInt(video.likeCount, at: 9)
+        try stmt.bindText(video.thumbnailURL, at: 10)
+        try stmt.bindText(tagsJSON, at: 11)
+        try stmt.bindText(video.categoryId, at: 12)
+        try stmt.bindBool(video.isShort, at: 13)
+        try stmt.bindBool(video.isLiveOrUpcoming, at: 14)
+        try stmt.bindBool(video.isUnavailable, at: 15)
+        try stmt.bindBool(video.isDismissed, at: 16)
+        try stmt.bindText(video.discoveryThemeId, at: 17)
+        try stmt.bindInt(video.fetchedAt, at: 18)
+    }
+
+    private func readVideo(from stmt: SQLiteStatement) throws -> Video {
+        let tags = try PersistenceJSONCodec.decodeStringArray(stmt.columnString(10), using: jsonDecoder)
+        return Video(
+            videoId: stmt.columnString(0),
+            channelId: stmt.columnString(1),
+            title: stmt.columnString(2),
+            description: stmt.columnOptionalString(3),
+            publishedAt: stmt.columnInt(4),
+            rawDurationSec: stmt.columnInt(5),
+            effectiveDurationSec: stmt.columnInt(6),
+            viewCount: stmt.columnInt(7),
+            likeCount: stmt.columnInt(8),
+            thumbnailURL: stmt.columnOptionalString(9),
+            tags: tags,
+            categoryId: stmt.columnOptionalString(11),
+            isShort: stmt.columnBool(12),
+            isLiveOrUpcoming: stmt.columnBool(13),
+            isUnavailable: stmt.columnBool(14),
+            isDismissed: stmt.columnBool(15),
+            discoveryThemeId: stmt.columnOptionalString(16),
+            fetchedAt: stmt.columnInt(17)
+        )
+    }
+}
+
+// MARK: - SponsorSegmentRepository
+
+extension SQLiteDatabaseStore {
+    public func replaceSegments(forVideo videoId: String, segments: [SponsorSegment]) async throws {
+        try connection.inTransaction {
+            let deleteStmt = try connection.prepare("DELETE FROM sponsor_segments WHERE video_id = ?;")
+            try deleteStmt.bindText(videoId, at: 1)
+            try deleteStmt.stepDone()
+
+            guard !segments.isEmpty else { return }
+
+            let insertStmt = try connection.prepare("""
+                INSERT INTO sponsor_segments (
+                    segment_uuid, video_id, category, action_type, start_sec, end_sec, votes
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(segment_uuid) DO UPDATE SET
+                    video_id = excluded.video_id,
+                    category = excluded.category,
+                    action_type = excluded.action_type,
+                    start_sec = excluded.start_sec,
+                    end_sec = excluded.end_sec,
+                    votes = excluded.votes;
+                """)
+
+            for segment in segments {
+                try insertStmt.bindText(segment.segmentUUID, at: 1)
+                try insertStmt.bindText(videoId, at: 2)
+                try insertStmt.bindText(segment.category.rawValue, at: 3)
+                try insertStmt.bindText(segment.actionType.rawValue, at: 4)
+                try insertStmt.bindDouble(segment.startSec, at: 5)
+                try insertStmt.bindDouble(segment.endSec, at: 6)
+                try insertStmt.bindInt(segment.votes, at: 7)
+                try insertStmt.stepDone()
+                try insertStmt.reset()
+            }
+        }
+    }
+
+    public func fetchSegments(forVideo videoId: String) async throws -> [SponsorSegment] {
+        let stmt = try connection.prepare("""
+            SELECT segment_uuid, video_id, category, action_type, start_sec, end_sec, votes
+            FROM sponsor_segments
+            WHERE video_id = ?
+            ORDER BY start_sec ASC, end_sec ASC, segment_uuid ASC;
+            """)
+        try stmt.bindText(videoId, at: 1)
+        var segments: [SponsorSegment] = []
+        while try stmt.step() {
+            segments.append(try readSponsorSegment(from: stmt))
+        }
+        return segments
+    }
+
+    public func fetchSegments(forVideos videoIds: [String]) async throws -> [String: [SponsorSegment]] {
+        guard !videoIds.isEmpty else { return [:] }
+        let uniqueIds = Array(Set(videoIds))
+        var grouped: [String: [SponsorSegment]] = [:]
+
+        var offset = 0
+        while offset < uniqueIds.count {
+            let end = min(offset + Self.sqlInClauseBatchSize, uniqueIds.count)
+            let batch = Array(uniqueIds[offset..<end])
+            let placeholders = Array(repeating: "?", count: batch.count).joined(separator: ", ")
+            let stmt = try connection.prepare("""
+                SELECT segment_uuid, video_id, category, action_type, start_sec, end_sec, votes
+                FROM sponsor_segments
+                WHERE video_id IN (\(placeholders))
+                ORDER BY video_id ASC, start_sec ASC, end_sec ASC, segment_uuid ASC;
+                """)
+            for (index, videoId) in batch.enumerated() {
+                try stmt.bindText(videoId, at: Int32(index + 1))
+            }
+            while try stmt.step() {
+                let segment = try readSponsorSegment(from: stmt)
+                grouped[segment.videoId, default: []].append(segment)
+            }
+            offset = end
+        }
+        return grouped
+    }
+
+    public func recordSponsorStat(_ stat: SponsorBlockStat) async throws {
+        if let statId = stat.statId {
+            let stmt = try connection.prepare("""
+                INSERT INTO sponsorblock_stats (
+                    stat_id, video_id, segment_uuid, category, saved_sec, skipped_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(stat_id) DO UPDATE SET
+                    video_id = excluded.video_id,
+                    segment_uuid = excluded.segment_uuid,
+                    category = excluded.category,
+                    saved_sec = excluded.saved_sec,
+                    skipped_at = excluded.skipped_at;
+                """)
+            try stmt.bindInt64(statId, at: 1)
+            try stmt.bindText(stat.videoId, at: 2)
+            try stmt.bindText(stat.segmentUUID, at: 3)
+            try stmt.bindText(stat.category.rawValue, at: 4)
+            try stmt.bindDouble(stat.savedSec, at: 5)
+            try stmt.bindInt(stat.skippedAt, at: 6)
+            try stmt.stepDone()
+        } else {
+            let stmt = try connection.prepare("""
+                INSERT INTO sponsorblock_stats (
+                    video_id, segment_uuid, category, saved_sec, skipped_at
+                ) VALUES (?, ?, ?, ?, ?);
+                """)
+            try stmt.bindText(stat.videoId, at: 1)
+            try stmt.bindText(stat.segmentUUID, at: 2)
+            try stmt.bindText(stat.category.rawValue, at: 3)
+            try stmt.bindDouble(stat.savedSec, at: 4)
+            try stmt.bindInt(stat.skippedAt, at: 5)
+            try stmt.stepDone()
+        }
+    }
+
+    public func fetchSponsorStats() async throws -> [SponsorBlockStat] {
+        let stmt = try connection.prepare("""
+            SELECT stat_id, video_id, segment_uuid, category, saved_sec, skipped_at
+            FROM sponsorblock_stats
+            ORDER BY skipped_at DESC, stat_id DESC;
+            """)
+        var results: [SponsorBlockStat] = []
+        while try stmt.step() {
+            let categoryRaw = stmt.columnString(3)
+            guard let category = SponsorCategory(rawValue: categoryRaw) else {
+                throw DomainError.persistenceError("Invalid sponsorblock_stats.category value: '\(categoryRaw)'")
+            }
+            results.append(SponsorBlockStat(
+                statId: stmt.columnInt64(0),
+                videoId: stmt.columnString(1),
+                segmentUUID: stmt.columnString(2),
+                category: category,
+                savedSec: stmt.columnDouble(4),
+                skippedAt: stmt.columnInt(5)
+            ))
+        }
+        return results
+    }
+
+    public func totalTimeSavedSeconds() async throws -> Double {
+        let stmt = try connection.prepare("SELECT COALESCE(SUM(saved_sec), 0.0) FROM sponsorblock_stats;")
+        guard try stmt.step() else { return 0.0 }
+        return stmt.columnDouble(0)
+    }
+
+    private func readSponsorSegment(from stmt: SQLiteStatement) throws -> SponsorSegment {
+        let categoryRaw = stmt.columnString(2)
+        guard let category = SponsorCategory(rawValue: categoryRaw) else {
+            throw DomainError.persistenceError("Invalid sponsor_segments.category value: '\(categoryRaw)'")
+        }
+        let actionRaw = stmt.columnString(3)
+        guard let actionType = SponsorActionType(rawValue: actionRaw) else {
+            throw DomainError.persistenceError("Invalid sponsor_segments.action_type value: '\(actionRaw)'")
+        }
+        return SponsorSegment(
+            segmentUUID: stmt.columnString(0),
+            videoId: stmt.columnString(1),
+            category: category,
+            actionType: actionType,
+            startSec: stmt.columnDouble(4),
+            endSec: stmt.columnDouble(5),
+            votes: stmt.columnInt(6)
+        )
+    }
+}
+
+// MARK: - WatchHistoryRepository
+
+extension SQLiteDatabaseStore {
+    private static let watchHistoryUpsertSQL = """
+        INSERT INTO watch_history (
+            video_id, watched_at, progress_sec, percent_watched, allow_replay, source
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(video_id) DO UPDATE SET
+            watched_at = excluded.watched_at,
+            progress_sec = excluded.progress_sec,
+            percent_watched = excluded.percent_watched,
+            allow_replay = excluded.allow_replay,
+            source = excluded.source;
+        """
+
+    public func upsertWatchHistory(_ entry: WatchHistoryEntry) async throws {
+        let stmt = try connection.prepare(Self.watchHistoryUpsertSQL)
+        try bindWatchHistory(entry, to: stmt)
+        try stmt.stepDone()
+    }
+
+    public func upsertWatchHistoryBatch(_ entries: [WatchHistoryEntry]) async throws {
+        guard !entries.isEmpty else { return }
+        try connection.inTransaction {
+            let stmt = try connection.prepare(Self.watchHistoryUpsertSQL)
+            for entry in entries {
+                try bindWatchHistory(entry, to: stmt)
+                try stmt.stepDone()
+                try stmt.reset()
+            }
+        }
+    }
+
+    public func fetchWatchHistory(videoId: String) async throws -> WatchHistoryEntry? {
+        let stmt = try connection.prepare("""
+            SELECT video_id, watched_at, progress_sec, percent_watched, allow_replay, source
+            FROM watch_history
+            WHERE video_id = ?;
+            """)
+        try stmt.bindText(videoId, at: 1)
+        guard try stmt.step() else { return nil }
+        return try readWatchHistory(from: stmt)
+    }
+
+    public func fetchAllWatchHistory() async throws -> [WatchHistoryEntry] {
+        let stmt = try connection.prepare("""
+            SELECT video_id, watched_at, progress_sec, percent_watched, allow_replay, source
+            FROM watch_history
+            ORDER BY watched_at DESC, video_id ASC;
+            """)
+        var results: [WatchHistoryEntry] = []
+        while try stmt.step() {
+            results.append(try readWatchHistory(from: stmt))
+        }
+        return results
+    }
+
+    public func deleteWatchHistory(videoId: String) async throws {
+        let stmt = try connection.prepare("DELETE FROM watch_history WHERE video_id = ?;")
+        try stmt.bindText(videoId, at: 1)
+        try stmt.stepDone()
+    }
+
+    public func setAllowReplay(videoId: String, allowReplay: Bool) async throws {
+        let stmt = try connection.prepare("UPDATE watch_history SET allow_replay = ? WHERE video_id = ?;")
+        try stmt.bindBool(allowReplay, at: 1)
+        try stmt.bindText(videoId, at: 2)
+        try stmt.stepDone()
+    }
+
+    private func bindWatchHistory(_ entry: WatchHistoryEntry, to stmt: SQLiteStatement) throws {
+        try stmt.bindText(entry.videoId, at: 1)
+        try stmt.bindInt(entry.watchedAt, at: 2)
+        try stmt.bindInt(entry.progressSec, at: 3)
+        try stmt.bindInt(entry.percentWatched, at: 4)
+        try stmt.bindBool(entry.allowReplay, at: 5)
+        try stmt.bindText(entry.source.rawValue, at: 6)
+    }
+
+    private func readWatchHistory(from stmt: SQLiteStatement) throws -> WatchHistoryEntry {
+        let sourceRaw = stmt.columnString(5)
+        guard let source = WatchHistorySource(rawValue: sourceRaw) else {
+            throw DomainError.persistenceError("Invalid watch_history.source value: '\(sourceRaw)'")
+        }
+        return WatchHistoryEntry(
+            videoId: stmt.columnString(0),
+            watchedAt: stmt.columnInt(1),
+            progressSec: stmt.columnInt(2),
+            percentWatched: stmt.columnInt(3),
+            allowReplay: stmt.columnBool(4),
+            source: source
+        )
+    }
+}
+
+// MARK: - ScheduleRepository
+
+extension SQLiteDatabaseStore {
+    private static let scheduleInsertSQL = """
+        INSERT INTO epg_schedule (
+            theme_id, video_id, start_time, end_time, curation_score
+        ) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(theme_id, start_time) DO UPDATE SET
+            video_id = excluded.video_id,
+            end_time = excluded.end_time,
+            curation_score = excluded.curation_score;
+        """
+
+    public func replaceSlots(forTheme themeId: String, fromStartTime: Int, with slots: [EPGSlot]) async throws {
+        try connection.inTransaction {
+            let deleteStmt = try connection.prepare("DELETE FROM epg_schedule WHERE theme_id = ? AND start_time >= ?;")
+            try deleteStmt.bindText(themeId, at: 1)
+            try deleteStmt.bindInt(fromStartTime, at: 2)
+            try deleteStmt.stepDone()
+
+            try insertScheduleSlots(slots, forTheme: themeId)
+        }
+    }
+
+    public func replaceAllSlots(forTheme themeId: String, with slots: [EPGSlot]) async throws {
+        try connection.inTransaction {
+            let deleteStmt = try connection.prepare("DELETE FROM epg_schedule WHERE theme_id = ?;")
+            try deleteStmt.bindText(themeId, at: 1)
+            try deleteStmt.stepDone()
+
+            try insertScheduleSlots(slots, forTheme: themeId)
+        }
+    }
+
+    public func fetchSlots(forTheme themeId: String, from startTime: Int, to endTime: Int) async throws -> [EPGSlot] {
+        let stmt = try connection.prepare("""
+            SELECT slot_id, theme_id, video_id, start_time, end_time, curation_score
+            FROM epg_schedule
+            WHERE theme_id = ? AND end_time > ? AND start_time < ?
+            ORDER BY start_time ASC;
+            """)
+        try stmt.bindText(themeId, at: 1)
+        try stmt.bindInt(startTime, at: 2)
+        try stmt.bindInt(endTime, at: 3)
+        var slots: [EPGSlot] = []
+        while try stmt.step() {
+            slots.append(readEPGSlot(from: stmt))
+        }
+        return slots
+    }
+
+    public func fetchAllSlots(from startTime: Int, to endTime: Int) async throws -> [EPGSlot] {
+        let stmt = try connection.prepare("""
+            SELECT slot_id, theme_id, video_id, start_time, end_time, curation_score
+            FROM epg_schedule
+            WHERE end_time > ? AND start_time < ?
+            ORDER BY start_time ASC, theme_id ASC;
+            """)
+        try stmt.bindInt(startTime, at: 1)
+        try stmt.bindInt(endTime, at: 2)
+        var slots: [EPGSlot] = []
+        while try stmt.step() {
+            slots.append(readEPGSlot(from: stmt))
+        }
+        return slots
+    }
+
+    public func fetchScheduledVideoIds(from startTime: Int, to endTime: Int) async throws -> Set<String> {
+        let stmt = try connection.prepare("""
+            SELECT DISTINCT video_id
+            FROM epg_schedule
+            WHERE end_time > ? AND start_time < ?;
+            """)
+        try stmt.bindInt(startTime, at: 1)
+        try stmt.bindInt(endTime, at: 2)
+        var ids: Set<String> = []
+        while try stmt.step() {
+            ids.insert(stmt.columnString(0))
+        }
+        return ids
+    }
+
+    public func deleteSlotsBefore(timestamp: Int) async throws {
+        let stmt = try connection.prepare("DELETE FROM epg_schedule WHERE end_time <= ?;")
+        try stmt.bindInt(timestamp, at: 1)
+        try stmt.stepDone()
+    }
+
+    private func insertScheduleSlots(_ slots: [EPGSlot], forTheme themeId: String) throws {
+        guard !slots.isEmpty else { return }
+        let insertStmt = try connection.prepare(Self.scheduleInsertSQL)
+        for slot in slots {
+            try insertStmt.bindText(themeId, at: 1)
+            try insertStmt.bindText(slot.videoId, at: 2)
+            try insertStmt.bindInt(slot.startTime, at: 3)
+            try insertStmt.bindInt(slot.endTime, at: 4)
+            try insertStmt.bindDouble(slot.curationScore, at: 5)
+            try insertStmt.stepDone()
+            try insertStmt.reset()
+        }
+    }
+
+    private func readEPGSlot(from stmt: SQLiteStatement) -> EPGSlot {
+        EPGSlot(
+            slotId: stmt.columnInt64(0),
+            themeId: stmt.columnString(1),
+            videoId: stmt.columnString(2),
+            startTime: stmt.columnInt(3),
+            endTime: stmt.columnInt(4),
+            curationScore: stmt.columnDouble(5)
+        )
+    }
+}
+
+// MARK: - SettingsRepository
+
+extension SQLiteDatabaseStore {
+    public func saveSetting(key: String, valueJSON: String, updatedAt: Int) async throws {
+        let stmt = try connection.prepare("""
+            INSERT INTO settings (key, value_json, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET
+                value_json = excluded.value_json,
+                updated_at = excluded.updated_at;
+            """)
+        try stmt.bindText(key, at: 1)
+        try stmt.bindText(valueJSON, at: 2)
+        try stmt.bindInt(updatedAt, at: 3)
+        try stmt.stepDone()
+    }
+
+    public func fetchSetting(key: String) async throws -> (valueJSON: String, updatedAt: Int)? {
+        let stmt = try connection.prepare("SELECT value_json, updated_at FROM settings WHERE key = ?;")
+        try stmt.bindText(key, at: 1)
+        guard try stmt.step() else { return nil }
+        return (valueJSON: stmt.columnString(0), updatedAt: stmt.columnInt(1))
+    }
+
+    public func fetchCurationSettings() async throws -> CurationSettings {
+        guard let setting = try await fetchSetting(key: Self.curationSettingsKey) else {
+            return CurationSettings()
+        }
+        guard let data = setting.valueJSON.data(using: .utf8) else {
+            throw DomainError.decodingError("Stored curation_settings value is not valid UTF-8.")
+        }
+        do {
+            return try jsonDecoder.decode(CurationSettings.self, from: data)
+        } catch {
+            throw DomainError.decodingError("Failed to decode curation_settings JSON: \(error.localizedDescription)")
+        }
+    }
+
+    public func saveCurationSettings(_ settings: CurationSettings, updatedAt: Int) async throws {
+        let data: Data
+        do {
+            data = try sortedJSONEncoder.encode(settings)
+        } catch {
+            throw DomainError.persistenceError("Failed to encode curation_settings JSON: \(error.localizedDescription)")
+        }
+        guard let jsonString = String(data: data, encoding: .utf8) else {
+            throw DomainError.persistenceError("Failed to encode curation_settings UTF-8 string.")
+        }
+        try await saveSetting(key: Self.curationSettingsKey, valueJSON: jsonString, updatedAt: updatedAt)
+    }
+}
+
+// MARK: - QuotaRepository
+
+extension SQLiteDatabaseStore {
+    public func fetchQuotaStatus(dateKey: String) async throws -> DailyQuotaStatus {
+        let stmt = try connection.prepare("""
+            SELECT total_units_used, search_units_used
+            FROM api_quota_ledger
+            WHERE date_key = ?;
+            """)
+        try stmt.bindText(dateKey, at: 1)
+        guard try stmt.step() else {
+            return DailyQuotaStatus(dateKey: dateKey, totalUnitsUsed: 0, searchUnitsUsed: 0)
+        }
+        return DailyQuotaStatus(
+            dateKey: dateKey,
+            totalUnitsUsed: stmt.columnInt(0),
+            searchUnitsUsed: stmt.columnInt(1)
+        )
+    }
+
+    public func recordQuotaUsage(dateKey: String, units: Int, isSearch: Bool) async throws -> DailyQuotaStatus {
+        guard units >= 0 else {
+            throw DomainError.invalidInput("Quota units must be non-negative (received \(units)).")
+        }
+        let searchDelta = isSearch ? units : 0
+
+        return try connection.inTransaction {
+            let upsertStmt = try connection.prepare("""
+                INSERT INTO api_quota_ledger (date_key, total_units_used, search_units_used)
+                VALUES (?, ?, ?)
+                ON CONFLICT(date_key) DO UPDATE SET
+                    total_units_used = api_quota_ledger.total_units_used + excluded.total_units_used,
+                    search_units_used = api_quota_ledger.search_units_used + excluded.search_units_used;
+                """)
+            try upsertStmt.bindText(dateKey, at: 1)
+            try upsertStmt.bindInt(units, at: 2)
+            try upsertStmt.bindInt(searchDelta, at: 3)
+            try upsertStmt.stepDone()
+
+            let readStmt = try connection.prepare("""
+                SELECT total_units_used, search_units_used
+                FROM api_quota_ledger
+                WHERE date_key = ?;
+                """)
+            try readStmt.bindText(dateKey, at: 1)
+            guard try readStmt.step() else {
+                return DailyQuotaStatus(dateKey: dateKey, totalUnitsUsed: 0, searchUnitsUsed: 0)
+            }
+            return DailyQuotaStatus(
+                dateKey: dateKey,
+                totalUnitsUsed: readStmt.columnInt(0),
+                searchUnitsUsed: readStmt.columnInt(1)
+            )
+        }
+    }
+
+    public func fetchDiscoveryCache(queryKey: String) async throws -> DiscoveryCacheEntry? {
+        let stmt = try connection.prepare("""
+            SELECT query_key, theme_id, video_ids_json, cached_at
+            FROM discovery_cache
+            WHERE query_key = ?;
+            """)
+        try stmt.bindText(queryKey, at: 1)
+        guard try stmt.step() else { return nil }
+        let videoIds = try PersistenceJSONCodec.decodeStringArray(stmt.columnString(2), using: jsonDecoder)
+        return DiscoveryCacheEntry(
+            queryKey: stmt.columnString(0),
+            themeId: stmt.columnString(1),
+            videoIds: videoIds,
+            cachedAt: stmt.columnInt(3)
+        )
+    }
+
+    public func saveDiscoveryCache(_ entry: DiscoveryCacheEntry) async throws {
+        let videoIdsJSON = try PersistenceJSONCodec.encodeStringArray(entry.videoIds, using: jsonEncoder)
+        let stmt = try connection.prepare("""
+            INSERT INTO discovery_cache (query_key, theme_id, video_ids_json, cached_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(query_key) DO UPDATE SET
+                theme_id = excluded.theme_id,
+                video_ids_json = excluded.video_ids_json,
+                cached_at = excluded.cached_at;
+            """)
+        try stmt.bindText(entry.queryKey, at: 1)
+        try stmt.bindText(entry.themeId, at: 2)
+        try stmt.bindText(videoIdsJSON, at: 3)
+        try stmt.bindInt(entry.cachedAt, at: 4)
+        try stmt.stepDone()
+    }
+}

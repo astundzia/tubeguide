@@ -1,0 +1,332 @@
+import Foundation
+import Observation
+import TubeGuideDomain
+
+/// Shared main-actor ViewModel for creating, editing, and deleting virtual TV channel Themes,
+/// managing channel memberships, keyword include/exclude rules, and per-theme audio overrides.
+@MainActor
+@Observable
+public final class ThemeEditorViewModel {
+    // MARK: - Observable State
+
+    public var themes: [Theme] = []
+    public var allChannels: [Channel] = []
+    public var selectedThemeId: String?
+    public var assignedChannelIds: Set<String> = []
+    public var keywordRules: [ThemeKeywordRule] = []
+    public var channelSearchQuery: String = ""
+    public var errorMessage: String?
+    public var perThemeAudioOverrides: [String: AudioNormalizationMode] = [:]
+
+    // MARK: - Dependencies
+
+    @ObservationIgnored private let store: any DatabaseStore
+    @ObservationIgnored private let scheduler: any EPGScheduling
+    @ObservationIgnored private let clock: any ClockProviding
+    @ObservationIgnored private var selectionGeneration: UInt64 = 0
+    @ObservationIgnored private var settingsMutationTail: Task<Void, Never>?
+    @ObservationIgnored public var onDidMutateThemes: (@MainActor () async -> Void)?
+
+    public init(
+        store: any DatabaseStore,
+        scheduler: any EPGScheduling,
+        clock: any ClockProviding = SystemClock()
+    ) {
+        self.store = store
+        self.scheduler = scheduler
+        self.clock = clock
+    }
+
+    // MARK: - Computed Properties
+
+    public var selectedTheme: Theme? {
+        guard let selectedThemeId else { return nil }
+        return themes.first { $0.themeId == selectedThemeId }
+    }
+
+    public var selectedThemeAudioOverride: AudioNormalizationMode? {
+        guard let selectedThemeId else { return nil }
+        return perThemeAudioOverrides[selectedThemeId]
+    }
+
+    public var filteredChannels: [Channel] {
+        let query = channelSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return allChannels }
+        return allChannels.filter { channel in
+            channel.title.localizedCaseInsensitiveContains(query)
+                || (channel.handle?.localizedCaseInsensitiveContains(query) ?? false)
+        }
+    }
+
+    // MARK: - Loading & Selection
+
+    public func load() async {
+        errorMessage = nil
+        do {
+            themes = try await store.fetchAllThemes()
+            let fetchedChannels = try await store.fetchAllChannels()
+            allChannels = fetchedChannels.filter { channel in
+                channel.isSubscribed
+                    || (!channel.channelId.hasPrefix("oembed-ch-") && !channel.channelId.hasPrefix("history-ch-"))
+            }
+            let settings = try await store.fetchCurationSettings()
+            perThemeAudioOverrides = settings.perThemeAudioOverrides
+
+            let targetThemeId: String?
+            if let selectedThemeId, themes.contains(where: { $0.themeId == selectedThemeId }) {
+                targetThemeId = selectedThemeId
+            } else {
+                targetThemeId = themes.first?.themeId
+            }
+            await selectTheme(targetThemeId)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func restoreStarterThemes() async {
+        errorMessage = nil
+        do {
+            _ = try await StarterThemesCatalog.restoreStarterThemes(in: store, now: clock.nowUnix)
+            let subscribed = try await store.fetchSubscribedChannels()
+            let videos = try await store.fetchAllVideos()
+            try await StarterThemesCatalog.assignSubscribedChannels(subscribed, videos: videos, in: store)
+            try await scheduler.rebuildSchedule(now: clock.nowUnix)
+            await load()
+            await onDidMutateThemes?()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func selectTheme(_ themeId: String?) async {
+        selectionGeneration &+= 1
+        let generation = selectionGeneration
+        errorMessage = nil
+        selectedThemeId = themeId
+
+        guard let themeId else {
+            assignedChannelIds = []
+            keywordRules = []
+            return
+        }
+
+        do {
+            let fetchedChannels = try await store.fetchChannelIds(forTheme: themeId)
+            guard selectionGeneration == generation, selectedThemeId == themeId else { return }
+            let fetchedRules = try await store.fetchKeywordRules(forTheme: themeId)
+            guard selectionGeneration == generation, selectedThemeId == themeId else { return }
+            assignedChannelIds = fetchedChannels
+            keywordRules = fetchedRules
+        } catch {
+            guard selectionGeneration == generation else { return }
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    // MARK: - Theme CRUD
+
+    public func suggestedNextChannelNumber() -> Int {
+        let usedNumbers = Set(themes.map(\.channelNumber))
+        var candidate = 1
+        while usedNumbers.contains(candidate) {
+            candidate += 1
+        }
+        return candidate
+    }
+
+    @discardableResult
+    public func createTheme(
+        name: String,
+        colorHex: String = BroadcastTheme.accentBlueHex,
+        iconName: String = "tv"
+    ) async -> Theme? {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else {
+            errorMessage = "Theme name cannot be empty."
+            return nil
+        }
+
+        errorMessage = nil
+        let channelNumber = suggestedNextChannelNumber()
+        let nextSortOrder = (themes.map(\.sortOrder).max() ?? 0) + 1
+        let newTheme = Theme(
+            channelNumber: channelNumber,
+            name: trimmedName,
+            colorHex: colorHex,
+            iconName: iconName,
+            sortOrder: nextSortOrder
+        )
+
+        do {
+            try await store.upsertTheme(newTheme)
+            themes = try await store.fetchAllThemes()
+            await selectTheme(newTheme.themeId)
+            await onDidMutateThemes?()
+            return newTheme
+        } catch {
+            errorMessage = error.localizedDescription
+            return nil
+        }
+    }
+
+    public func saveTheme(_ theme: Theme) async {
+        let trimmedName = theme.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else {
+            errorMessage = "Theme name cannot be empty."
+            return
+        }
+        guard theme.channelNumber > 0 else {
+            errorMessage = "Channel number must be positive."
+            return
+        }
+        guard theme.minDurationSec <= theme.maxDurationSec else {
+            errorMessage = "Minimum duration cannot exceed maximum duration."
+            return
+        }
+
+        var normalized = theme
+        normalized.name = trimmedName
+        errorMessage = nil
+
+        do {
+            try await store.upsertTheme(normalized)
+            themes = try await store.fetchAllThemes()
+            try await scheduler.rebuildSchedule(forTheme: normalized.themeId, now: clock.nowUnix)
+            await onDidMutateThemes?()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func deleteTheme(_ themeId: String) async {
+        errorMessage = nil
+        do {
+            try await store.deleteTheme(themeId: themeId)
+
+            try await runSerializedSettingsUpdate { settings in
+                settings.perThemeAudioOverrides.removeValue(forKey: themeId) != nil
+            }
+
+            themes = try await store.fetchAllThemes()
+            if selectedThemeId == themeId {
+                await selectTheme(themes.first?.themeId)
+            }
+            await onDidMutateThemes?()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    // MARK: - Channel Membership & Keyword Rules
+
+    public func toggleChannelAssignment(_ channelId: String) async {
+        guard let themeId = selectedThemeId else { return }
+        let generation = selectionGeneration
+        let wasAssigned = assignedChannelIds.contains(channelId)
+        errorMessage = nil
+
+        do {
+            if wasAssigned {
+                try await store.removeChannel(channelId, fromTheme: themeId)
+                if selectionGeneration == generation && selectedThemeId == themeId {
+                    assignedChannelIds.remove(channelId)
+                }
+            } else {
+                try await store.assignChannel(channelId, toTheme: themeId)
+                if selectionGeneration == generation && selectedThemeId == themeId {
+                    assignedChannelIds.insert(channelId)
+                }
+            }
+            try await scheduler.rebuildSchedule(forTheme: themeId, now: clock.nowUnix)
+            await onDidMutateThemes?()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func addKeywordRule(type: ThemeKeywordRule.RuleType, pattern: String) async {
+        guard let themeId = selectedThemeId else { return }
+        let generation = selectionGeneration
+        let trimmed = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            errorMessage = "Keyword pattern cannot be empty."
+            return
+        }
+
+        errorMessage = nil
+        do {
+            let rule = ThemeKeywordRule(
+                themeId: themeId,
+                ruleType: type,
+                pattern: trimmed
+            )
+            _ = try await store.addKeywordRule(rule)
+            let updatedRules = try await store.fetchKeywordRules(forTheme: themeId)
+            if selectionGeneration == generation && selectedThemeId == themeId {
+                keywordRules = updatedRules
+            }
+            try await scheduler.rebuildSchedule(forTheme: themeId, now: clock.nowUnix)
+            await onDidMutateThemes?()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func deleteKeywordRule(_ ruleId: Int64) async {
+        let targetThemeId = keywordRules.first(where: { $0.ruleId == ruleId })?.themeId ?? selectedThemeId
+        let generation = selectionGeneration
+        errorMessage = nil
+        do {
+            try await store.deleteKeywordRule(ruleId: ruleId)
+            if selectionGeneration == generation && selectedThemeId == targetThemeId {
+                keywordRules.removeAll { $0.ruleId == ruleId }
+            }
+            if let targetThemeId {
+                try await scheduler.rebuildSchedule(forTheme: targetThemeId, now: clock.nowUnix)
+            }
+            await onDidMutateThemes?()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    // MARK: - Per-Theme Audio Override
+
+    public func setThemeAudioOverride(_ mode: AudioNormalizationMode?) async {
+        guard let themeId = selectedThemeId else { return }
+        errorMessage = nil
+
+        do {
+            try await runSerializedSettingsUpdate { settings in
+                if let mode {
+                    settings.perThemeAudioOverrides[themeId] = mode
+                } else {
+                    settings.perThemeAudioOverrides.removeValue(forKey: themeId)
+                }
+                return true
+            }
+            await onDidMutateThemes?()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func runSerializedSettingsUpdate(
+        _ mutate: @escaping @MainActor @Sendable (inout CurationSettings) -> Bool
+    ) async throws {
+        let previous = settingsMutationTail
+        let task = Task<Void, Error> { @MainActor in
+            _ = await previous?.value
+            var settings = try await self.store.fetchCurationSettings()
+            if mutate(&settings) {
+                try await self.store.saveCurationSettings(settings, updatedAt: self.clock.nowUnix)
+                self.perThemeAudioOverrides = settings.perThemeAudioOverrides
+            }
+        }
+        settingsMutationTail = Task { @MainActor in
+            _ = try? await task.value
+        }
+        try await task.value
+    }
+}

@@ -1,0 +1,1557 @@
+import CryptoKit
+import Darwin
+import Foundation
+import TubeGuideDomain
+
+// MARK: - Remote Backup Summary
+
+/// Lightweight snapshot summarizing existing TubeGuide data stored in iCloud,
+/// surfaced during initial setup so a new Mac can choose to restore from iCloud.
+public struct CloudBackupSummary: Sendable, Codable, Equatable {
+    public var backendName: String
+    public var themeCount: Int
+    public var watchHistoryCount: Int
+    public var blockedChannelCount: Int
+    public var hasSettings: Bool
+    public var hasOAuthClientConfig: Bool
+    public var hasSyncedAuthSession: Bool
+    public var syncedMediaCookieCount: Int
+    public var guideSnapshotSlotCount: Int
+    public var guideSnapshotGeneratedAt: Int?
+    public var lastUpdatedAt: Int?
+
+    public init(
+        backendName: String,
+        themeCount: Int = 0,
+        watchHistoryCount: Int = 0,
+        blockedChannelCount: Int = 0,
+        hasSettings: Bool = false,
+        hasOAuthClientConfig: Bool = false,
+        hasSyncedAuthSession: Bool = false,
+        syncedMediaCookieCount: Int = 0,
+        guideSnapshotSlotCount: Int = 0,
+        guideSnapshotGeneratedAt: Int? = nil,
+        lastUpdatedAt: Int? = nil
+    ) {
+        self.backendName = backendName
+        self.themeCount = themeCount
+        self.watchHistoryCount = watchHistoryCount
+        self.blockedChannelCount = blockedChannelCount
+        self.hasSettings = hasSettings
+        self.hasOAuthClientConfig = hasOAuthClientConfig
+        self.hasSyncedAuthSession = hasSyncedAuthSession
+        self.syncedMediaCookieCount = syncedMediaCookieCount
+        self.guideSnapshotSlotCount = guideSnapshotSlotCount
+        self.guideSnapshotGeneratedAt = guideSnapshotGeneratedAt
+        self.lastUpdatedAt = lastUpdatedAt
+    }
+
+    public var hasRestorableData: Bool {
+        themeCount > 0 || watchHistoryCount > 0 || blockedChannelCount > 0 || hasSettings || hasOAuthClientConfig || hasSyncedAuthSession || guideSnapshotSlotCount > 0
+    }
+
+    public var compactDescription: String {
+        var parts: [String] = []
+        if themeCount > 0 {
+            parts.append("\(themeCount) \(themeCount == 1 ? "theme" : "themes")")
+        }
+        if guideSnapshotSlotCount > 0 {
+            parts.append("\(guideSnapshotSlotCount) live guide \(guideSnapshotSlotCount == 1 ? "slot" : "slots")")
+        }
+        if watchHistoryCount > 0 {
+            parts.append("\(watchHistoryCount) watched \(watchHistoryCount == 1 ? "video" : "videos")")
+        }
+        if blockedChannelCount > 0 {
+            parts.append("\(blockedChannelCount) blocked \(blockedChannelCount == 1 ? "channel" : "channels")")
+        }
+        if hasSyncedAuthSession {
+            parts.append("Google & YouTube Sign-In")
+        } else if hasOAuthClientConfig {
+            parts.append("OAuth Client Config")
+        }
+        if parts.isEmpty && hasSettings {
+            parts.append("Saved preferences")
+        }
+        return parts.isEmpty ? "Empty iCloud container" : parts.joined(separator: " • ")
+    }
+}
+
+/// Optional Google Desktop ("installed app") OAuth client metadata (`client_id` and optional
+/// `client_secret`) synced to private iCloud Drive (`oauth-client-v1.json`) with `0600`
+/// owner-only POSIX permissions so restoring on a second Mac skips re-importing
+/// `client_secret_*.json`.
+public struct CloudSyncedOAuthClient: Sendable, Codable, Equatable {
+    public var clientId: String
+    public var clientSecret: String?
+    public var updatedAt: Int
+
+    public init(clientId: String, clientSecret: String? = nil, updatedAt: Int) {
+        self.clientId = clientId
+        self.clientSecret = clientSecret
+        self.updatedAt = updatedAt
+    }
+}
+
+/// Optional user-enabled Google OAuth token & YouTube WebKit session cookie bundle synced
+/// per-device (`auth-sessions/<deviceId>.json`) in private iCloud Drive with strict `0600`
+/// owner-only POSIX permissions so a second Mac on the same Apple ID can sign in automatically
+/// with 1 click.
+public struct CloudSyncedAuthSession: Sendable, Codable, Equatable {
+    public static let currentSchemaVersion: Int = 1
+
+    public var schemaVersion: Int
+    public var sourceDeviceId: String
+    public var updatedAt: Int
+    public var oauthTokens: OAuthTokenSet?
+    public var mediaCookies: [SyncedHTTPCookie]
+
+    public init(
+        schemaVersion: Int = CloudSyncedAuthSession.currentSchemaVersion,
+        sourceDeviceId: String,
+        updatedAt: Int,
+        oauthTokens: OAuthTokenSet? = nil,
+        mediaCookies: [SyncedHTTPCookie] = []
+    ) {
+        self.schemaVersion = schemaVersion
+        self.sourceDeviceId = sourceDeviceId
+        self.updatedAt = updatedAt
+        self.oauthTokens = oauthTokens
+        self.mediaCookies = mediaCookies
+    }
+
+    public var hasAnyCredentials: Bool {
+        oauthTokens != nil || !mediaCookies.isEmpty
+    }
+}
+
+// MARK: - iCloud Drive Sync Transport (Zero-Entitlement Multi-Mac Sync)
+
+/// Private iCloud Drive (`~/Library/Mobile Documents/com~apple~CloudDocs/TubeGuide/CloudSync`)
+/// transport implementing `CloudSyncTransport` with per-device atomic JSON ledgers coordinated
+/// via `NSFileCoordinator` on a dedicated background queue (off Swift's cooperative thread pool).
+///
+/// Works on both Apple-Developer-signed and ad-hoc locally-signed macOS builds whenever the
+/// user is signed into iCloud Drive, with zero cross-device file-write conflicts because each
+/// Mac only writes its own `devices/<deviceId>.json` ledger and reads/merges all peer ledgers
+/// using Last-Write-Wins (LWW) by `updatedAt`.
+public actor ICloudDriveSyncTransport: CloudSyncTransport, GuideSnapshotTransporting {
+    public static let backendDisplayName = "iCloud Drive (TubeGuide)"
+    private static let deviceIDDefaultsKey = "com.astundzia.tubeguide.icloud_sync_device_id"
+    private static let deviceHardwareHashDefaultsKey = "com.astundzia.tubeguide.icloud_sync_device_hw_hash"
+
+    /// Dedicated utility queue for blocking `NSFileCoordinator` and ubiquitous file-system I/O
+    /// so Swift Concurrency's cooperative thread pool is never stalled by File Provider operations.
+    private static let fileCoordinationQueue = DispatchQueue(
+        label: "com.astundzia.tubeguide.icloud-drive-coordinator",
+        qos: .utility
+    )
+
+    private struct DeviceLedgerFile: Sendable, Codable {
+        static let currentSchemaVersion: Int = 1
+
+        var schemaVersion: Int
+        var deviceId: String
+        var revision: UInt64
+        var updatedAt: Int
+        var envelopesByRecordName: [String: CloudSyncRecordEnvelope]
+        /// Future-schema or unrecognized record entries preserved verbatim when re-writing own ledger.
+        var preservedRawEntries: [String: AnyCodableJSON]
+
+        private enum CodingKeys: String, CodingKey {
+            case schemaVersion
+            case deviceId
+            case revision
+            case updatedAt
+            case envelopesByRecordName
+        }
+
+        init(
+            schemaVersion: Int = DeviceLedgerFile.currentSchemaVersion,
+            deviceId: String,
+            revision: UInt64,
+            updatedAt: Int,
+            envelopesByRecordName: [String: CloudSyncRecordEnvelope],
+            preservedRawEntries: [String: AnyCodableJSON] = [:]
+        ) {
+            self.schemaVersion = schemaVersion
+            self.deviceId = deviceId
+            self.revision = revision
+            self.updatedAt = updatedAt
+            self.envelopesByRecordName = envelopesByRecordName
+            self.preservedRawEntries = preservedRawEntries
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            let parsedVersion = try container.decodeIfPresent(Int.self, forKey: .schemaVersion)
+                ?? Self.currentSchemaVersion
+            guard parsedVersion >= 1 else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .schemaVersion,
+                    in: container,
+                    debugDescription: "Invalid DeviceLedgerFile schemaVersion \(parsedVersion)."
+                )
+            }
+            self.schemaVersion = parsedVersion
+            self.deviceId = try container.decode(String.self, forKey: .deviceId)
+            self.revision = try container.decode(UInt64.self, forKey: .revision)
+            self.updatedAt = try container.decode(Int.self, forKey: .updatedAt)
+
+            // Decode each envelope independently so a single future-schema or corrupt record
+            // inside a peer ledger never drops the entire ledger.
+            let rawBoxes = try container.decode(
+                [String: LossyCloudSyncEnvelopeBox].self,
+                forKey: .envelopesByRecordName
+            )
+            var decoded: [String: CloudSyncRecordEnvelope] = [:]
+            var preserved: [String: AnyCodableJSON] = [:]
+            decoded.reserveCapacity(rawBoxes.count)
+            for (recordName, box) in rawBoxes {
+                if let envelope = box.envelope {
+                    decoded[recordName] = envelope
+                } else if let rawJSON = box.rawJSON {
+                    preserved[recordName] = rawJSON
+                }
+            }
+            self.envelopesByRecordName = decoded
+            self.preservedRawEntries = preserved
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(schemaVersion, forKey: .schemaVersion)
+            try container.encode(deviceId, forKey: .deviceId)
+            try container.encode(revision, forKey: .revision)
+            try container.encode(updatedAt, forKey: .updatedAt)
+            var envelopesContainer = container.nestedContainer(
+                keyedBy: DynamicCodingKey.self,
+                forKey: .envelopesByRecordName
+            )
+            for (key, rawJSON) in preservedRawEntries where envelopesByRecordName[key] == nil {
+                try envelopesContainer.encode(rawJSON, forKey: DynamicCodingKey(unchecked: key))
+            }
+            for (key, envelope) in envelopesByRecordName {
+                try envelopesContainer.encode(envelope, forKey: DynamicCodingKey(unchecked: key))
+            }
+        }
+    }
+
+    private struct DriveChangeToken: Sendable, Codable {
+        var seenRevisionsByDevice: [String: UInt64]
+    }
+
+    private let syncDirectoryURL: URL
+    private let availabilityProbeURL: URL
+    private let usesDefaultICloudDriveRoot: Bool
+    private let deviceId: String
+    private let encoder: JSONEncoder
+    private let decoder: JSONDecoder
+    private var highestKnownLedgerRevision: UInt64 = 0
+    private var highestKnownSnapshotRevision: UInt64 = 0
+
+    /// Default base directory used for iCloud Drive resolution on macOS (`~`) or
+    /// fallback caches storage on non-macOS Apple platforms (tvOS/iOS).
+    public static func defaultBaseDirectoryURL() -> URL {
+        #if os(macOS)
+        return FileManager.default.homeDirectoryForCurrentUser
+        #else
+        return FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        #endif
+    }
+
+    /// Default macOS iCloud Drive container root (`~/Library/Mobile Documents/com~apple~CloudDocs`).
+    public static func defaultICloudDriveRootURL(
+        homeDirectory: URL = ICloudDriveSyncTransport.defaultBaseDirectoryURL()
+    ) -> URL {
+        homeDirectory
+            .appendingPathComponent("Library", isDirectory: true)
+            .appendingPathComponent("Mobile Documents", isDirectory: true)
+            .appendingPathComponent("com~apple~CloudDocs", isDirectory: true)
+    }
+
+    /// Default TubeGuide sync directory inside iCloud Drive.
+    public static func defaultSyncDirectoryURL(
+        homeDirectory: URL = ICloudDriveSyncTransport.defaultBaseDirectoryURL()
+    ) -> URL {
+        defaultICloudDriveRootURL(homeDirectory: homeDirectory)
+            .appendingPathComponent("TubeGuide", isDirectory: true)
+            .appendingPathComponent("CloudSync", isDirectory: true)
+    }
+
+    /// Creates a production iCloud Drive transport backed by macOS's ubiquitous CloudDocs folder.
+    public init(
+        homeDirectory: URL = ICloudDriveSyncTransport.defaultBaseDirectoryURL(),
+        deviceId: String? = nil
+    ) {
+        let cloudDocsRoot = Self.defaultICloudDriveRootURL(homeDirectory: homeDirectory)
+        self.availabilityProbeURL = cloudDocsRoot
+        self.syncDirectoryURL = Self.defaultSyncDirectoryURL(homeDirectory: homeDirectory)
+        self.usesDefaultICloudDriveRoot = true
+        self.deviceId = deviceId ?? Self.resolveStableDeviceID()
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.sortedKeys]
+        self.encoder = enc
+        self.decoder = JSONDecoder()
+    }
+
+    /// Creates a transport targeting a custom directory (used by deterministic offline unit tests).
+    public init(
+        customSyncDirectoryURL: URL,
+        availabilityProbeURL: URL? = nil,
+        deviceId: String
+    ) {
+        self.syncDirectoryURL = customSyncDirectoryURL
+        self.availabilityProbeURL = availabilityProbeURL ?? customSyncDirectoryURL
+        self.usesDefaultICloudDriveRoot = false
+        self.deviceId = deviceId
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.sortedKeys]
+        self.encoder = enc
+        self.decoder = JSONDecoder()
+    }
+
+    public nonisolated var storagePathDescription: String {
+        syncDirectoryURL.path
+    }
+
+    // MARK: - CloudSyncTransport
+
+    public func checkAccountAvailability() async -> Bool {
+        #if !os(macOS)
+        if usesDefaultICloudDriveRoot {
+            return false
+        }
+        #endif
+        let probeURL = availabilityProbeURL
+        return await Self.runOffCooperativePool {
+            let fm = FileManager.default
+            var isDirectory: ObjCBool = false
+            guard fm.fileExists(atPath: probeURL.path, isDirectory: &isDirectory),
+                  isDirectory.boolValue else {
+                return false
+            }
+            return fm.isWritableFile(atPath: probeURL.path)
+        }
+    }
+
+    public func pushRecords(_ records: [CloudSyncRecordEnvelope]) async throws {
+        guard await checkAccountAvailability() else {
+            throw DomainError.syncError("iCloud Drive is unavailable on this Mac.")
+        }
+        guard !records.isEmpty else { return }
+
+        let devicesDir = try await ensureDevicesDirectory()
+        let ownFileURL = devicesDir.appendingPathComponent("\(deviceId).json", isDirectory: false)
+
+        // Never wipe own ledger or reset revision to 1 if own file is currently evicted as a `.icloud` placeholder.
+        try await ensureNotEvictedPlaceholder(at: ownFileURL)
+
+        var ledger: DeviceLedgerFile
+        if let existingData = try await readCoordinatedData(at: ownFileURL) {
+            do {
+                let decoded = try decoder.decode(DeviceLedgerFile.self, from: existingData)
+                guard decoded.schemaVersion <= DeviceLedgerFile.currentSchemaVersion else {
+                    throw DomainError.syncError(
+                        "Own iCloud Drive ledger '\(ownFileURL.lastPathComponent)' uses newer schemaVersion \(decoded.schemaVersion); refusing to downgrade."
+                    )
+                }
+                ledger = decoded
+                highestKnownLedgerRevision = max(highestKnownLedgerRevision, decoded.revision)
+            } catch let domainError as DomainError {
+                throw domainError
+            } catch {
+                if !existingData.isEmpty {
+                    await preserveCorruptBackup(of: ownFileURL, data: existingData)
+                }
+                throw DomainError.syncError(
+                    "Own iCloud Drive ledger '\(ownFileURL.lastPathComponent)' failed to decode (\(error.localizedDescription)); preserved corrupt backup instead of resetting revision."
+                )
+            }
+        } else {
+            ledger = DeviceLedgerFile(
+                deviceId: deviceId,
+                revision: highestKnownLedgerRevision,
+                updatedAt: Int(Date().timeIntervalSince1970),
+                envelopesByRecordName: [:]
+            )
+        }
+
+        var mutated = false
+        var maxTimestamp = ledger.updatedAt
+        for envelope in records {
+            let key = envelope.recordName
+            if let existing = ledger.envelopesByRecordName[key],
+               existing.updatedAt > envelope.updatedAt {
+                continue
+            }
+            ledger.envelopesByRecordName[key] = envelope
+            maxTimestamp = max(maxTimestamp, envelope.updatedAt)
+            mutated = true
+        }
+
+        guard mutated else { return }
+        ledger.revision = max(ledger.revision, highestKnownLedgerRevision) + 1
+        ledger.updatedAt = maxTimestamp
+
+        let encoded: Data
+        do {
+            encoded = try encoder.encode(ledger)
+        } catch {
+            throw DomainError.syncError("Failed to encode iCloud Drive sync ledger: \(error.localizedDescription)")
+        }
+
+        try await writeCoordinatedData(encoded, to: ownFileURL)
+        highestKnownLedgerRevision = max(highestKnownLedgerRevision, ledger.revision)
+    }
+
+    public func pullRecords(sinceToken: Data?) async throws -> (records: [CloudSyncRecordEnvelope], nextToken: Data?) {
+        guard await checkAccountAvailability() else {
+            throw DomainError.syncError("iCloud Drive is unavailable on this Mac.")
+        }
+
+        let previousSeen: [String: UInt64]
+        if let sinceToken,
+           let decodedToken = try? decoder.decode(DriveChangeToken.self, from: sinceToken) {
+            previousSeen = decodedToken.seenRevisionsByDevice
+        } else {
+            previousSeen = [:]
+        }
+
+        let ledgers = try await readAllDeviceLedgers()
+        var nextSeen = previousSeen
+        var winningByRecordName: [String: CloudSyncRecordEnvelope] = [:]
+
+        for ledger in ledgers {
+            let priorRevision = previousSeen[ledger.deviceId] ?? 0
+            if ledger.revision > priorRevision {
+                for (recordName, envelope) in ledger.envelopesByRecordName {
+                    if let existing = winningByRecordName[recordName],
+                       existing.updatedAt >= envelope.updatedAt {
+                        continue
+                    }
+                    winningByRecordName[recordName] = envelope
+                }
+            }
+            nextSeen[ledger.deviceId] = max(priorRevision, ledger.revision)
+        }
+
+        let sortedRecords = winningByRecordName.values.sorted { lhs, rhs in
+            if lhs.updatedAt != rhs.updatedAt {
+                return lhs.updatedAt < rhs.updatedAt
+            }
+            return lhs.recordName < rhs.recordName
+        }
+
+        let nextTokenData = try? encoder.encode(DriveChangeToken(seenRevisionsByDevice: nextSeen))
+        return (records: sortedRecords, nextToken: nextTokenData)
+    }
+
+    // MARK: - Backup Inspection & OAuth Client Config Sync
+
+    /// Inspects all device ledgers in iCloud Drive to summarize restorable data for initial setup.
+    public func inspectBackupSummary(now: Date = Date()) async -> CloudBackupSummary? {
+        guard await checkAccountAvailability() else {
+            return nil
+        }
+
+        let ledgers = (try? await readAllDeviceLedgers()) ?? []
+        var merged: [String: CloudSyncRecordEnvelope] = [:]
+        for ledger in ledgers {
+            for (name, envelope) in ledger.envelopesByRecordName {
+                if let existing = merged[name], existing.updatedAt >= envelope.updatedAt {
+                    continue
+                }
+                merged[name] = envelope
+            }
+        }
+
+        var themeCount = 0
+        var watchHistoryCount = 0
+        var blockedCount = 0
+        var hasSettings = false
+        var latestTimestamp: Int?
+
+        for envelope in merged.values {
+            if let currentMax = latestTimestamp {
+                latestTimestamp = max(currentMax, envelope.updatedAt)
+            } else {
+                latestTimestamp = envelope.updatedAt
+            }
+            guard !envelope.isDeleted else { continue }
+            switch envelope.payload {
+            case .theme:
+                themeCount += 1
+            case .watchLedger:
+                watchHistoryCount += 1
+            case .blockedChannel(_, _, let isBlocked):
+                if isBlocked { blockedCount += 1 }
+            case .settings:
+                hasSettings = true
+            case .themeChannel, .themeExclusion:
+                break
+            }
+        }
+
+        let syncedOAuth = await loadOAuthClientConfiguration()
+        if let oauthUpdatedAt = syncedOAuth?.updatedAt {
+            latestTimestamp = max(latestTimestamp ?? oauthUpdatedAt, oauthUpdatedAt)
+        }
+
+        let latestSnapshot = await loadLatestGuideSnapshot(excludingOwnDevice: false)
+        if let snapAt = latestSnapshot?.generatedAt {
+            latestTimestamp = max(latestTimestamp ?? snapAt, snapAt)
+        }
+
+        let latestAuthSession = await loadLatestAuthSession(now: now)
+        if let sessionAt = latestAuthSession?.updatedAt {
+            latestTimestamp = max(latestTimestamp ?? sessionAt, sessionAt)
+        }
+
+        let summary = CloudBackupSummary(
+            backendName: Self.backendDisplayName,
+            themeCount: themeCount,
+            watchHistoryCount: watchHistoryCount,
+            blockedChannelCount: blockedCount,
+            hasSettings: hasSettings,
+            hasOAuthClientConfig: syncedOAuth != nil,
+            hasSyncedAuthSession: latestAuthSession?.hasAnyCredentials == true,
+            syncedMediaCookieCount: latestAuthSession?.mediaCookies.count ?? 0,
+            guideSnapshotSlotCount: latestSnapshot?.slots.count ?? 0,
+            guideSnapshotGeneratedAt: latestSnapshot?.generatedAt,
+            lastUpdatedAt: latestTimestamp
+        )
+        return summary.hasRestorableData ? summary : nil
+    }
+
+    // MARK: - GuideSnapshotTransporting (Per-Device Conflict-Free Guide Snapshots)
+
+    public func currentDeviceId() async -> String {
+        deviceId
+    }
+
+    /// Writes this device's live Guide Snapshot to `guide-snapshots/<deviceId>.json` using
+    /// coordinated atomic replacement with strictly monotonic per-device revisions across restarts.
+    /// Never wipes or resets revision to 1 when the existing file is an evicted `.icloud`
+    /// placeholder or fails JSON decoding.
+    public func saveGuideSnapshot(_ snapshot: CloudGuideSnapshot) async throws {
+        guard await checkAccountAvailability() else {
+            throw DomainError.syncError("iCloud Drive is unavailable on this Mac.")
+        }
+        guard !snapshot.slots.isEmpty else { return }
+
+        let dir = try await ensureGuideSnapshotsDirectory()
+        let ownFileURL = dir.appendingPathComponent("\(deviceId).json", isDirectory: false)
+
+        // Never reset revision to 1 if own snapshot is currently evicted in iCloud Drive.
+        try await ensureNotEvictedPlaceholder(at: ownFileURL)
+
+        var stamped = snapshot
+        stamped.deviceId = deviceId
+        if let existingData = try await readCoordinatedData(at: ownFileURL) {
+            do {
+                let existing = try decoder.decode(CloudGuideSnapshot.self, from: existingData)
+                guard existing.schemaVersion <= CloudGuideSnapshot.currentSchemaVersion else {
+                    throw DomainError.syncError(
+                        "Own iCloud Drive Guide Snapshot '\(ownFileURL.lastPathComponent)' uses newer schemaVersion \(existing.schemaVersion); refusing to downgrade."
+                    )
+                }
+                highestKnownSnapshotRevision = max(highestKnownSnapshotRevision, existing.revision)
+                stamped.revision = max(snapshot.revision, existing.revision + 1, highestKnownSnapshotRevision + 1)
+            } catch let domainError as DomainError {
+                throw domainError
+            } catch {
+                if !existingData.isEmpty {
+                    await preserveCorruptBackup(of: ownFileURL, data: existingData)
+                }
+                throw DomainError.syncError(
+                    "Own iCloud Drive Guide Snapshot '\(ownFileURL.lastPathComponent)' failed to decode (\(error.localizedDescription)); preserved corrupt backup instead of resetting revision."
+                )
+            }
+        } else {
+            stamped.revision = max(snapshot.revision, highestKnownSnapshotRevision + 1, 1)
+        }
+
+        let data: Data
+        do {
+            data = try encoder.encode(stamped)
+        } catch {
+            throw DomainError.syncError("Failed to encode Guide Snapshot: \(error.localizedDescription)")
+        }
+        try await writeCoordinatedData(data, to: ownFileURL)
+        highestKnownSnapshotRevision = max(highestKnownSnapshotRevision, stamped.revision)
+    }
+
+    /// Scans all per-device Guide Snapshot files in `guide-snapshots/` and returns the
+    /// deterministically newest non-empty supported snapshot by `(generatedAt, revision, deviceId)`.
+    public func loadLatestGuideSnapshot(excludingOwnDevice: Bool) async -> CloudGuideSnapshot? {
+        guard await checkAccountAvailability() else { return nil }
+        let snapshots = (try? await readAllGuideSnapshots()) ?? []
+        var winner: CloudGuideSnapshot?
+        for candidate in snapshots {
+            guard candidate.schemaVersion >= 1,
+                  candidate.schemaVersion <= CloudGuideSnapshot.currentSchemaVersion,
+                  !candidate.slots.isEmpty else { continue }
+            if excludingOwnDevice && candidate.deviceId == deviceId {
+                continue
+            }
+            if let current = winner {
+                if candidate.isNewer(than: current) {
+                    winner = candidate
+                }
+            } else {
+                winner = candidate
+            }
+        }
+        return winner
+    }
+
+    /// Aggregates real (non-placeholder) channel metadata across all per-device Guide Snapshots
+    /// in `guide-snapshots/` so a device with `UC...` FK stub channels can always heal its
+    /// channel titles, handles, and thumbnails from any peer Mac.
+    public func loadMergedChannelCatalog() async -> [Channel] {
+        guard await checkAccountAvailability() else { return [] }
+        let snapshots = (try? await readAllGuideSnapshots()) ?? []
+        // Sort newest-first so fresher metadata wins while real titles always beat placeholders.
+        let ordered = snapshots
+            .filter { $0.schemaVersion >= 1 && $0.schemaVersion <= CloudGuideSnapshot.currentSchemaVersion }
+            .sorted { lhs, rhs in lhs.isNewer(than: rhs) }
+
+        var byId: [String: Channel] = [:]
+        for snapshot in ordered {
+            for channel in snapshot.channels {
+                if let existing = byId[channel.channelId] {
+                    byId[channel.channelId] = GuideSnapshotCoordinator.mergeChannel(existing: existing, remote: channel)
+                } else {
+                    byId[channel.channelId] = channel
+                }
+            }
+        }
+        return byId.values.sorted { $0.channelId < $1.channelId }
+    }
+
+    /// Saves Google Desktop ("installed app") OAuth client ID/secret metadata to private iCloud Drive
+    /// (`oauth-client-v1.json`) with `0600` owner-only POSIX permissions. User OAuth access and refresh
+    /// tokens remain strictly local and are never written here.
+    public func saveOAuthClientConfiguration(_ config: CloudSyncedOAuthClient) async throws {
+        guard await checkAccountAvailability() else { return }
+        try await ensureSyncDirectory()
+        let fileURL = oauthConfigFileURL()
+        let data = try encoder.encode(config)
+        try await writeCoordinatedData(data, to: fileURL, posixPermissions: 0o600)
+    }
+
+    /// Loads previously backed-up Google Desktop ("installed app") OAuth client ID/secret metadata
+    /// from private iCloud Drive (`oauth-client-v1.json`), if present. User OAuth access and refresh
+    /// tokens remain strictly local.
+    public func loadOAuthClientConfiguration() async -> CloudSyncedOAuthClient? {
+        guard await checkAccountAvailability() else { return nil }
+        let fileURL = oauthConfigFileURL()
+        await triggerDownloadIfUbiquitousPlaceholder(at: fileURL)
+        guard let data = try? await readCoordinatedData(at: fileURL) else { return nil }
+        return try? decoder.decode(CloudSyncedOAuthClient.self, from: data)
+    }
+
+    /// Removes `oauth-client-v1.json` from private iCloud Drive when the user clears OAuth settings.
+    public func deleteOAuthClientConfiguration() async throws {
+        guard await checkAccountAvailability() else { return }
+        let fileURL = oauthConfigFileURL()
+        try await Self.runOffCooperativePool {
+            guard FileManager.default.fileExists(atPath: fileURL.path) else { return }
+            var coordinatorError: NSError?
+            var removeError: Error?
+            let coordinator = NSFileCoordinator(filePresenter: nil)
+            coordinator.coordinate(writingItemAt: fileURL, options: .forDeleting, error: &coordinatorError) { coordinatedURL in
+                do {
+                    if FileManager.default.fileExists(atPath: coordinatedURL.path) {
+                        try FileManager.default.removeItem(at: coordinatedURL)
+                    }
+                } catch {
+                    removeError = error
+                }
+            }
+            if let coordinatorError {
+                throw DomainError.syncError("iCloud Drive delete coordination failed: \(coordinatorError.localizedDescription)")
+            }
+            if let removeError {
+                throw DomainError.syncError("Failed to delete iCloud Drive OAuth config: \(removeError.localizedDescription)")
+            }
+        }
+    }
+
+    // MARK: - Per-Device 0600 Auth Session Sync (OAuth Tokens + YouTube Cookies)
+
+    /// Saves this Mac's Google OAuth tokens and allowlisted `.youtube.com`/`.google.com`
+    /// WebKit cookies to `auth-sessions/<deviceId>.json` with strict `0600` owner-only POSIX
+    /// permissions (and `0700` directory permissions). Never writes an empty bundle.
+    public func saveAuthSession(
+        oauthTokens: OAuthTokenSet?,
+        mediaCookies: [SyncedHTTPCookie],
+        updatedAt: Int = Int(Date().timeIntervalSince1970)
+    ) async throws {
+        guard await checkAccountAvailability() else { return }
+        let nowDate = Date(timeIntervalSince1970: TimeInterval(updatedAt))
+        let filteredCookies = mediaCookies.filter {
+            SyncedHTTPCookie.isAllowedYouTubeSessionDomain($0.domain)
+                && !$0.name.isEmpty
+                && !$0.value.isEmpty
+                && !$0.isExpired(at: nowDate)
+        }
+        guard oauthTokens != nil || !filteredCookies.isEmpty else { return }
+
+        let dir = try await ensureAuthSessionsDirectory()
+        let ownFileURL = dir.appendingPathComponent("\(deviceId).json", isDirectory: false)
+        try await ensureNotEvictedPlaceholder(at: ownFileURL)
+
+        // Preserve any non-nil field already stored in our own session file if the caller
+        // only refreshed one plane (e.g., refreshed OAuth tokens before WebKit hydrated).
+        var mergedTokens = oauthTokens
+        var mergedCookies = filteredCookies
+        if let existingData = try? await readCoordinatedData(at: ownFileURL),
+           let existing = try? decoder.decode(CloudSyncedAuthSession.self, from: existingData) {
+            if mergedTokens == nil {
+                mergedTokens = existing.oauthTokens
+            }
+            if mergedCookies.isEmpty {
+                mergedCookies = existing.mediaCookies.filter {
+                    SyncedHTTPCookie.isAllowedYouTubeSessionDomain($0.domain) && !$0.isExpired(at: nowDate)
+                }
+            }
+        }
+
+        let payload = CloudSyncedAuthSession(
+            schemaVersion: CloudSyncedAuthSession.currentSchemaVersion,
+            sourceDeviceId: deviceId,
+            updatedAt: updatedAt,
+            oauthTokens: mergedTokens,
+            mediaCookies: mergedCookies
+        )
+        let data = try encoder.encode(payload)
+        try await writeCoordinatedData(data, to: ownFileURL, posixPermissions: 0o600)
+    }
+
+    /// Reads all per-device `auth-sessions/*.json` files in private iCloud Drive and merges
+    /// the freshest OAuth token set (preferring refresh-token-backed sets) with the freshest
+    /// non-empty allowlisted YouTube/Google cookie jar.
+    public func loadLatestAuthSession(now: Date = Date()) async -> CloudSyncedAuthSession? {
+        guard await checkAccountAvailability() else { return nil }
+        let sessions = (try? await readAllAuthSessions()) ?? []
+        guard !sessions.isEmpty else { return nil }
+
+        var bestOAuth: (tokens: OAuthTokenSet, updatedAt: Int, deviceId: String)?
+        var bestCookies: (cookies: [SyncedHTTPCookie], updatedAt: Int, deviceId: String)?
+
+        for session in sessions {
+            guard session.schemaVersion >= 1,
+                  session.schemaVersion <= CloudSyncedAuthSession.currentSchemaVersion else { continue }
+
+            if let tokens = session.oauthTokens, !tokens.accessToken.isEmpty {
+                let candidateHasRefresh = (tokens.refreshToken?.isEmpty == false)
+                if let current = bestOAuth {
+                    let currentHasRefresh = (current.tokens.refreshToken?.isEmpty == false)
+                    let preferCandidate = (candidateHasRefresh && !currentHasRefresh)
+                        || (candidateHasRefresh == currentHasRefresh && session.updatedAt > current.updatedAt)
+                        || (candidateHasRefresh == currentHasRefresh && session.updatedAt == current.updatedAt && session.sourceDeviceId > current.deviceId)
+                    if preferCandidate {
+                        bestOAuth = (tokens, session.updatedAt, session.sourceDeviceId)
+                    }
+                } else {
+                    bestOAuth = (tokens, session.updatedAt, session.sourceDeviceId)
+                }
+            }
+
+            let activeCookies = session.mediaCookies.filter {
+                SyncedHTTPCookie.isAllowedYouTubeSessionDomain($0.domain)
+                    && !$0.name.isEmpty
+                    && !$0.value.isEmpty
+                    && !$0.isExpired(at: now)
+            }
+            if !activeCookies.isEmpty {
+                if let current = bestCookies {
+                    if session.updatedAt > current.updatedAt
+                        || (session.updatedAt == current.updatedAt && activeCookies.count > current.cookies.count)
+                        || (session.updatedAt == current.updatedAt && activeCookies.count == current.cookies.count && session.sourceDeviceId > current.deviceId)
+                    {
+                        bestCookies = (activeCookies, session.updatedAt, session.sourceDeviceId)
+                    }
+                } else {
+                    bestCookies = (activeCookies, session.updatedAt, session.sourceDeviceId)
+                }
+            }
+        }
+
+        guard bestOAuth != nil || bestCookies != nil else { return nil }
+        let latestAt = max(bestOAuth?.updatedAt ?? 0, bestCookies?.updatedAt ?? 0)
+        let sourceDevice = bestCookies?.deviceId ?? bestOAuth?.deviceId ?? deviceId
+        return CloudSyncedAuthSession(
+            schemaVersion: CloudSyncedAuthSession.currentSchemaVersion,
+            sourceDeviceId: sourceDevice,
+            updatedAt: latestAt,
+            oauthTokens: bestOAuth?.tokens,
+            mediaCookies: bestCookies?.cookies ?? []
+        )
+    }
+
+    /// Deletes all synced `auth-sessions/*.json` files from private iCloud Drive.
+    public func deleteAllAuthSessions() async throws {
+        guard await checkAccountAvailability() else { return }
+        let dir = authSessionsDirectoryURL
+        try await Self.runOffCooperativePool {
+            let fm = FileManager.default
+            guard fm.fileExists(atPath: dir.path) else { return }
+            let entries = (try? fm.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: nil,
+                options: [.skipsSubdirectoryDescendants]
+            )) ?? []
+            for url in entries where url.pathExtension == "json" {
+                var coordinatorError: NSError?
+                var removeError: Error?
+                let coordinator = NSFileCoordinator(filePresenter: nil)
+                coordinator.coordinate(writingItemAt: url, options: .forDeleting, error: &coordinatorError) { coordinatedURL in
+                    do {
+                        if fm.fileExists(atPath: coordinatedURL.path) {
+                            try fm.removeItem(at: coordinatedURL)
+                        }
+                    } catch {
+                        removeError = error
+                    }
+                }
+                if let coordinatorError {
+                    throw DomainError.syncError("iCloud Drive session delete coordination failed: \(coordinatorError.localizedDescription)")
+                }
+                if let removeError {
+                    throw DomainError.syncError("Failed to delete iCloud Drive auth session: \(removeError.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    // MARK: - Coordinated File I/O Helpers
+
+    private var devicesDirectoryURL: URL {
+        syncDirectoryURL.appendingPathComponent("devices", isDirectory: true)
+    }
+
+    private var guideSnapshotsDirectoryURL: URL {
+        syncDirectoryURL.appendingPathComponent("guide-snapshots", isDirectory: true)
+    }
+
+    private var authSessionsDirectoryURL: URL {
+        syncDirectoryURL.appendingPathComponent("auth-sessions", isDirectory: true)
+    }
+
+    private func ensureAuthSessionsDirectory() async throws -> URL {
+        let dir = authSessionsDirectoryURL
+        return try await Self.runOffCooperativePool {
+            do {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                _ = Darwin.chmod(dir.path, 0o700)
+                return dir
+            } catch {
+                throw DomainError.syncError("Failed to prepare iCloud Drive auth-sessions folder: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func readAllAuthSessions() async throws -> [CloudSyncedAuthSession] {
+        let dir = authSessionsDirectoryURL
+        let entries: [URL] = try await Self.runOffCooperativePool {
+            let fm = FileManager.default
+            guard fm.fileExists(atPath: dir.path) else { return [] }
+            let raw = try fm.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: nil,
+                options: [.skipsSubdirectoryDescendants]
+            )
+            var jsonURLs: [URL] = []
+            for url in raw.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                if url.pathExtension == "icloud" {
+                    try? fm.startDownloadingUbiquitousItem(at: url)
+                    continue
+                }
+                if url.pathExtension == "json" {
+                    jsonURLs.append(url)
+                }
+            }
+            return jsonURLs
+        }
+
+        var sessions: [CloudSyncedAuthSession] = []
+        for url in entries {
+            if let data = try? await readCoordinatedData(at: url),
+               let session = try? decoder.decode(CloudSyncedAuthSession.self, from: data) {
+                sessions.append(session)
+            }
+        }
+        return sessions
+    }
+
+    private func oauthConfigFileURL() -> URL {
+        syncDirectoryURL.appendingPathComponent("oauth-client-v1.json", isDirectory: false)
+    }
+
+    private static func ubiquitousPlaceholderURL(for targetURL: URL) -> URL {
+        let placeholderName = ".\(targetURL.lastPathComponent).icloud"
+        return targetURL.deletingLastPathComponent().appendingPathComponent(placeholderName, isDirectory: false)
+    }
+
+    private static func runOffCooperativePool<T: Sendable>(
+        _ work: @escaping @Sendable () throws -> T
+    ) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            fileCoordinationQueue.async {
+                do {
+                    continuation.resume(returning: try work())
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private static func runOffCooperativePool<T: Sendable>(
+        _ work: @escaping @Sendable () -> T
+    ) async -> T {
+        await withCheckedContinuation { continuation in
+            fileCoordinationQueue.async {
+                continuation.resume(returning: work())
+            }
+        }
+    }
+
+    @discardableResult
+    private func ensureSyncDirectory() async throws -> URL {
+        let dir = syncDirectoryURL
+        return try await Self.runOffCooperativePool {
+            do {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                return dir
+            } catch {
+                throw DomainError.syncError("Failed to prepare iCloud Drive sync folder: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func ensureDevicesDirectory() async throws -> URL {
+        let dir = devicesDirectoryURL
+        return try await Self.runOffCooperativePool {
+            do {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                return dir
+            } catch {
+                throw DomainError.syncError("Failed to prepare iCloud Drive devices folder: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func ensureGuideSnapshotsDirectory() async throws -> URL {
+        let dir = guideSnapshotsDirectoryURL
+        return try await Self.runOffCooperativePool {
+            do {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                return dir
+            } catch {
+                throw DomainError.syncError("Failed to prepare iCloud Drive guide-snapshots folder: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// Checks whether `targetURL` is currently absent locally while an evicted `.<name>.icloud`
+    /// placeholder exists. If so, kicks off iCloud Drive download and throws a retryable sync error
+    /// so the caller never wipes or resets revision on an evicted file.
+    private func ensureNotEvictedPlaceholder(at targetURL: URL) async throws {
+        let placeholderURL = Self.ubiquitousPlaceholderURL(for: targetURL)
+        let isEvicted = await Self.runOffCooperativePool { () -> Bool in
+            let fm = FileManager.default
+            guard !fm.fileExists(atPath: targetURL.path) else { return false }
+            guard fm.fileExists(atPath: placeholderURL.path) else { return false }
+            try? fm.startDownloadingUbiquitousItem(at: placeholderURL)
+            return true
+        }
+        if isEvicted {
+            throw DomainError.syncError(
+                "iCloud file '\(targetURL.lastPathComponent)' is still downloading from iCloud Drive; retry sync shortly."
+            )
+        }
+    }
+
+    private func preserveCorruptBackup(of originalURL: URL, data: Data) async {
+        let ts = Int(Date().timeIntervalSince1970)
+        let dir = originalURL.deletingLastPathComponent()
+        let baseName = "\(originalURL.lastPathComponent).corrupt-\(ts)"
+        let backupURL = await Self.runOffCooperativePool { () -> URL in
+            let primary = dir.appendingPathComponent(baseName, isDirectory: false)
+            if !FileManager.default.fileExists(atPath: primary.path) {
+                return primary
+            }
+            let suffix = UUID().uuidString.prefix(6).lowercased()
+            return dir.appendingPathComponent("\(baseName)-\(suffix)", isDirectory: false)
+        }
+        try? await writeCoordinatedData(data, to: backupURL)
+    }
+
+    private func readAllGuideSnapshots() async throws -> [CloudGuideSnapshot] {
+        let dir = guideSnapshotsDirectoryURL
+        let jsonURLs = try await Self.runOffCooperativePool { () -> [URL] in
+            let fm = FileManager.default
+            guard fm.fileExists(atPath: dir.path) else {
+                return []
+            }
+            let entries: [URL]
+            do {
+                entries = try fm.contentsOfDirectory(
+                    at: dir,
+                    includingPropertiesForKeys: nil,
+                    options: [.skipsSubdirectoryDescendants]
+                )
+            } catch {
+                throw DomainError.syncError("Failed to list iCloud Drive guide snapshots: \(error.localizedDescription)")
+            }
+
+            var materialized: [URL] = []
+            for url in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                if url.pathExtension == "icloud" {
+                    try? fm.startDownloadingUbiquitousItem(at: url)
+                    continue
+                }
+                guard url.pathExtension == "json" else { continue }
+                materialized.append(url)
+            }
+            return materialized
+        }
+
+        var snapshots: [CloudGuideSnapshot] = []
+        for url in jsonURLs {
+            if let data = try? await readCoordinatedData(at: url),
+               let snapshot = try? decoder.decode(CloudGuideSnapshot.self, from: data),
+               snapshot.schemaVersion >= 1,
+               snapshot.schemaVersion <= CloudGuideSnapshot.currentSchemaVersion {
+                snapshots.append(snapshot)
+            }
+        }
+        return snapshots
+    }
+
+    private func readAllDeviceLedgers() async throws -> [DeviceLedgerFile] {
+        let dir = devicesDirectoryURL
+        let jsonURLs = try await Self.runOffCooperativePool { () -> [URL] in
+            let fm = FileManager.default
+            guard fm.fileExists(atPath: dir.path) else {
+                return []
+            }
+            let entries: [URL]
+            do {
+                entries = try fm.contentsOfDirectory(
+                    at: dir,
+                    includingPropertiesForKeys: nil,
+                    options: [.skipsSubdirectoryDescendants]
+                )
+            } catch {
+                throw DomainError.syncError("Failed to list iCloud Drive sync files: \(error.localizedDescription)")
+            }
+
+            var materialized: [URL] = []
+            for url in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                // Trigger download for evicted iCloud placeholder files (`*.json.icloud`).
+                if url.pathExtension == "icloud" {
+                    try? fm.startDownloadingUbiquitousItem(at: url)
+                    continue
+                }
+                guard url.pathExtension == "json" else { continue }
+                materialized.append(url)
+            }
+            return materialized
+        }
+
+        var ledgers: [DeviceLedgerFile] = []
+        for url in jsonURLs {
+            if let data = try? await readCoordinatedData(at: url),
+               let ledger = try? decoder.decode(DeviceLedgerFile.self, from: data) {
+                ledgers.append(ledger)
+            }
+        }
+        return ledgers
+    }
+
+    private func triggerDownloadIfUbiquitousPlaceholder(at targetURL: URL) async {
+        let placeholderURL = Self.ubiquitousPlaceholderURL(for: targetURL)
+        await Self.runOffCooperativePool {
+            let fm = FileManager.default
+            guard !fm.fileExists(atPath: targetURL.path) else { return }
+            if fm.fileExists(atPath: placeholderURL.path) {
+                try? fm.startDownloadingUbiquitousItem(at: placeholderURL)
+            }
+        }
+    }
+
+    private func readCoordinatedData(at url: URL) async throws -> Data? {
+        try await Self.runOffCooperativePool {
+            guard FileManager.default.fileExists(atPath: url.path) else {
+                return nil
+            }
+            var coordinatorError: NSError?
+            var readResult: Result<Data, Error>?
+            let coordinator = NSFileCoordinator(filePresenter: nil)
+            coordinator.coordinate(readingItemAt: url, options: [], error: &coordinatorError) { coordinatedURL in
+                readResult = Result { try Data(contentsOf: coordinatedURL) }
+            }
+            if let coordinatorError {
+                throw DomainError.syncError("iCloud Drive read coordination failed: \(coordinatorError.localizedDescription)")
+            }
+            guard let readResult else { return nil }
+            switch readResult {
+            case .success(let data):
+                return data
+            case .failure(let error):
+                throw DomainError.syncError("Failed to read iCloud Drive sync file: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func writeCoordinatedData(
+        _ data: Data,
+        to url: URL,
+        posixPermissions: mode_t? = nil
+    ) async throws {
+        try await Self.runOffCooperativePool {
+            var coordinatorError: NSError?
+            var writeError: Error?
+            let coordinator = NSFileCoordinator(filePresenter: nil)
+            coordinator.coordinate(writingItemAt: url, options: .forReplacing, error: &coordinatorError) { coordinatedURL in
+                do {
+                    if let permissions = posixPermissions {
+                        try Self.writeAtomicallyWithPermissions(data, to: coordinatedURL, permissions: permissions)
+                    } else {
+                        try data.write(to: coordinatedURL, options: .atomic)
+                    }
+                } catch {
+                    writeError = error
+                }
+            }
+            if let coordinatorError {
+                throw DomainError.syncError("iCloud Drive write coordination failed: \(coordinatorError.localizedDescription)")
+            }
+            if let writeError {
+                if let domainError = writeError as? DomainError {
+                    throw domainError
+                }
+                throw DomainError.syncError("Failed to write iCloud Drive sync file: \(writeError.localizedDescription)")
+            }
+        }
+    }
+
+    /// Atomically writes `data` to `destinationURL` via a sibling temporary file created with
+    /// explicit `permissions` (e.g. `0o600`), `fchmod`, `fsync`, and `rename` so sensitive config
+    /// files are never exposed with default `0644` permissions even transiently.
+    private static func writeAtomicallyWithPermissions(
+        _ data: Data,
+        to destinationURL: URL,
+        permissions: mode_t
+    ) throws {
+        let directoryURL = destinationURL.deletingLastPathComponent()
+        let tempName = ".\(destinationURL.lastPathComponent).tmp-\(UUID().uuidString)"
+        let tempURL = directoryURL.appendingPathComponent(tempName, isDirectory: false)
+        let tempPath = tempURL.path
+
+        let fd = tempPath.withCString { cPath in
+            Darwin.open(cPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, permissions)
+        }
+        guard fd >= 0 else {
+            throw DomainError.syncError(
+                "Failed to create secure temporary sync file (errno \(errno))."
+            )
+        }
+
+        var didClose = false
+        func cleanupOnFailure() {
+            if !didClose {
+                _ = Darwin.close(fd)
+                didClose = true
+            }
+            _ = tempPath.withCString { Darwin.unlink($0) }
+        }
+
+        if Darwin.fchmod(fd, permissions) != 0 {
+            let errCode = errno
+            cleanupOnFailure()
+            throw DomainError.syncError(
+                "Failed to enforce POSIX permissions on sync file (errno \(errCode))."
+            )
+        }
+
+        do {
+            try data.withUnsafeBytes { rawBuffer in
+                guard let baseAddress = rawBuffer.baseAddress else { return }
+                var totalWritten = 0
+                let count = rawBuffer.count
+                while totalWritten < count {
+                    let written = Darwin.write(
+                        fd,
+                        baseAddress.advanced(by: totalWritten),
+                        count - totalWritten
+                    )
+                    if written < 0 {
+                        if errno == EINTR { continue }
+                        throw DomainError.syncError(
+                            "Failed to write secure sync file (errno \(errno))."
+                        )
+                    }
+                    totalWritten += written
+                }
+            }
+        } catch {
+            cleanupOnFailure()
+            throw error
+        }
+
+        if Darwin.fsync(fd) != 0 {
+            let errCode = errno
+            cleanupOnFailure()
+            throw DomainError.syncError(
+                "Failed to flush secure sync file (errno \(errCode))."
+            )
+        }
+
+        if Darwin.close(fd) != 0 {
+            didClose = true
+            let errCode = errno
+            _ = tempPath.withCString { Darwin.unlink($0) }
+            throw DomainError.syncError(
+                "Failed to close secure sync file (errno \(errCode))."
+            )
+        }
+        didClose = true
+
+        let renameStatus = tempPath.withCString { src in
+            destinationURL.path.withCString { dst in
+                Darwin.rename(src, dst)
+            }
+        }
+        if renameStatus != 0 {
+            let errCode = errno
+            _ = tempPath.withCString { Darwin.unlink($0) }
+            throw DomainError.syncError(
+                "Failed to atomically replace secure sync file (errno \(errCode))."
+            )
+        }
+    }
+
+    /// Reads the current Mac's hardware UUID via `Darwin.gethostuuid` (macOS only).
+    public static func currentHardwareUUID() -> String? {
+        #if os(macOS)
+        var uuidBytes = [UInt8](repeating: 0, count: 16)
+        var timeout = timespec(tv_sec: 1, tv_nsec: 0)
+        let status = uuidBytes.withUnsafeMutableBufferPointer { buffer -> Int32 in
+            guard let baseAddress = buffer.baseAddress else { return -1 }
+            return Darwin.gethostuuid(baseAddress, &timeout)
+        }
+        guard status == 0 else { return nil }
+        let uuid = UUID(uuid: (
+            uuidBytes[0], uuidBytes[1], uuidBytes[2], uuidBytes[3],
+            uuidBytes[4], uuidBytes[5], uuidBytes[6], uuidBytes[7],
+            uuidBytes[8], uuidBytes[9], uuidBytes[10], uuidBytes[11],
+            uuidBytes[12], uuidBytes[13], uuidBytes[14], uuidBytes[15]
+        ))
+        let string = uuid.uuidString
+        guard string != "00000000-0000-0000-0000-000000000000" else { return nil }
+        return string
+        #else
+        return nil
+        #endif
+    }
+
+    /// Resolves a stable per-Mac device ID bound to the current Mac's hardware UUID hash so a Mac
+    /// cloned via Migration Assistant or Time Machine restore automatically mints a fresh distinct
+    /// `deviceId` instead of colliding with the original Mac.
+    public static func resolveStableDeviceID(
+        defaults: UserDefaults = .standard,
+        hardwareUUIDProvider: () -> String? = ICloudDriveSyncTransport.currentHardwareUUID,
+        hostNameProvider: () -> String = { ProcessInfo.processInfo.hostName }
+    ) -> String {
+        let rawHardwareUUID = hardwareUUIDProvider()?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let rawHardwareUUID, !rawHardwareUUID.isEmpty {
+            let digest = SHA256.hash(data: Data(rawHardwareUUID.utf8))
+            let hwHash = digest.map { String(format: "%02x", $0) }.joined()
+            let hwTag = String(hwHash.prefix(8))
+            let scopedKey = "\(deviceIDDefaultsKey).\(hwTag)"
+
+            if let existingScoped = defaults.string(forKey: scopedKey), !existingScoped.isEmpty {
+                defaults.set(existingScoped, forKey: deviceIDDefaultsKey)
+                defaults.set(hwHash, forKey: deviceHardwareHashDefaultsKey)
+                return existingScoped
+            }
+
+            if let existingLegacy = defaults.string(forKey: deviceIDDefaultsKey),
+               !existingLegacy.isEmpty,
+               defaults.string(forKey: deviceHardwareHashDefaultsKey) == hwHash {
+                defaults.set(existingLegacy, forKey: scopedKey)
+                return existingLegacy
+            }
+
+            let generated = makeDeviceID(hostName: hostNameProvider(), hardwareTag: hwTag)
+            defaults.set(generated, forKey: scopedKey)
+            defaults.set(generated, forKey: deviceIDDefaultsKey)
+            defaults.set(hwHash, forKey: deviceHardwareHashDefaultsKey)
+            return generated
+        }
+
+        if let existing = defaults.string(forKey: deviceIDDefaultsKey), !existing.isEmpty {
+            return existing
+        }
+        let generated = makeDeviceID(hostName: hostNameProvider(), hardwareTag: nil)
+        defaults.set(generated, forKey: deviceIDDefaultsKey)
+        return generated
+    }
+
+    private static func makeDeviceID(hostName: String, hardwareTag: String?) -> String {
+        let trimmedHost = hostName.hasSuffix(".local")
+            ? String(hostName.dropLast(".local".count))
+            : hostName
+        let hostSlug = trimmedHost
+            .lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+            .prefix(3)
+            .joined(separator: "-")
+        let base = hostSlug.isEmpty ? "mac" : hostSlug
+        let shortUUID = UUID().uuidString.prefix(8).lowercased()
+        if let hardwareTag, !hardwareTag.isEmpty {
+            return "\(base)-\(hardwareTag)-\(shortUUID)"
+        }
+        return "\(base)-\(shortUUID)"
+    }
+}
+
+// MARK: - Adaptive Cloud Sync Transport (CloudKit Primary + iCloud Drive Fallback)
+
+/// Selects native Apple CloudKit (`CKSyncEngine`) when the app is signed with valid CloudKit
+/// entitlements and an active iCloud account, and automatically falls back to private
+/// iCloud Drive sync (`ICloudDriveSyncTransport`) for ad-hoc/locally built macOS apps.
+///
+/// Change tokens are tagged and namespaced per backend so switching between CloudKit and
+/// iCloud Drive cleanly ignores incompatible tokens without corrupting either backend's cursor.
+public actor AdaptiveCloudSyncTransport: CloudSyncTransport, GuideSnapshotTransporting {
+    public enum ActiveBackend: String, Sendable, Equatable {
+        case cloudKit
+        case iCloudDrive
+        case unavailable
+
+        public var displayName: String {
+            switch self {
+            case .cloudKit:
+                return "iCloud CloudKit (Private DB)"
+            case .iCloudDrive:
+                return ICloudDriveSyncTransport.backendDisplayName
+            case .unavailable:
+                return "Unavailable"
+            }
+        }
+    }
+
+    private struct NamespacedChangeToken: Sendable, Codable {
+        static let formatVersion = "tg_adaptive_token_v1"
+
+        var format: String
+        var backend: String
+        var token: Data?
+        var tokensByBackend: [String: Data]?
+
+        init(
+            backend: ActiveBackend,
+            token: Data?,
+            tokensByBackend: [String: Data]
+        ) {
+            self.format = Self.formatVersion
+            self.backend = backend.rawValue
+            self.token = token
+            self.tokensByBackend = tokensByBackend
+        }
+    }
+
+    private struct LegacyDriveChangeTokenProbe: Decodable {
+        var seenRevisionsByDevice: [String: UInt64]
+    }
+
+    private let cloudKitTransport: any CloudSyncTransport
+    private let iCloudDriveTransport: ICloudDriveSyncTransport
+    private let encoder: JSONEncoder
+    private let decoder: JSONDecoder
+
+    public init(
+        cloudKitTransport: any CloudSyncTransport = CloudKitSyncTransport(),
+        iCloudDriveTransport: ICloudDriveSyncTransport = ICloudDriveSyncTransport()
+    ) {
+        self.cloudKitTransport = cloudKitTransport
+        self.iCloudDriveTransport = iCloudDriveTransport
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.sortedKeys]
+        self.encoder = enc
+        self.decoder = JSONDecoder()
+    }
+
+    public func activeBackend() async -> ActiveBackend {
+        if let realCloudKit = cloudKitTransport as? CloudKitSyncTransport {
+            switch await realCloudKit.accountAvailabilityState() {
+            case .available:
+                return .cloudKit
+            case .transientError:
+                // Avoid silently flipping an entitled CloudKit build onto iCloud Drive
+                // during a transient CloudKit/network outage (prevents split-brain).
+                return .unavailable
+            case .unavailable:
+                break
+            }
+        } else if await cloudKitTransport.checkAccountAvailability() {
+            return .cloudKit
+        }
+        if await iCloudDriveTransport.checkAccountAvailability() {
+            return .iCloudDrive
+        }
+        return .unavailable
+    }
+
+    public func activeBackendDisplayName() async -> String {
+        await activeBackend().displayName
+    }
+
+    public func checkAccountAvailability() async -> Bool {
+        await activeBackend() != .unavailable
+    }
+
+    public func pushRecords(_ records: [CloudSyncRecordEnvelope]) async throws {
+        switch await activeBackend() {
+        case .cloudKit:
+            try await cloudKitTransport.pushRecords(records)
+        case .iCloudDrive:
+            try await iCloudDriveTransport.pushRecords(records)
+        case .unavailable:
+            throw DomainError.syncError("iCloud account is unavailable.")
+        }
+    }
+
+    public func pullRecords(sinceToken: Data?) async throws -> (records: [CloudSyncRecordEnvelope], nextToken: Data?) {
+        switch await activeBackend() {
+        case .cloudKit:
+            let (backendToken, preservedMap) = extractToken(for: .cloudKit, from: sinceToken)
+            let result = try await cloudKitTransport.pullRecords(sinceToken: backendToken)
+            let wrapped = wrapToken(result.nextToken, for: .cloudKit, preserving: preservedMap)
+            return (records: result.records, nextToken: wrapped)
+
+        case .iCloudDrive:
+            let (backendToken, preservedMap) = extractToken(for: .iCloudDrive, from: sinceToken)
+            let result = try await iCloudDriveTransport.pullRecords(sinceToken: backendToken)
+            let wrapped = wrapToken(result.nextToken, for: .iCloudDrive, preserving: preservedMap)
+            return (records: result.records, nextToken: wrapped)
+
+        case .unavailable:
+            throw DomainError.syncError("iCloud account is unavailable.")
+        }
+    }
+
+    /// Inspects whether an existing TubeGuide backup exists in iCloud Drive for initial-setup restore.
+    public func inspectBackupSummary() async -> CloudBackupSummary? {
+        await iCloudDriveTransport.inspectBackupSummary()
+    }
+
+    public func saveOAuthClientConfiguration(_ config: CloudSyncedOAuthClient) async throws {
+        try await iCloudDriveTransport.saveOAuthClientConfiguration(config)
+    }
+
+    public func loadOAuthClientConfiguration() async -> CloudSyncedOAuthClient? {
+        await iCloudDriveTransport.loadOAuthClientConfiguration()
+    }
+
+    public func deleteOAuthClientConfiguration() async throws {
+        try await iCloudDriveTransport.deleteOAuthClientConfiguration()
+    }
+
+    public func saveAuthSession(
+        oauthTokens: OAuthTokenSet?,
+        mediaCookies: [SyncedHTTPCookie],
+        updatedAt: Int = Int(Date().timeIntervalSince1970)
+    ) async throws {
+        try await iCloudDriveTransport.saveAuthSession(
+            oauthTokens: oauthTokens,
+            mediaCookies: mediaCookies,
+            updatedAt: updatedAt
+        )
+    }
+
+    public func loadLatestAuthSession(now: Date = Date()) async -> CloudSyncedAuthSession? {
+        await iCloudDriveTransport.loadLatestAuthSession(now: now)
+    }
+
+    public func deleteAllAuthSessions() async throws {
+        try await iCloudDriveTransport.deleteAllAuthSessions()
+    }
+
+    public func currentDeviceId() async -> String {
+        await iCloudDriveTransport.currentDeviceId()
+    }
+
+    public func saveGuideSnapshot(_ snapshot: CloudGuideSnapshot) async throws {
+        try await iCloudDriveTransport.saveGuideSnapshot(snapshot)
+    }
+
+    public func loadLatestGuideSnapshot(excludingOwnDevice: Bool) async -> CloudGuideSnapshot? {
+        await iCloudDriveTransport.loadLatestGuideSnapshot(excludingOwnDevice: excludingOwnDevice)
+    }
+
+    public func loadMergedChannelCatalog() async -> [Channel] {
+        await iCloudDriveTransport.loadMergedChannelCatalog()
+    }
+
+    // MARK: - Namespaced Token Helpers
+
+    private func extractToken(
+        for targetBackend: ActiveBackend,
+        from rawToken: Data?
+    ) -> (backendToken: Data?, tokensByBackend: [String: Data]) {
+        guard let rawToken else {
+            return (nil, [:])
+        }
+
+        if let wrapped = try? decoder.decode(NamespacedChangeToken.self, from: rawToken),
+           wrapped.format == NamespacedChangeToken.formatVersion {
+            var map = wrapped.tokensByBackend ?? [:]
+            if let token = wrapped.token, map[wrapped.backend] == nil {
+                map[wrapped.backend] = token
+            }
+            return (map[targetBackend.rawValue], map)
+        }
+
+        // Legacy unwrapped token migration: detect whether it belongs to iCloud Drive or CloudKit
+        // so an incompatible legacy token is never fed into the wrong backend.
+        let isLegacyDriveToken = (try? decoder.decode(LegacyDriveChangeTokenProbe.self, from: rawToken)) != nil
+        if isLegacyDriveToken {
+            let map = [ActiveBackend.iCloudDrive.rawValue: rawToken]
+            return (targetBackend == .iCloudDrive ? rawToken : nil, map)
+        } else {
+            let map = [ActiveBackend.cloudKit.rawValue: rawToken]
+            return (targetBackend == .cloudKit ? rawToken : nil, map)
+        }
+    }
+
+    private func wrapToken(
+        _ newToken: Data?,
+        for backend: ActiveBackend,
+        preserving existingMap: [String: Data]
+    ) -> Data? {
+        var updatedMap = existingMap
+        if let newToken {
+            updatedMap[backend.rawValue] = newToken
+        } else {
+            updatedMap.removeValue(forKey: backend.rawValue)
+        }
+        guard newToken != nil || !updatedMap.isEmpty else {
+            return nil
+        }
+        let wrapper = NamespacedChangeToken(
+            backend: backend,
+            token: newToken,
+            tokensByBackend: updatedMap
+        )
+        return try? encoder.encode(wrapper)
+    }
+}

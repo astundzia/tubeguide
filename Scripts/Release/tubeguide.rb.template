@@ -1,0 +1,21 @@
+cask "tubeguide" do
+  version "{{VERSION}}"
+  sha256 "{{SHA256}}"
+
+  url "https://github.com/astundzia/tubeguide/releases/download/v#{version}/TubeGuide-#{version}.dmg"
+  name "TubeGuide"
+  desc "TV Guide for YouTube Premium with theme-driven EPG, SponsorBlock, and audio normalization"
+  homepage "https://github.com/astundzia/tubeguide"
+
+  # Official releases ship a Universal macOS binary (arm64 + x86_64).
+  # If packaging a single-architecture build, add `depends_on arch: :arm64` (or `:x86_64`).
+  depends_on macos: ">= :sonoma"
+
+  app "TubeGuide.app"
+
+  zap trash: [
+    "~/Library/Application Support/TubeGuide",
+    "~/Library/Preferences/com.astundzia.tubeguide.plist",
+    "~/Library/Caches/com.astundzia.tubeguide",
+  ]
+end

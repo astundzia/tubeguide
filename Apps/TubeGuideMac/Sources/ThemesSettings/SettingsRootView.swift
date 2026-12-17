@@ -1,0 +1,2257 @@
+import AppKit
+import Combine
+import Foundation
+import SwiftUI
+import TubeGuideDomain
+import TubeGuideMacHistorySync
+import TubeGuideMacWebPlayer
+import TubeGuideSharedUI
+import UniformTypeIdentifiers
+
+// MARK: - RSS Poll Interval Options
+
+/// Standard RSS Atom feed polling intervals exposed in Settings -> General.
+public enum RSSPollIntervalOption: Int, CaseIterable, Sendable, Hashable, Identifiable {
+    case fifteenMinutes = 900
+    case thirtyMinutes = 1800
+    case sixtyMinutes = 3600
+
+    public var id: Int { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .fifteenMinutes: return "15 minutes"
+        case .thirtyMinutes: return "30 minutes"
+        case .sixtyMinutes: return "60 minutes"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .fifteenMinutes: return "15m"
+        case .thirtyMinutes: return "30m"
+        case .sixtyMinutes: return "60m"
+        }
+    }
+
+    public static func closest(to seconds: Int) -> RSSPollIntervalOption {
+        allCases.min { abs($0.rawValue - seconds) < abs($1.rawValue - seconds) } ?? .thirtyMinutes
+    }
+}
+
+// MARK: - Quota Meter Metrics
+
+/// Pure `Sendable` telemetry helper computing normalized daily YouTube Data API v3 quota ratios.
+public struct QuotaProgressMetrics: Sendable, Equatable {
+    public enum Severity: String, Sendable, Equatable {
+        case normal
+        case warning
+        case critical
+    }
+
+    public let totalFraction: Double
+    public let searchFraction: Double
+    public let totalPercent: Int
+    public let searchPercent: Int
+    public let totalSeverity: Severity
+    public let searchSeverity: Severity
+
+    public init(status: DailyQuotaStatus) {
+        let totalCap = max(1, status.maxDailyUnits)
+        let searchCap = max(1, status.maxDailySearchUnits)
+        let rawTotal = min(1.0, max(0.0, Double(status.totalUnitsUsed) / Double(totalCap)))
+        let rawSearch = min(1.0, max(0.0, Double(status.searchUnitsUsed) / Double(searchCap)))
+
+        self.totalFraction = rawTotal
+        self.searchFraction = rawSearch
+        self.totalPercent = Int((rawTotal * 100.0).rounded())
+        self.searchPercent = Int((rawSearch * 100.0).rounded())
+        self.totalSeverity = Self.severity(for: rawTotal)
+        self.searchSeverity = Self.severity(for: rawSearch)
+    }
+
+    private static func severity(for fraction: Double) -> Severity {
+        if fraction >= 0.90 {
+            return .critical
+        } else if fraction >= 0.75 {
+            return .warning
+        } else {
+            return .normal
+        }
+    }
+}
+
+// MARK: - Native macOS File Panels
+
+/// Native AppKit open/save panel helpers for SQLite database backups and Google Takeout JSON import.
+@MainActor
+public enum SettingsFilePanels {
+    public static func defaultBackupFileName(for date: Date = Date()) -> String {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .current
+        let comps = calendar.dateComponents([.year, .month, .day], from: date)
+        let year = comps.year ?? 2026
+        let month = comps.month ?? 1
+        let day = comps.day ?? 1
+        return String(format: "tubeguide-backup-%04d-%02d-%02d.sqlite", year, month, day)
+    }
+
+    public static func chooseDatabaseBackupURL(defaultFileName: String? = nil) -> URL? {
+        let panel = NSSavePanel()
+        panel.title = "Back Up TubeGuide Database"
+        panel.message = "Choose a location to save a snapshot of your TubeGuide SQLite database."
+        panel.nameFieldStringValue = defaultFileName ?? defaultBackupFileName()
+        panel.allowedContentTypes = [UTType(filenameExtension: "sqlite") ?? .data]
+        panel.canCreateDirectories = true
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+
+    public static func chooseTakeoutJSONURL() -> URL? {
+        let panel = NSOpenPanel()
+        panel.title = "Import Google Takeout Watch History"
+        panel.message = "Select your watch-history.json file exported from Google Takeout."
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowedContentTypes = [.json]
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+
+    public static func chooseOAuthClientJSONURL() -> URL? {
+        let panel = NSOpenPanel()
+        panel.title = "Import Google OAuth Client JSON"
+        panel.message = "Select your downloaded client_secret_*.json file from Google Cloud Console."
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowedContentTypes = [.json]
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+}
+
+// MARK: - Remote REST API Settings Snapshot
+
+/// Live status & configuration snapshot for the local bearer-authenticated REST API.
+public struct RemoteAPISettingsSnapshot: Sendable, Equatable {
+    public var isEnabled: Bool
+    public var isRunning: Bool
+    public var port: Int
+    public var allowLAN: Bool
+    public var bearerToken: String
+    public var lastError: String?
+
+    public init(
+        isEnabled: Bool,
+        isRunning: Bool,
+        port: Int,
+        allowLAN: Bool,
+        bearerToken: String,
+        lastError: String? = nil
+    ) {
+        self.isEnabled = isEnabled
+        self.isRunning = isRunning
+        self.port = port
+        self.allowLAN = allowLAN
+        self.bearerToken = bearerToken
+        self.lastError = lastError
+    }
+
+    public var bindHostLabel: String {
+        allowLAN ? "0.0.0.0" : "127.0.0.1"
+    }
+
+    public var exampleBaseURL: String {
+        let host = allowLAN ? "<mac-ip>" : "127.0.0.1"
+        return "http://\(host):\(port)"
+    }
+}
+
+// MARK: - Account & Sync Injected Context
+
+/// Injected OAuth, history-sync, remote API, and file-panel hooks for `SettingsRootView`.
+@MainActor
+public struct SettingsAccountContext {
+    public var oauthClientID: String?
+    public var isOAuthSignedIn: Bool
+    public var accountEmail: String?
+    public var initialHistorySyncStatus: HistorySyncStatus
+    public var onSaveOAuthCredentials: (@MainActor (_ clientID: String, _ clientSecret: String?) async throws -> Void)?
+    public var onImportOAuthClientJSON: (@MainActor (URL) async throws -> String)?
+    public var onChooseOAuthJSONURL: @MainActor () -> URL?
+    public var onOAuthSignIn: (@MainActor () async -> Void)?
+    public var onCancelOAuthSignIn: (@MainActor () -> Void)?
+    public var onOAuthSignOut: (@MainActor () async -> Void)?
+    public var onSyncSubscriptionsAndBuildGuide: (@MainActor () async -> Void)?
+    public var onOpenStartupLoginFlow: (@MainActor () -> Void)?
+    public var onOpenThemeRecommendations: (@MainActor () -> Void)?
+    public var onSyncWatchHistoryNow: (@MainActor () async throws -> Int)?
+    public var onChooseBackupURL: @MainActor () -> URL?
+    public var onBackupCompleted: (@MainActor (URL) -> Void)?
+    public var onChooseTakeoutURL: @MainActor () -> URL?
+    public var onTakeoutImportCompleted: (@MainActor (URL) -> Void)?
+    public var cloudSyncBackendName: String?
+    public var availableCloudBackupSummary: String?
+    public var hasSyncedCloudAuthSession: Bool
+    public var onSyncICloudNow: (@MainActor () async -> Void)?
+    public var onRestoreFromICloud: (@MainActor () async -> Void)?
+    public var onClearCloudAuthSessions: (@MainActor () async -> Void)?
+    public var onGuideDidChange: (@MainActor () async -> Void)?
+    public var onMediaSessionHealthChanged: (@MainActor (MediaSessionHealth) async -> Void)?
+    public var remoteAPI: RemoteAPISettingsSnapshot?
+    public var onUpdateRemoteAPIConfig: (@MainActor (_ isEnabled: Bool, _ port: Int, _ allowLAN: Bool) async -> Void)?
+    public var onRegenerateRemoteAPIToken: (@MainActor () async -> Void)?
+
+    public init(
+        oauthClientID: String? = nil,
+        isOAuthSignedIn: Bool = false,
+        accountEmail: String? = nil,
+        initialHistorySyncStatus: HistorySyncStatus = HistorySyncStatus(),
+        onSaveOAuthCredentials: (@MainActor (_ clientID: String, _ clientSecret: String?) async throws -> Void)? = nil,
+        onImportOAuthClientJSON: (@MainActor (URL) async throws -> String)? = nil,
+        onChooseOAuthJSONURL: @escaping @MainActor () -> URL? = { SettingsFilePanels.chooseOAuthClientJSONURL() },
+        onOAuthSignIn: (@MainActor () async -> Void)? = nil,
+        onCancelOAuthSignIn: (@MainActor () -> Void)? = nil,
+        onOAuthSignOut: (@MainActor () async -> Void)? = nil,
+        onSyncSubscriptionsAndBuildGuide: (@MainActor () async -> Void)? = nil,
+        onOpenStartupLoginFlow: (@MainActor () -> Void)? = nil,
+        onOpenThemeRecommendations: (@MainActor () -> Void)? = nil,
+        onSyncWatchHistoryNow: (@MainActor () async throws -> Int)? = nil,
+        onChooseBackupURL: @escaping @MainActor () -> URL? = { SettingsFilePanels.chooseDatabaseBackupURL() },
+        onBackupCompleted: (@MainActor (URL) -> Void)? = nil,
+        onChooseTakeoutURL: @escaping @MainActor () -> URL? = { SettingsFilePanels.chooseTakeoutJSONURL() },
+        onTakeoutImportCompleted: (@MainActor (URL) -> Void)? = nil,
+        cloudSyncBackendName: String? = nil,
+        availableCloudBackupSummary: String? = nil,
+        hasSyncedCloudAuthSession: Bool = false,
+        onSyncICloudNow: (@MainActor () async -> Void)? = nil,
+        onRestoreFromICloud: (@MainActor () async -> Void)? = nil,
+        onClearCloudAuthSessions: (@MainActor () async -> Void)? = nil,
+        onGuideDidChange: (@MainActor () async -> Void)? = nil,
+        onMediaSessionHealthChanged: (@MainActor (MediaSessionHealth) async -> Void)? = nil,
+        remoteAPI: RemoteAPISettingsSnapshot? = nil,
+        onUpdateRemoteAPIConfig: (@MainActor (_ isEnabled: Bool, _ port: Int, _ allowLAN: Bool) async -> Void)? = nil,
+        onRegenerateRemoteAPIToken: (@MainActor () async -> Void)? = nil
+    ) {
+        self.oauthClientID = oauthClientID
+        self.isOAuthSignedIn = isOAuthSignedIn
+        self.accountEmail = accountEmail
+        self.initialHistorySyncStatus = initialHistorySyncStatus
+        self.onSaveOAuthCredentials = onSaveOAuthCredentials
+        self.onImportOAuthClientJSON = onImportOAuthClientJSON
+        self.onChooseOAuthJSONURL = onChooseOAuthJSONURL
+        self.onOAuthSignIn = onOAuthSignIn
+        self.onCancelOAuthSignIn = onCancelOAuthSignIn
+        self.onOAuthSignOut = onOAuthSignOut
+        self.onSyncSubscriptionsAndBuildGuide = onSyncSubscriptionsAndBuildGuide
+        self.onOpenStartupLoginFlow = onOpenStartupLoginFlow
+        self.onOpenThemeRecommendations = onOpenThemeRecommendations
+        self.onSyncWatchHistoryNow = onSyncWatchHistoryNow
+        self.onChooseBackupURL = onChooseBackupURL
+        self.onBackupCompleted = onBackupCompleted
+        self.onChooseTakeoutURL = onChooseTakeoutURL
+        self.onTakeoutImportCompleted = onTakeoutImportCompleted
+        self.cloudSyncBackendName = cloudSyncBackendName
+        self.availableCloudBackupSummary = availableCloudBackupSummary
+        self.hasSyncedCloudAuthSession = hasSyncedCloudAuthSession
+        self.onSyncICloudNow = onSyncICloudNow
+        self.onRestoreFromICloud = onRestoreFromICloud
+        self.onClearCloudAuthSessions = onClearCloudAuthSessions
+        self.onGuideDidChange = onGuideDidChange
+        self.onMediaSessionHealthChanged = onMediaSessionHealthChanged
+        self.remoteAPI = remoteAPI
+        self.onUpdateRemoteAPIConfig = onUpdateRemoteAPIConfig
+        self.onRegenerateRemoteAPIToken = onRegenerateRemoteAPIToken
+    }
+
+    public var hasConfiguredClientID: Bool {
+        guard let oauthClientID else { return false }
+        return !oauthClientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    public var maskedClientID: String? {
+        guard let raw = oauthClientID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        guard raw.count > 16 else { return raw }
+        return "\(raw.prefix(8))...\(raw.suffix(8))"
+    }
+}
+
+// MARK: - Local UI State (ObservableObject — no @State macro)
+
+@MainActor
+final class SettingsRootUIState: ObservableObject {
+    @Published var blockedSearchQuery: String = ""
+    @Published var isPresentingSignInSheet: Bool = false
+    @Published var mediaSessionHealth: MediaSessionHealth = MediaSessionHealth()
+    @Published var isCheckingMediaSession: Bool = false
+    @Published var historySyncStatus: HistorySyncStatus
+    @Published var isSyncingWatchHistory: Bool = false
+    @Published var historySyncFeedback: String?
+    @Published var isPerformingOAuthAction: Bool = false
+    var oauthActionGeneration: Int = 0
+    @Published var isEditingOAuthClient: Bool = false
+    @Published var draftOAuthClientID: String = ""
+    @Published var draftOAuthClientSecret: String = ""
+    @Published var oauthConfigFeedback: String?
+    @Published var oauthConfigError: String?
+    @Published var expandedCompletedSections: Set<String> = []
+    @Published var revealRemoteAPIToken: Bool = false
+    @Published var draftRemoteAPIPort: String = "17842"
+    @Published var copiedRemoteToken: Bool = false
+    @Published var copiedRemoteCurl: Bool = false
+
+    func isSectionExpanded(id: String, isCompleted: Bool) -> Bool {
+        !isCompleted || expandedCompletedSections.contains(id)
+    }
+
+    func toggleCompletedSection(id: String) {
+        if expandedCompletedSections.contains(id) {
+            expandedCompletedSections.remove(id)
+        } else {
+            expandedCompletedSections.insert(id)
+        }
+    }
+
+    init(
+        initialHistorySyncStatus: HistorySyncStatus = HistorySyncStatus(),
+        initialClientID: String? = nil,
+        initialRemoteAPIPort: Int = 17842
+    ) {
+        self.historySyncStatus = initialHistorySyncStatus
+        self.draftOAuthClientID = initialClientID ?? ""
+        self.draftRemoteAPIPort = "\(initialRemoteAPIPort)"
+    }
+}
+
+// MARK: - 5-Tab Settings Window
+
+/// Five-tab macOS Settings window (Section 7.4) with live auto-save and an explicit
+/// **Save & Apply to Live Guide** rebuild trigger.
+public struct SettingsRootView: View {
+    public let viewModel: SettingsViewModel
+    public let sessionStore: WebPlayerSessionStore
+    public let historySyncService: BackgroundHistorySyncService?
+    public let accountContext: SettingsAccountContext
+
+    @StateObject private var uiState: SettingsRootUIState
+
+    public init(
+        viewModel: SettingsViewModel,
+        sessionStore: WebPlayerSessionStore = .shared,
+        historySyncService: BackgroundHistorySyncService? = nil,
+        accountContext: SettingsAccountContext = SettingsAccountContext()
+    ) {
+        self.viewModel = viewModel
+        self.sessionStore = sessionStore
+        self.historySyncService = historySyncService
+        self.accountContext = accountContext
+        self._uiState = StateObject(
+            wrappedValue: SettingsRootUIState(
+                initialHistorySyncStatus: accountContext.initialHistorySyncStatus,
+                initialClientID: accountContext.oauthClientID,
+                initialRemoteAPIPort: accountContext.remoteAPI?.port ?? 17842
+            )
+        )
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            tabHeaderBar
+            Divider().overlay(BroadcastTheme.hairlineBorder)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    activeTabContent
+                }
+                .padding(22)
+                .frame(maxWidth: 920, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .center)
+            }
+
+            Divider().overlay(BroadcastTheme.hairlineBorder)
+            actionFooterBar
+        }
+        .background(BroadcastTheme.surfaceBackground)
+        .task {
+            await viewModel.load(preserveFeedback: true)
+            await refreshMediaSessionHealth()
+            await refreshHistorySyncStatus()
+        }
+        .sheet(isPresented: $uiState.isPresentingSignInSheet) {
+            GoogleSignInSheetView(
+                sessionStore: sessionStore,
+                onSessionHealthChange: { health in
+                    uiState.mediaSessionHealth = health
+                    Task { await accountContext.onMediaSessionHealthChanged?(health) }
+                },
+                onDone: { health in
+                    uiState.mediaSessionHealth = health
+                    Task { await accountContext.onMediaSessionHealthChanged?(health) }
+                }
+            )
+        }
+    }
+
+    // MARK: - Tab Navigation Bar
+
+    private var tabHeaderBar: some View {
+        HStack(spacing: 8) {
+            ForEach(SettingsTab.allCases) { tab in
+                let isSelected = viewModel.selectedTab == tab
+                Button {
+                    viewModel.selectedTab = tab
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: tab.systemImage)
+                            .font(.system(size: 12, weight: .semibold))
+                        Text(tab.title)
+                            .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(isSelected ? BroadcastTheme.textPrimary : BroadcastTheme.textSecondary)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(isSelected ? BroadcastTheme.elevatedPanel : Color.clear)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(
+                                isSelected ? BroadcastTheme.accentBlue.opacity(0.75) : Color.clear,
+                                lineWidth: 1
+                            )
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+
+            Spacer(minLength: 8)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 10)
+        .background(BroadcastTheme.panelBackground)
+    }
+
+    @ViewBuilder
+    private var activeTabContent: some View {
+        switch viewModel.selectedTab {
+        case .general:
+            generalTabView
+        case .curation:
+            curationTabView
+        case .playbackAudio:
+            playbackAudioTabView
+        case .sponsorBlock:
+            sponsorBlockTabView
+        case .accountSync:
+            accountSyncTabView
+        }
+    }
+
+    // MARK: - Bottom Save & Apply Bar
+
+    private var actionFooterBar: some View {
+        HStack(spacing: 12) {
+            if viewModel.isBusy {
+                ProgressView()
+                    .controlSize(.small)
+            }
+
+            if let errorMessage = viewModel.errorMessage {
+                Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(BroadcastTheme.liveRed)
+                    .lineLimit(2)
+            } else if let statusMessage = viewModel.statusMessage {
+                Label(statusMessage, systemImage: "checkmark.circle.fill")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Color(hex: "#2ECC71"))
+                    .lineLimit(1)
+            } else {
+                Text("Changes auto-save locally. Rebuild the Live Guide to apply curation updates immediately.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(BroadcastTheme.textMuted)
+            }
+
+            Spacer()
+
+            if viewModel.hasPendingRebuildChanges {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(BroadcastTheme.premiumGold)
+                        .frame(width: 7, height: 7)
+                    Text("Guide Rebuild Pending")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(BroadcastTheme.premiumGold)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(BroadcastTheme.premiumGold.opacity(0.14), in: Capsule())
+            }
+
+            Button {
+                Task {
+                    await viewModel.saveAndApplyToLiveGuide()
+                    if viewModel.errorMessage == nil {
+                        await accountContext.onGuideDidChange?()
+                    }
+                }
+            } label: {
+                Label("Save & Apply to Live Guide", systemImage: "arrow.triangle.2.circlepath")
+                    .font(.system(size: 12, weight: .semibold))
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(viewModel.hasPendingRebuildChanges ? BroadcastTheme.premiumGold : BroadcastTheme.accentBlue)
+            .disabled(viewModel.isBusy)
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 12)
+        .background(BroadcastTheme.panelBackground)
+    }
+
+    // MARK: - Tab 1: General
+
+    private var generalTabView: some View {
+        let launchAtLoginBinding = settingBinding(\.launchAtLogin)
+        let pollOptionBinding = Binding<RSSPollIntervalOption>(
+            get: { RSSPollIntervalOption.closest(to: viewModel.settings.rssPollIntervalSec) },
+            set: { newOption in
+                autoSaveSetting { $0.rssPollIntervalSec = newOption.rawValue }
+            }
+        )
+        let zoomBinding = Binding<Double>(
+            get: { min(16.0, max(4.0, viewModel.settings.epgZoomPointsPerMinute)) },
+            set: { newZoom in
+                let snapped = (newZoom * 2.0).rounded() / 2.0
+                autoSaveSetting { $0.epgZoomPointsPerMinute = min(16.0, max(4.0, snapped)) }
+            }
+        )
+        let cloudKitBinding = settingBinding(\.cloudKitSyncEnabled)
+
+        return VStack(alignment: .leading, spacing: 16) {
+            tabTitleHeader(
+                title: "General",
+                subtitle: "Application startup, background feed refresh cadence, timeline density, iCloud sync, and backups."
+            )
+
+            settingsCard(title: "Startup & Background Refresh", systemImage: "power") {
+                VStack(alignment: .leading, spacing: 14) {
+                    Toggle("Launch TubeGuide at login", isOn: launchAtLoginBinding)
+                        .toggleStyle(.switch)
+                        .foregroundStyle(BroadcastTheme.textPrimary)
+
+                    Divider().overlay(BroadcastTheme.hairlineBorder)
+
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("RSS Feed Poll Interval")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(BroadcastTheme.textPrimary)
+                            Text("Quota-free YouTube Atom feed check frequency across subscribed channels.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(BroadcastTheme.textSecondary)
+                        }
+                        Spacer()
+                        Picker("RSS Poll Interval", selection: pollOptionBinding) {
+                            ForEach(RSSPollIntervalOption.allCases) { option in
+                                Text(option.shortLabel).tag(option)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(width: 190)
+                    }
+                }
+            }
+
+            settingsCard(title: "Live Guide Timeline Density", systemImage: "ruler") {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("EPG Horizontal Zoom Scale")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(BroadcastTheme.textPrimary)
+                        Spacer()
+                        Text(String(format: "%.1f pt/min", viewModel.settings.epgZoomPointsPerMinute))
+                            .font(.system(size: 12, weight: .bold, design: .monospaced))
+                            .foregroundStyle(BroadcastTheme.accentBlue)
+                    }
+
+                    Slider(value: zoomBinding, in: 4.0...16.0, step: 0.5)
+                        .tint(BroadcastTheme.accentBlue)
+
+                    HStack {
+                        Text("Compact (4 pt/min)")
+                            .font(.system(size: 10))
+                            .foregroundStyle(BroadcastTheme.textMuted)
+                        Spacer()
+                        Text("Default (8 pt/min)")
+                            .font(.system(size: 10))
+                            .foregroundStyle(BroadcastTheme.textMuted)
+                        Spacer()
+                        Text("Expanded (16 pt/min)")
+                            .font(.system(size: 10))
+                            .foregroundStyle(BroadcastTheme.textMuted)
+                    }
+                }
+            }
+
+            settingsCard(title: "iCloud (CloudKit) Synchronization", systemImage: "icloud") {
+                VStack(alignment: .leading, spacing: 12) {
+                    Toggle("Enable private iCloud sync across devices", isOn: cloudKitBinding)
+                        .toggleStyle(.switch)
+                        .foregroundStyle(BroadcastTheme.textPrimary)
+
+                    HStack {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(viewModel.cloudSyncStatus.accountAvailable ? Color(hex: "#2ECC71") : BroadcastTheme.textMuted)
+                                    .frame(width: 8, height: 8)
+                                Text(viewModel.cloudSyncStatus.accountAvailable ? "iCloud Account Connected" : "iCloud Unavailable")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(BroadcastTheme.textPrimary)
+                            }
+                            Text(formattedLastSyncText(unix: viewModel.cloudSyncStatus.lastSyncedAt))
+                                .font(.system(size: 11))
+                                .foregroundStyle(BroadcastTheme.textSecondary)
+                        }
+
+                        Spacer()
+
+                        Button {
+                            Task {
+                                if let onSync = accountContext.onSyncICloudNow {
+                                    await onSync()
+                                } else {
+                                    await viewModel.triggerCloudSync()
+                                }
+                            }
+                        } label: {
+                            Label("Sync Now", systemImage: "arrow.triangle.2.circlepath.icloud")
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(viewModel.isBusy || !viewModel.settings.cloudKitSyncEnabled)
+                    }
+                }
+            }
+
+            settingsCard(title: "Database Backup", systemImage: "externaldrive.badge.timemachine") {
+                HStack {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Export Local SQLite Database")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(BroadcastTheme.textPrimary)
+                        Text("Create a portable backup of themes, watch history, curation settings, and SponsorBlock stats.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(BroadcastTheme.textSecondary)
+                    }
+
+                    Spacer()
+
+                    Button {
+                        if let destinationURL = accountContext.onChooseBackupURL() {
+                            Task {
+                                await viewModel.backupDatabase(to: destinationURL)
+                                if viewModel.errorMessage == nil {
+                                    accountContext.onBackupCompleted?(destinationURL)
+                                }
+                            }
+                        }
+                    } label: {
+                        Label("Back Up Database...", systemImage: "square.and.arrow.down")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(viewModel.isBusy)
+                }
+            }
+
+            if let remoteAPI = accountContext.remoteAPI {
+                remoteControlAPICard(remoteAPI)
+            }
+        }
+    }
+
+    private func remoteControlAPICard(_ remoteAPI: RemoteAPISettingsSnapshot) -> some View {
+        let maskedToken: String = {
+            guard remoteAPI.bearerToken.count > 10 else { return "••••••••" }
+            return "\(remoteAPI.bearerToken.prefix(6))••••••••••••••••\(remoteAPI.bearerToken.suffix(4))"
+        }()
+        let sampleCurl = """
+        curl -X POST "\(remoteAPI.exampleBaseURL)/api/v1/player/skip" \\
+          -H "Authorization: Bearer \(remoteAPI.bearerToken)" \\
+          -H "Content-Type: application/json" \\
+          -d '{"scope":"once"}'
+        """
+
+        return settingsCard(title: "Remote Control REST API (Bearer Auth)", systemImage: "network") {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(
+                            remoteAPI.isRunning
+                                ? Color(hex: "#2ECC71")
+                                : (remoteAPI.isEnabled ? BroadcastTheme.premiumGold : BroadcastTheme.textMuted)
+                        )
+                        .frame(width: 8, height: 8)
+                    Text(
+                        remoteAPI.isRunning
+                            ? "Listening on \(remoteAPI.bindHostLabel):\(remoteAPI.port)"
+                            : (remoteAPI.isEnabled ? "Starting on \(remoteAPI.bindHostLabel):\(remoteAPI.port)…" : "Disabled")
+                    )
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(BroadcastTheme.textPrimary)
+                    Spacer()
+                }
+
+                if let err = remoteAPI.lastError, !err.isEmpty {
+                    Text("REST API error: \(err)")
+                        .font(.system(size: 11))
+                        .foregroundStyle(BroadcastTheme.liveRed)
+                }
+
+                Toggle(isOn: Binding(
+                    get: { remoteAPI.isEnabled },
+                    set: { enabled in
+                        Task {
+                            await accountContext.onUpdateRemoteAPIConfig?(enabled, remoteAPI.port, remoteAPI.allowLAN)
+                        }
+                    }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Enable local HTTP REST API")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(BroadcastTheme.textPrimary)
+                        Text("Control skip, block, channel change, pause/play, mute, and volume from scripts, Shortcuts, or Stream Deck.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(BroadcastTheme.textSecondary)
+                    }
+                }
+                .toggleStyle(.switch)
+
+                Toggle(isOn: Binding(
+                    get: { remoteAPI.allowLAN },
+                    set: { allowLAN in
+                        Task {
+                            await accountContext.onUpdateRemoteAPIConfig?(remoteAPI.isEnabled, remoteAPI.port, allowLAN)
+                        }
+                    }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Allow Local Network (LAN) access (0.0.0.0)")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(BroadcastTheme.textPrimary)
+                        Text("Off by default (localhost 127.0.0.1 only). Traffic is unencrypted HTTP protected by Bearer token — enable only on a trusted LAN.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(BroadcastTheme.textSecondary)
+                    }
+                }
+                .toggleStyle(.switch)
+                .disabled(!remoteAPI.isEnabled)
+
+                Divider().overlay(BroadcastTheme.hairlineBorder)
+
+                HStack(spacing: 10) {
+                    Text("Port")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(BroadcastTheme.textPrimary)
+
+                    TextField("17842", text: $uiState.draftRemoteAPIPort)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12, design: .monospaced))
+                        .frame(width: 90)
+                        .disabled(!remoteAPI.isEnabled)
+
+                    Button("Apply Port") {
+                        if let parsed = Int(uiState.draftRemoteAPIPort.trimmingCharacters(in: .whitespacesAndNewlines)),
+                           (1024...65535).contains(parsed) {
+                            Task {
+                                await accountContext.onUpdateRemoteAPIConfig?(remoteAPI.isEnabled, parsed, remoteAPI.allowLAN)
+                            }
+                        } else {
+                            uiState.draftRemoteAPIPort = "\(remoteAPI.port)"
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(!remoteAPI.isEnabled)
+
+                    Spacer()
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("BEARER TOKEN (STORED LOCALLY WITH 0600 PERMISSIONS — NEVER SYNCED TO ICLOUD)")
+                        .font(.system(size: 9, weight: .bold))
+                        .tracking(0.5)
+                        .foregroundStyle(BroadcastTheme.textMuted)
+
+                    HStack(spacing: 8) {
+                        Text(uiState.revealRemoteAPIToken ? remoteAPI.bearerToken : maskedToken)
+                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .foregroundStyle(BroadcastTheme.textPrimary)
+                            .textSelection(.enabled)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(BroadcastTheme.surfaceBackground)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .strokeBorder(BroadcastTheme.hairlineBorder, lineWidth: 1)
+                            )
+
+                        Button(uiState.revealRemoteAPIToken ? "Hide" : "Reveal") {
+                            uiState.revealRemoteAPIToken.toggle()
+                        }
+                        .buttonStyle(.bordered)
+
+                        Button(uiState.copiedRemoteToken ? "Copied" : "Copy Token") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(remoteAPI.bearerToken, forType: .string)
+                            uiState.copiedRemoteToken = true
+                            Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                                uiState.copiedRemoteToken = false
+                            }
+                        }
+                        .buttonStyle(.bordered)
+
+                        Button("Regenerate") {
+                            Task {
+                                await accountContext.onRegenerateRemoteAPIToken?()
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("Endpoints: GET /api/v1/status, /channels • POST /api/v1/player/{skip,block,channel,pause,play,toggle-play,mute,volume,audio-norm}")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(BroadcastTheme.textSecondary)
+                            .lineLimit(2)
+                        Spacer()
+                        Button(uiState.copiedRemoteCurl ? "Copied curl" : "Copy curl Example") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(sampleCurl, forType: .string)
+                            uiState.copiedRemoteCurl = true
+                            Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                                uiState.copiedRemoteCurl = false
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Tab 2: Guide & Content Curation
+
+    private var curationTabView: some View {
+        let doNotReplayBinding = settingBinding(\.doNotReplayWatched)
+        let thresholdBinding = Binding<Int>(
+            get: { min(95, max(5, viewModel.settings.watchedThresholdPct)) },
+            set: { newValue in
+                autoSaveSetting { $0.watchedThresholdPct = min(95, max(5, newValue)) }
+            }
+        )
+        let viewPriorityBinding = Binding<Double>(
+            get: { Double(viewModel.settings.viewPriority.rawValue) },
+            set: { newValue in
+                let raw = min(4, max(0, Int(newValue.rounded())))
+                if let level = ViewPriorityLevel(rawValue: raw) {
+                    autoSaveSetting { $0.viewPriority = level }
+                }
+            }
+        )
+        let subscribedPctBinding = Binding<Double>(
+            get: { (viewModel.settings.preferSubscribedRatio * 100.0).rounded() },
+            set: { newPct in
+                let stepped = (min(100.0, max(0.0, newPct)) / 5.0).rounded() * 5.0
+                autoSaveSetting { $0.preferSubscribedRatio = stepped / 100.0 }
+            }
+        )
+        let varietyBinding = settingBinding(\.dynamicCreatorVariety)
+        let recencyBinding = settingBinding(\.recencyWindow)
+
+        let subscribedPercent = Int((viewModel.settings.preferSubscribedRatio * 100.0).rounded())
+        let discoveryPaused = subscribedPercent >= 100
+
+        return VStack(alignment: .leading, spacing: 16) {
+            tabTitleHeader(
+                title: "Guide & Content Curation",
+                subtitle: "Control how TubeGuide selects, ranks, and schedules videos across every virtual TV channel."
+            )
+
+            settingsCard(title: "Watch History Protection", systemImage: "eye.slash") {
+                VStack(alignment: .leading, spacing: 12) {
+                    Toggle("Do not re-play already watched content", isOn: doNotReplayBinding)
+                        .toggleStyle(.switch)
+                        .foregroundStyle(BroadcastTheme.textPrimary)
+
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Watched Progress Threshold")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(BroadcastTheme.textPrimary)
+                            Text("Videos played past this percentage are marked watched and excluded from future slots.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(BroadcastTheme.textSecondary)
+                        }
+
+                        Spacer()
+
+                        Stepper(value: thresholdBinding, in: 5...95, step: 5) {
+                            Text("\(viewModel.settings.watchedThresholdPct)%")
+                                .font(.system(size: 13, weight: .bold, design: .monospaced))
+                                .foregroundStyle(BroadcastTheme.accentBlue)
+                        }
+                        .disabled(!viewModel.settings.doNotReplayWatched)
+                    }
+                }
+            }
+
+            settingsCard(title: "Ranking, Subscriptions & Variety", systemImage: "slider.horizontal.3") {
+                VStack(alignment: .leading, spacing: 16) {
+                    // 5-stop View Priority Slider
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("Prefer higher viewed content")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(BroadcastTheme.textPrimary)
+                            Spacer()
+                            Text(viewModel.settings.viewPriority.displayName)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(BroadcastTheme.accentBlue)
+                        }
+
+                        Slider(value: viewPriorityBinding, in: 0...4, step: 1)
+                            .tint(BroadcastTheme.accentBlue)
+
+                        HStack {
+                            ForEach(ViewPriorityLevel.allCases, id: \.self) { level in
+                                Text(level.displayName)
+                                    .font(.system(size: 10, weight: viewModel.settings.viewPriority == level ? .bold : .regular))
+                                    .foregroundStyle(
+                                        viewModel.settings.viewPriority == level
+                                            ? BroadcastTheme.textPrimary
+                                            : BroadcastTheme.textMuted
+                                    )
+                                    .frame(maxWidth: .infinity)
+                            }
+                        }
+                    }
+
+                    Divider().overlay(BroadcastTheme.hairlineBorder)
+
+                    // Stepped Subscribed Channels Slider (0-100%)
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("Prefer subscribed channels")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(BroadcastTheme.textPrimary)
+                            Spacer()
+                            Text("\(subscribedPercent)% Subscribed • \(100 - subscribedPercent)% Discovery")
+                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(discoveryPaused ? BroadcastTheme.premiumGold : BroadcastTheme.accentBlue)
+                        }
+
+                        Slider(value: subscribedPctBinding, in: 0...100, step: 5)
+                            .tint(discoveryPaused ? BroadcastTheme.premiumGold : BroadcastTheme.accentBlue)
+
+                        if discoveryPaused {
+                            HStack(spacing: 6) {
+                                Image(systemName: "pause.circle.fill")
+                                    .foregroundStyle(BroadcastTheme.premiumGold)
+                                Text("Discovery paused at 100%: only subscribed channels will schedule and background search.list queries are disabled.")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(BroadcastTheme.premiumGold)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(BroadcastTheme.premiumGold.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+                        }
+                    }
+
+                    Divider().overlay(BroadcastTheme.hairlineBorder)
+
+                    Toggle(isOn: varietyBinding) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Dynamic mix of creator variety")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(BroadcastTheme.textPrimary)
+                            Text("Enforces a \(ConfigConstants.creatorCooldownSlots)-slot creator cooldown per theme so no single channel dominates back-to-back slots.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(BroadcastTheme.textSecondary)
+                        }
+                    }
+                    .toggleStyle(.switch)
+
+                    Divider().overlay(BroadcastTheme.hairlineBorder)
+
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Content Recency Window")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(BroadcastTheme.textPrimary)
+                            Text("Widens automatically if fewer than \(ConfigConstants.minCandidatePoolSize) candidates qualify.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(BroadcastTheme.textSecondary)
+                        }
+
+                        Spacer()
+
+                        Picker("Content Recency Window", selection: recencyBinding) {
+                            ForEach(RecencyWindow.allCases, id: \.self) { window in
+                                Text(window.displayName).tag(window)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .labelsHidden()
+                        .frame(width: 190)
+                    }
+                }
+            }
+
+            blockedAndMutedChannelsCard
+        }
+    }
+
+    private var blockedAndMutedChannelsCard: some View {
+        let filtered = BlockedChannelsFilter.filter(
+            blockedChannels: viewModel.blockedChannels,
+            themeExclusions: viewModel.themeExclusions,
+            query: uiState.blockedSearchQuery
+        )
+        let totalRawCount = viewModel.blockedChannels.count + viewModel.themeExclusions.count
+
+        return settingsCard(
+            title: "Blocked & Theme-Muted Channels (\(totalRawCount))",
+            systemImage: "hand.raised.slash"
+        ) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundStyle(BroadcastTheme.textMuted)
+                    TextField("Search blocked channels or theme names...", text: $uiState.blockedSearchQuery)
+                        .textFieldStyle(.plain)
+                        .foregroundStyle(BroadcastTheme.textPrimary)
+                    if !uiState.blockedSearchQuery.isEmpty {
+                        Button {
+                            uiState.blockedSearchQuery = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(BroadcastTheme.textMuted)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(BroadcastTheme.surfaceBackground, in: RoundedRectangle(cornerRadius: 7))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7)
+                        .strokeBorder(BroadcastTheme.hairlineBorder, lineWidth: 1)
+                )
+
+                if totalRawCount == 0 {
+                    Text("No globally blocked or theme-muted channels. Channels hidden via the player's Don't Show Channel overlay appear here.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(BroadcastTheme.textMuted)
+                } else if filtered.isEmpty {
+                    Text("No blocked or theme-muted entries match \"\(uiState.blockedSearchQuery)\".")
+                        .font(.system(size: 12))
+                        .foregroundStyle(BroadcastTheme.textMuted)
+                } else {
+                    if !filtered.blockedChannels.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Globally Blocked Channels (\(filtered.blockedChannels.count))")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(BroadcastTheme.liveRed)
+
+                            ForEach(filtered.blockedChannels) { channel in
+                                HStack(spacing: 10) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(channel.title)
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .foregroundStyle(BroadcastTheme.textPrimary)
+                                        Text(channel.handle ?? channel.channelId)
+                                            .font(.system(size: 10, design: .monospaced))
+                                            .foregroundStyle(BroadcastTheme.textMuted)
+                                    }
+
+                                    Spacer()
+
+                                    Button("Unblock") {
+                                        Task { await viewModel.unblockChannel(channel.channelId) }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .disabled(viewModel.isBusy)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 8)
+                                .background(BroadcastTheme.surfaceBackground, in: RoundedRectangle(cornerRadius: 7))
+                            }
+                        }
+                    }
+
+                    if !filtered.themeExclusions.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Theme-Muted Creators (\(filtered.themeExclusions.count))")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(BroadcastTheme.premiumGold)
+
+                            ForEach(filtered.themeExclusions) { row in
+                                HStack(spacing: 10) {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(row.channelTitle)
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .foregroundStyle(BroadcastTheme.textPrimary)
+                                        HStack(spacing: 6) {
+                                            Text("Muted in \(row.themeName)")
+                                                .font(.system(size: 10, weight: .medium))
+                                                .foregroundStyle(BroadcastTheme.premiumGold)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(BroadcastTheme.premiumGold.opacity(0.14), in: Capsule())
+
+                                            Text(formattedUnixDate(row.exclusion.excludedAt))
+                                                .font(.system(size: 10))
+                                                .foregroundStyle(BroadcastTheme.textMuted)
+                                        }
+                                    }
+
+                                    Spacer()
+
+                                    Button("Restore to Theme") {
+                                        Task {
+                                            await viewModel.unmuteChannel(
+                                                row.exclusion.channelId,
+                                                fromTheme: row.exclusion.themeId
+                                            )
+                                        }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .disabled(viewModel.isBusy)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 8)
+                                .background(BroadcastTheme.surfaceBackground, in: RoundedRectangle(cornerRadius: 7))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Tab 3: Playback, Audio & Full Screen
+
+    private var playbackAudioTabView: some View {
+        let qualityBinding = settingBinding(\.defaultQuality)
+        let audioModeBinding = settingBinding(\.audioNormalizationMode)
+        let fullScreenBinding = settingBinding(\.launchFullScreenOnSelect)
+        let continuousPlayBinding = settingBinding(\.continuousPlay)
+        let tuningModeBinding = settingBinding(\.channelTuningMode)
+
+        return VStack(alignment: .leading, spacing: 16) {
+            tabTitleHeader(
+                title: "Playback, Audio & Full Screen",
+                subtitle: "Stream quality enforcement, real-time Web Audio loudness normalization, and channel tuning behavior."
+            )
+
+            settingsCard(title: "Video Stream Quality", systemImage: "4k.tv") {
+                HStack {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Default Video Quality")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(BroadcastTheme.textPrimary)
+                        Text("YouTube Premium accounts prefer enhanced bitrate 1080p streams when selected.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(BroadcastTheme.textSecondary)
+                    }
+
+                    Spacer()
+
+                    Picker("Default Video Quality", selection: qualityBinding) {
+                        ForEach(VideoQualityPreference.allCases, id: \.self) { quality in
+                            Text(quality.displayName).tag(quality)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .frame(width: 280)
+                }
+            }
+
+            settingsCard(title: "Audio Loudness Normalization", systemImage: "speaker.wave.3") {
+                VStack(alignment: .leading, spacing: 12) {
+                    Picker("Audio Loudness Normalization", selection: audioModeBinding) {
+                        ForEach(AudioNormalizationMode.allCases, id: \.self) { mode in
+                            Text(mode.shortBadge == "Off" ? "Off" : mode.displayName).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.radioGroup)
+                    .labelsHidden()
+
+                    let overrideCount = viewModel.settings.perThemeAudioOverrides.count
+                    Text(overrideCount > 0
+                         ? "\(overrideCount) theme\(overrideCount == 1 ? "" : "s") currently override global audio normalization in Themes & Channels."
+                         : "Per-theme overrides (e.g., Attenuate Only for music channels) can be set in Themes & Channels.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(BroadcastTheme.textMuted)
+                }
+            }
+
+            settingsCard(title: "Full Screen & Channel Tuning", systemImage: "arrow.up.left.and.arrow.down.right") {
+                VStack(alignment: .leading, spacing: 14) {
+                    Toggle(isOn: fullScreenBinding) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Launch full screen directly on video selection")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(BroadcastTheme.textPrimary)
+                            Text("Clicking a program in the EPG grid opens full-screen lean-back viewing immediately.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(BroadcastTheme.textSecondary)
+                        }
+                    }
+                    .toggleStyle(.switch)
+
+                    Divider().overlay(BroadcastTheme.hairlineBorder)
+
+                    Toggle(isOn: continuousPlayBinding) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Continuous Play (Auto-Play Next)")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(BroadcastTheme.textPrimary)
+                            Text("Automatically advance to the next scheduled program on the active themed channel.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(BroadcastTheme.textSecondary)
+                        }
+                    }
+                    .toggleStyle(.switch)
+
+                    Divider().overlay(BroadcastTheme.hairlineBorder)
+
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Channel Tuning Mode")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(BroadcastTheme.textPrimary)
+                            Text("Choose whether tuning into a channel starts from 0:00 or joins mid-broadcast at the live EPG clock.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(BroadcastTheme.textSecondary)
+                        }
+
+                        Spacer()
+
+                        Picker("Channel Tuning Mode", selection: tuningModeBinding) {
+                            ForEach(ChannelTuningMode.allCases, id: \.self) { mode in
+                                Text(mode.displayName).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(width: 280)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Tab 4: SponsorBlock
+
+    private var sponsorBlockTabView: some View {
+        let masterToggleBinding = settingBinding(\.sponsorBlockEnabled)
+
+        return VStack(alignment: .leading, spacing: 16) {
+            tabTitleHeader(
+                title: "SponsorBlock",
+                subtitle: "Privacy-preserving SHA-256 hash-prefix lookup and per-category skipping rules."
+            )
+
+            settingsCard(title: "Master SponsorBlock Control", systemImage: "shield.lefthalf.filled") {
+                HStack {
+                    Toggle(isOn: masterToggleBinding) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Enable SponsorBlock Auto-Skip & Scrub Bar Markers")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(BroadcastTheme.textPrimary)
+                            Text("Auto-Skip segments also shorten EPG slot durations to reflect true watched runtime.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(BroadcastTheme.textSecondary)
+                        }
+                    }
+                    .toggleStyle(.switch)
+
+                    Spacer()
+
+                    Button("Reset Defaults") {
+                        autoSaveSetting {
+                            $0.sponsorBlockEnabled = true
+                            $0.sponsorBlockCategoryRules = CurationSettings.defaultSponsorBlockRules
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+
+            settingsCard(title: "Per-Category Behavior Matrix", systemImage: "list.bullet.rectangle") {
+                VStack(spacing: 10) {
+                    ForEach(SponsorCategory.allCases, id: \.self) { category in
+                        let ruleBinding = Binding<SponsorCategoryBehavior>(
+                            get: { viewModel.settings.sponsorBlockCategoryRules[category] ?? .off },
+                            set: { newBehavior in
+                                autoSaveSetting { $0.sponsorBlockCategoryRules[category] = newBehavior }
+                            }
+                        )
+
+                        HStack(spacing: 12) {
+                            Circle()
+                                .fill(BroadcastTheme.sponsorColor(for: category))
+                                .frame(width: 10, height: 10)
+
+                            Text(category.displayName)
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(BroadcastTheme.textPrimary)
+                                .frame(width: 170, alignment: .leading)
+
+                            Spacer()
+
+                            Picker(category.displayName, selection: ruleBinding) {
+                                ForEach(SponsorCategoryBehavior.allCases, id: \.self) { behavior in
+                                    Text(behavior.displayName).tag(behavior)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            .frame(width: 380)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(BroadcastTheme.surfaceBackground, in: RoundedRectangle(cornerRadius: 7))
+                        .opacity(viewModel.settings.sponsorBlockEnabled ? 1.0 : 0.45)
+                        .disabled(!viewModel.settings.sponsorBlockEnabled)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Tab 5: Account & Sync
+
+    private var accountSyncTabView: some View {
+        let quotaMetrics = QuotaProgressMetrics(status: viewModel.quotaStatus)
+
+        return VStack(alignment: .leading, spacing: 16) {
+            tabTitleHeader(
+                title: "Account & Sync",
+                subtitle: "Google OAuth API credentials, YouTube Premium media session, daily quota telemetry, Takeout import, and sync diagnostics."
+            )
+
+            // 1. Google OAuth Desktop App Client ID & Sign-In (auto-collapses once signed in)
+            let oauthSummary = accountContext.accountEmail.map { "Signed in as \($0)" } ?? "Connected to YouTube Data API"
+            let oauthActionBadge = accountContext.hasConfiguredClientID ? "Next Step: Sign In" : "Action Needed"
+            collapsibleAccountSection(
+                id: "oauth",
+                title: "Google OAuth 2.0 (YouTube Data API v3)",
+                systemImage: "key.fill",
+                isCompleted: accountContext.isOAuthSignedIn,
+                completedSummary: oauthSummary,
+                incompleteBadge: oauthActionBadge
+            ) {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(accountContext.isOAuthSignedIn ? Color(hex: "#2ECC71") : BroadcastTheme.premiumGold)
+                                    .frame(width: 8, height: 8)
+                                Text(accountContext.isOAuthSignedIn
+                                     ? "Connected to YouTube Data API"
+                                     : (accountContext.hasConfiguredClientID
+                                        ? "Client ID Saved — Click Sign In with Google to Finish"
+                                        : "Desktop App Client ID Not Configured"))
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(BroadcastTheme.textPrimary)
+                            }
+                            if let masked = accountContext.maskedClientID {
+                                Text("Client ID: \(masked)")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(BroadcastTheme.textMuted)
+                            }
+                            if accountContext.isOAuthSignedIn {
+                                Text("Signed in as \(accountContext.accountEmail ?? "Authenticated Google Account")")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(Color(hex: "#2ECC71"))
+                            } else if accountContext.hasConfiguredClientID {
+                                Text("Click the blue Sign In with Google button to authorize read-only YouTube subscription & video sync.")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(BroadcastTheme.textSecondary)
+                            } else {
+                                Text("Import client_secret_*.json or paste your Desktop OAuth Client ID below.")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(BroadcastTheme.textSecondary)
+                            }
+                        }
+
+                        Spacer()
+
+                        if accountContext.isOAuthSignedIn {
+                            if let onSyncSubs = accountContext.onSyncSubscriptionsAndBuildGuide {
+                                Button {
+                                    Task {
+                                        uiState.isPerformingOAuthAction = true
+                                        defer { uiState.isPerformingOAuthAction = false }
+                                        await onSyncSubs()
+                                    }
+                                } label: {
+                                    Label(uiState.isPerformingOAuthAction ? "Syncing…" : "Sync Subscriptions & Build Guide", systemImage: "arrow.triangle.2.circlepath")
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(BroadcastTheme.accentBlue)
+                                .disabled(uiState.isPerformingOAuthAction)
+                            }
+
+                            Button("Sign Out") {
+                                guard let onSignOut = accountContext.onOAuthSignOut else { return }
+                                Task {
+                                    uiState.isPerformingOAuthAction = true
+                                    defer { uiState.isPerformingOAuthAction = false }
+                                    await onSignOut()
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(uiState.isPerformingOAuthAction || accountContext.onOAuthSignOut == nil)
+                        } else {
+                            if uiState.isPerformingOAuthAction {
+                                Button("Cancel") {
+                                    uiState.oauthActionGeneration &+= 1
+                                    uiState.isPerformingOAuthAction = false
+                                    accountContext.onCancelOAuthSignIn?()
+                                }
+                                .buttonStyle(.bordered)
+                            } else if let onOpenFlow = accountContext.onOpenStartupLoginFlow {
+                                Button("Google Login Wizard") {
+                                    onOpenFlow()
+                                }
+                                .buttonStyle(.bordered)
+                            }
+
+                            Button(uiState.isPerformingOAuthAction ? "Waiting for Browser…" : "Sign In with Google") {
+                                guard let onSignIn = accountContext.onOAuthSignIn else { return }
+                                uiState.oauthActionGeneration &+= 1
+                                let gen = uiState.oauthActionGeneration
+                                Task {
+                                    uiState.isPerformingOAuthAction = true
+                                    defer {
+                                        if uiState.oauthActionGeneration == gen {
+                                            uiState.isPerformingOAuthAction = false
+                                        }
+                                    }
+                                    await onSignIn()
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(BroadcastTheme.accentBlue)
+                            .disabled(uiState.isPerformingOAuthAction || accountContext.onOAuthSignIn == nil || !accountContext.hasConfiguredClientID)
+                        }
+                    }
+
+                    if let status = viewModel.statusMessage, !status.isEmpty {
+                        Text(status)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Color(hex: "#2ECC71"))
+                    }
+                    if let error = viewModel.errorMessage, !error.isEmpty {
+                        HStack(spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 11))
+                                .foregroundStyle(BroadcastTheme.liveRed)
+                            Text(error)
+                                .font(.system(size: 11))
+                                .foregroundStyle(BroadcastTheme.liveRed)
+                        }
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(BroadcastTheme.liveRed.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+                    }
+
+                    if accountContext.onSaveOAuthCredentials != nil || accountContext.onImportOAuthClientJSON != nil {
+                        Divider().overlay(BroadcastTheme.hairlineBorder)
+
+                        HStack(spacing: 10) {
+                            if let onImport = accountContext.onImportOAuthClientJSON {
+                                Button {
+                                    guard let url = accountContext.onChooseOAuthJSONURL() else { return }
+                                    Task {
+                                        uiState.isPerformingOAuthAction = true
+                                        uiState.oauthConfigError = nil
+                                        uiState.oauthConfigFeedback = nil
+                                        defer { uiState.isPerformingOAuthAction = false }
+                                        do {
+                                            let savedId = try await onImport(url)
+                                            uiState.draftOAuthClientID = savedId
+                                            uiState.oauthConfigFeedback = "Imported and saved Google OAuth client to Keychain."
+                                        } catch {
+                                            uiState.oauthConfigError = error.localizedDescription
+                                        }
+                                    }
+                                } label: {
+                                    Label("Import client_secret.json…", systemImage: "doc.badge.plus")
+                                }
+                                .buttonStyle(.bordered)
+                                .disabled(uiState.isPerformingOAuthAction)
+                            }
+
+                            Button(uiState.isEditingOAuthClient ? "Hide Client ID Form" : (accountContext.hasConfiguredClientID ? "Edit Client ID" : "Enter Client ID")) {
+                                uiState.isEditingOAuthClient.toggle()
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(uiState.isPerformingOAuthAction)
+
+                            Spacer()
+                        }
+
+                        if uiState.isEditingOAuthClient || !accountContext.hasConfiguredClientID {
+                            OAuthClientSetupGuideView(
+                                expandedByDefault: !accountContext.hasConfiguredClientID,
+                                isBusy: uiState.isPerformingOAuthAction,
+                                onImportJSONFile: accountContext.onImportOAuthClientJSON == nil ? nil : { @MainActor fileURL in
+                                    guard let onImport = accountContext.onImportOAuthClientJSON else { return }
+                                    Task {
+                                        uiState.isPerformingOAuthAction = true
+                                        uiState.oauthConfigError = nil
+                                        uiState.oauthConfigFeedback = nil
+                                        defer { uiState.isPerformingOAuthAction = false }
+                                        do {
+                                            let savedId = try await onImport(fileURL)
+                                            uiState.draftOAuthClientID = savedId
+                                            uiState.oauthConfigFeedback = "Imported \(fileURL.lastPathComponent) and saved to Keychain."
+                                            uiState.isEditingOAuthClient = false
+                                        } catch {
+                                            uiState.oauthConfigError = error.localizedDescription
+                                        }
+                                    }
+                                },
+                                onChooseJSONFile: accountContext.onImportOAuthClientJSON == nil ? nil : { @MainActor in
+                                    guard let onImport = accountContext.onImportOAuthClientJSON,
+                                          let url = accountContext.onChooseOAuthJSONURL() else { return }
+                                    Task {
+                                        uiState.isPerformingOAuthAction = true
+                                        uiState.oauthConfigError = nil
+                                        uiState.oauthConfigFeedback = nil
+                                        defer { uiState.isPerformingOAuthAction = false }
+                                        do {
+                                            let savedId = try await onImport(url)
+                                            uiState.draftOAuthClientID = savedId
+                                            uiState.oauthConfigFeedback = "Imported \(url.lastPathComponent) and saved to Keychain."
+                                            uiState.isEditingOAuthClient = false
+                                        } catch {
+                                            uiState.oauthConfigError = error.localizedDescription
+                                        }
+                                    }
+                                }
+                            )
+
+                            VStack(alignment: .leading, spacing: 8) {
+                                TextField("Google OAuth Desktop Client ID (*.apps.googleusercontent.com) or pasted JSON", text: $uiState.draftOAuthClientID)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.system(size: 12, design: .monospaced))
+
+                                SecureField("Optional Client Secret (auto-filled when importing client_secret_*.json)", text: $uiState.draftOAuthClientSecret)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.system(size: 12, design: .monospaced))
+
+                                HStack {
+                                    Text("Saved securely in macOS Keychain — no environment variables needed.")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(BroadcastTheme.textMuted)
+                                    Spacer()
+                                    if let onSave = accountContext.onSaveOAuthCredentials {
+                                        Button("Save Credentials") {
+                                            Task {
+                                                uiState.isPerformingOAuthAction = true
+                                                uiState.oauthConfigError = nil
+                                                uiState.oauthConfigFeedback = nil
+                                                defer { uiState.isPerformingOAuthAction = false }
+                                                do {
+                                                    let secret = uiState.draftOAuthClientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+                                                    try await onSave(uiState.draftOAuthClientID, secret.isEmpty ? nil : secret)
+                                                    uiState.oauthConfigFeedback = "Saved Google OAuth Client ID to Keychain."
+                                                    uiState.isEditingOAuthClient = false
+                                                } catch {
+                                                    uiState.oauthConfigError = error.localizedDescription
+                                                }
+                                            }
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .tint(BroadcastTheme.accentBlue)
+                                        .disabled(uiState.isPerformingOAuthAction || uiState.draftOAuthClientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                    }
+                                }
+                            }
+                            .padding(12)
+                            .background(BroadcastTheme.surfaceBackground, in: RoundedRectangle(cornerRadius: 8))
+                        }
+
+                        if let feedback = uiState.oauthConfigFeedback {
+                            Text(feedback)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(Color(hex: "#2ECC71"))
+                        }
+                        if let err = uiState.oauthConfigError {
+                            Text(err)
+                                .font(.system(size: 11))
+                                .foregroundStyle(BroadcastTheme.liveRed)
+                        }
+                    }
+                }
+            }
+
+            // 2. Media Session (WKWebsiteDataStore) Health & GoogleSignInSheetView (auto-collapses once ready)
+            collapsibleAccountSection(
+                id: "media_session",
+                title: "YouTube Media Session (WKWebsiteDataStore)",
+                systemImage: "play.tv",
+                isCompleted: uiState.mediaSessionHealth.hasPremiumSessionCookies,
+                completedSummary: "YouTube Premium Ready • \(uiState.mediaSessionHealth.cookieCount) cookies",
+                incompleteBadge: "Action Needed"
+            ) {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 8) {
+                            mediaSessionBadge
+                            Text("\(uiState.mediaSessionHealth.cookieCount) active session cookies")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(BroadcastTheme.textMuted)
+                        }
+
+                        Text("Shared persistent WebKit session powering ad-free YouTube Premium playback and background history sync.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(BroadcastTheme.textSecondary)
+                    }
+
+                    Spacer()
+
+                    Button {
+                        Task { await refreshMediaSessionHealth() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(uiState.isCheckingMediaSession)
+                    .help("Refresh Media Session Status")
+
+                    if uiState.mediaSessionHealth.hasPremiumSessionCookies {
+                        Button("Re-Sign In to YouTube") {
+                            uiState.isPresentingSignInSheet = true
+                        }
+                        .buttonStyle(.bordered)
+                    } else {
+                        Button("Sign In to YouTube (Media Session)") {
+                            uiState.isPresentingSignInSheet = true
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(BroadcastTheme.accentBlue)
+                    }
+                }
+            }
+
+            // 3. Live YouTube Data API v3 Daily Quota Meter
+            settingsCard(title: "YouTube Data API v3 Daily Quota Meter", systemImage: "gauge.with.dots.needle.67percent") {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack {
+                        Text("Quota Ledger Day (UTC)")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(BroadcastTheme.textSecondary)
+                        Spacer()
+                        Text(viewModel.quotaStatus.dateKey)
+                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            .foregroundStyle(BroadcastTheme.textPrimary)
+                    }
+
+                    quotaMeterRow(
+                        label: "Total Daily API Budget",
+                        used: viewModel.quotaStatus.totalUnitsUsed,
+                        maximum: viewModel.quotaStatus.maxDailyUnits,
+                        fraction: quotaMetrics.totalFraction,
+                        severity: quotaMetrics.totalSeverity
+                    )
+
+                    quotaMeterRow(
+                        label: "Discovery Search Budget (search.list)",
+                        used: viewModel.quotaStatus.searchUnitsUsed,
+                        maximum: viewModel.quotaStatus.maxDailySearchUnits,
+                        fraction: quotaMetrics.searchFraction,
+                        severity: quotaMetrics.searchSeverity
+                    )
+
+                    Divider().overlay(BroadcastTheme.hairlineBorder)
+
+                    HStack(spacing: 14) {
+                        summaryStatPill(
+                            title: "Stored Videos (Local Cache)",
+                            value: "\(viewModel.cachedVideoCount.formatted())",
+                            tint: Color(hex: "#2ECC71")
+                        )
+                        summaryStatPill(
+                            title: "Stored Channels",
+                            value: "\(viewModel.cachedChannelCount.formatted())",
+                            tint: BroadcastTheme.accentBlue
+                        )
+                    }
+                    .padding(10)
+                    .background(BroadcastTheme.surfaceBackground, in: RoundedRectangle(cornerRadius: 8))
+                }
+            }
+
+            // 4. Google Takeout Watch History Importer (auto-collapses once imported)
+            let takeoutCompleted = (viewModel.lastTakeoutSummary?.importedCount ?? 0) > 0
+            let takeoutSummaryText = viewModel.lastTakeoutSummary.map {
+                "Imported \($0.importedCount.formatted()) entries"
+            } ?? "Optional"
+            collapsibleAccountSection(
+                id: "takeout",
+                title: "Google Takeout Watch History Importer",
+                systemImage: "doc.badge.arrow.up",
+                isCompleted: takeoutCompleted,
+                completedSummary: takeoutSummaryText,
+                incompleteBadge: "Optional"
+            ) {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Import watch-history.json")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(BroadcastTheme.textPrimary)
+                            Text("Bulk-seed historical watched videos so TubeGuide avoids replaying videos you already saw and can suggest personalized themes.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(BroadcastTheme.textSecondary)
+                        }
+
+                        Spacer()
+
+                        if let onSuggestThemes = accountContext.onOpenThemeRecommendations {
+                            Button {
+                                onSuggestThemes()
+                            } label: {
+                                Label("Suggest Themes", systemImage: "wand.and.stars")
+                            }
+                            .buttonStyle(.bordered)
+                        }
+
+                        Button {
+                            if let fileURL = accountContext.onChooseTakeoutURL() {
+                                Task {
+                                    await viewModel.importTakeout(from: fileURL)
+                                    if viewModel.errorMessage == nil {
+                                        accountContext.onTakeoutImportCompleted?(fileURL)
+                                    }
+                                }
+                            }
+                        } label: {
+                            Label("Import Takeout JSON...", systemImage: "folder")
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(viewModel.isBusy)
+                    }
+
+                    if let summary = viewModel.lastTakeoutSummary {
+                        HStack(spacing: 14) {
+                            summaryStatPill(title: "Total Entries", value: "\(summary.totalEntries)", tint: BroadcastTheme.textPrimary)
+                            summaryStatPill(title: "Imported", value: "\(summary.importedCount)", tint: Color(hex: "#2ECC71"))
+                            summaryStatPill(title: "Duplicates Skipped", value: "\(summary.skippedDuplicates)", tint: BroadcastTheme.accentBlue)
+                            summaryStatPill(title: "Malformed", value: "\(summary.malformedCount)", tint: BroadcastTheme.premiumGold)
+                        }
+                        .padding(10)
+                        .background(BroadcastTheme.surfaceBackground, in: RoundedRectangle(cornerRadius: 8))
+                    }
+
+                    TakeoutExportGuideView(expandedByDefault: false)
+                }
+            }
+
+            // 5. Offscreen /feed/history Background Sync (auto-collapses once synced cleanly)
+            let historySyncCompleted = uiState.historySyncStatus.lastSyncedCount > 0
+                && (uiState.historySyncStatus.lastError?.isEmpty ?? true)
+            collapsibleAccountSection(
+                id: "history_sync",
+                title: "Offscreen YouTube Watch History Sync (/feed/history)",
+                systemImage: "clock.arrow.2.circlepath",
+                isCompleted: historySyncCompleted,
+                completedSummary: "Synced \(uiState.historySyncStatus.lastSyncedCount) videos",
+                incompleteBadge: uiState.mediaSessionHealth.hasPremiumSessionCookies ? "Ready" : "Needs Media Session"
+            ) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(uiState.historySyncStatus.isRunning ? Color(hex: "#2ECC71") : BroadcastTheme.textMuted)
+                                    .frame(width: 8, height: 8)
+                                Text(uiState.historySyncStatus.isRunning ? "Background Sync Active" : "Background Sync Idle")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(BroadcastTheme.textPrimary)
+                            }
+                            Text("\(formattedLastSyncText(unix: uiState.historySyncStatus.lastSyncAt)) • Last batch: \(uiState.historySyncStatus.lastSyncedCount) videos")
+                                .font(.system(size: 11))
+                                .foregroundStyle(BroadcastTheme.textSecondary)
+
+                            if let lastError = uiState.historySyncStatus.lastError, !lastError.isEmpty {
+                                Text(lastError)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(BroadcastTheme.liveRed)
+                            } else if let feedback = uiState.historySyncFeedback {
+                                Text(feedback)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(Color(hex: "#2ECC71"))
+                            }
+                        }
+
+                        Spacer()
+
+                        if let onSuggestThemes = accountContext.onOpenThemeRecommendations {
+                            Button {
+                                onSuggestThemes()
+                            } label: {
+                                Label("Suggest Themes", systemImage: "wand.and.stars")
+                            }
+                            .buttonStyle(.bordered)
+                        }
+
+                        Button {
+                            Task { await triggerWatchHistorySync() }
+                        } label: {
+                            Label("Sync Watch History Now", systemImage: "arrow.clockwise")
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(uiState.isSyncingWatchHistory || (historySyncService == nil && accountContext.onSyncWatchHistoryNow == nil))
+                    }
+                }
+            }
+
+            // 6. iCloud Sync (CloudKit / iCloud Drive — auto-collapses once synced cleanly)
+            let cloudBackendLabel = accountContext.cloudSyncBackendName ?? ConfigConstants.cloudKitContainerId
+            let cloudSyncCompleted = viewModel.cloudSyncStatus.accountAvailable
+                && viewModel.cloudSyncStatus.lastSyncedAt != nil
+                && (viewModel.cloudSyncStatus.lastError?.isEmpty ?? true)
+            let cloudCompletedSummary = viewModel.cloudSyncStatus.lastSyncedAt.map {
+                "Synced via \(cloudBackendLabel) • \(formattedUnixDate($0))"
+            } ?? "Synced via \(cloudBackendLabel)"
+
+            collapsibleAccountSection(
+                id: "icloud_sync",
+                title: "iCloud Sync",
+                systemImage: "icloud.and.arrow.up",
+                isCompleted: cloudSyncCompleted,
+                completedSummary: cloudCompletedSummary,
+                incompleteBadge: viewModel.cloudSyncStatus.accountAvailable ? "Ready" : "Unavailable"
+            ) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 16) {
+                        diagnosticColumn(title: "Backend", value: cloudBackendLabel, monospace: false)
+                        diagnosticColumn(
+                            title: "Status",
+                            value: viewModel.cloudSyncStatus.accountAvailable ? "Available" : "Unavailable",
+                            monospace: false
+                        )
+                        diagnosticColumn(
+                            title: "Pending Deltas",
+                            value: "\(viewModel.cloudSyncStatus.pendingChangesCount)",
+                            monospace: true
+                        )
+                        diagnosticColumn(
+                            title: "Last Synced",
+                            value: viewModel.cloudSyncStatus.lastSyncedAt.map(formattedUnixDate) ?? "Never",
+                            monospace: false
+                        )
+                    }
+
+                    if let backupSummary = accountContext.availableCloudBackupSummary, !backupSummary.isEmpty {
+                        HStack(spacing: 6) {
+                            Image(systemName: "icloud.fill")
+                                .font(.system(size: 11))
+                                .foregroundStyle(Color(hex: "#2ECC71"))
+                            Text("Stored in iCloud: \(backupSummary)")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(BroadcastTheme.textSecondary)
+                        }
+                    }
+
+                    if let cloudErr = viewModel.cloudSyncStatus.lastError, !cloudErr.isEmpty {
+                        Text("Last iCloud error: \(cloudErr)")
+                            .font(.system(size: 11))
+                            .foregroundStyle(BroadcastTheme.liveRed)
+                    }
+
+                    Divider().overlay(BroadcastTheme.hairlineBorder)
+
+                    Toggle(isOn: Binding(
+                        get: { viewModel.settings.syncAuthSessionsViaICloud },
+                        set: { newValue in
+                            viewModel.settings.syncAuthSessionsViaICloud = newValue
+                            Task {
+                                await viewModel.saveSettings()
+                                if newValue, let onSync = accountContext.onSyncICloudNow {
+                                    await onSync()
+                                }
+                            }
+                        }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Sync Google & YouTube Sign-In via iCloud Drive (0600)")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(BroadcastTheme.textPrimary)
+                            Text("Lets a second Mac on your Apple ID restore OAuth tokens and YouTube Premium cookies in 1 click without signing in again.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(BroadcastTheme.textSecondary)
+                        }
+                    }
+                    .toggleStyle(.switch)
+                    .disabled(!viewModel.settings.cloudKitSyncEnabled)
+
+                    HStack(spacing: 10) {
+                        if let onClear = accountContext.onClearCloudAuthSessions,
+                           accountContext.hasSyncedCloudAuthSession {
+                            Button(role: .destructive) {
+                                Task { await onClear() }
+                            } label: {
+                                Label("Clear Cloud Sessions", systemImage: "trash")
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(viewModel.isBusy)
+                        }
+
+                        Spacer()
+
+                        if let onRestore = accountContext.onRestoreFromICloud,
+                           accountContext.availableCloudBackupSummary != nil {
+                            Button {
+                                Task { await onRestore() }
+                            } label: {
+                                Label("Restore from iCloud", systemImage: "icloud.and.arrow.down")
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(viewModel.isBusy || !viewModel.cloudSyncStatus.accountAvailable)
+                        }
+
+                        Button {
+                            Task {
+                                if let onSync = accountContext.onSyncICloudNow {
+                                    await onSync()
+                                } else {
+                                    await viewModel.triggerCloudSync()
+                                }
+                            }
+                        } label: {
+                            Label("Run iCloud Sync Now", systemImage: "arrow.triangle.2.circlepath.icloud")
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(viewModel.isBusy || !viewModel.settings.cloudKitSyncEnabled)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Subcomponents & Helpers
+
+    private func collapsibleAccountSection<Content: View>(
+        id: String,
+        title: String,
+        systemImage: String,
+        isCompleted: Bool,
+        completedSummary: String,
+        incompleteBadge: String,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        let expanded = uiState.isSectionExpanded(id: id, isCompleted: isCompleted)
+        let badgeTint: Color = isCompleted
+            ? Color(hex: "#2ECC71")
+            : (incompleteBadge == "Optional" || incompleteBadge == "Ready" ? BroadcastTheme.textSecondary : BroadcastTheme.premiumGold)
+
+        return VStack(alignment: .leading, spacing: 12) {
+            Button {
+                if isCompleted {
+                    uiState.toggleCompletedSection(id: id)
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: isCompleted ? "checkmark.circle.fill" : systemImage)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(isCompleted ? Color(hex: "#2ECC71") : BroadcastTheme.accentBlue)
+
+                    Text(title)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(BroadcastTheme.textPrimary)
+
+                    if isCompleted {
+                        Text(completedSummary)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Color(hex: "#2ECC71"))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color(hex: "#2ECC71").opacity(0.14), in: Capsule())
+                    } else {
+                        Text(incompleteBadge)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(badgeTint)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(badgeTint.opacity(0.15), in: Capsule())
+                    }
+
+                    Spacer()
+
+                    if isCompleted {
+                        HStack(spacing: 4) {
+                            Text(expanded ? "Hide" : "Manage")
+                                .font(.system(size: 11, weight: .medium))
+                            Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .foregroundStyle(BroadcastTheme.textMuted)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if expanded {
+                content()
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(BroadcastTheme.panelBackground, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(
+                    isCompleted ? Color(hex: "#2ECC71").opacity(0.32) : BroadcastTheme.hairlineBorder,
+                    lineWidth: 1
+                )
+        )
+    }
+
+    private var mediaSessionBadge: some View {
+        let color: Color
+        let label: String
+        if uiState.mediaSessionHealth.hasPremiumSessionCookies {
+            color = Color(hex: "#2ECC71")
+            label = "YouTube Premium Ready"
+        } else if uiState.mediaSessionHealth.isSignedIn {
+            color = BroadcastTheme.premiumGold
+            label = "Google Session Partial"
+        } else {
+            color = BroadcastTheme.textMuted
+            label = "Not Signed In"
+        }
+
+        return HStack(spacing: 5) {
+            Circle()
+                .fill(color)
+                .frame(width: 7, height: 7)
+            Text(label)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(color)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .background(color.opacity(0.14), in: Capsule())
+    }
+
+    private func quotaMeterRow(
+        label: String,
+        used: Int,
+        maximum: Int,
+        fraction: Double,
+        severity: QuotaProgressMetrics.Severity
+    ) -> some View {
+        let barColor: Color
+        switch severity {
+        case .normal: barColor = BroadcastTheme.accentBlue
+        case .warning: barColor = BroadcastTheme.premiumGold
+        case .critical: barColor = BroadcastTheme.liveRed
+        }
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(label)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(BroadcastTheme.textPrimary)
+                Spacer()
+                Text("\(used.formatted()) / \(maximum.formatted()) units")
+                    .font(.system(size: 12, weight: .bold, design: .monospaced))
+                    .foregroundStyle(barColor)
+            }
+
+            GeometryReader { geo in
+                let width = max(1, geo.size.width)
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(BroadcastTheme.surfaceBackground)
+                    Capsule()
+                        .fill(barColor)
+                        .frame(width: max(fraction > 0 ? 4 : 0, width * fraction))
+                }
+            }
+            .frame(height: 8)
+            .overlay(
+                Capsule()
+                    .strokeBorder(BroadcastTheme.hairlineBorder, lineWidth: 0.75)
+            )
+        }
+    }
+
+    private func summaryStatPill(title: String, value: String, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.system(size: 10))
+                .foregroundStyle(BroadcastTheme.textMuted)
+            Text(value)
+                .font(.system(size: 14, weight: .bold, design: .monospaced))
+                .foregroundStyle(tint)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func diagnosticColumn(title: String, value: String, monospace: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(BroadcastTheme.textMuted)
+            Text(value)
+                .font(monospace ? .system(size: 11, design: .monospaced) : .system(size: 11, weight: .medium))
+                .foregroundStyle(BroadcastTheme.textPrimary)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func tabTitleHeader(title: String, subtitle: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(.system(size: 20, weight: .bold))
+                .foregroundStyle(BroadcastTheme.textPrimary)
+            Text(subtitle)
+                .font(.system(size: 12))
+                .foregroundStyle(BroadcastTheme.textSecondary)
+        }
+    }
+
+    private func settingsCard<Content: View>(
+        title: String,
+        systemImage: String,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(BroadcastTheme.accentBlue)
+                Text(title)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(BroadcastTheme.textPrimary)
+            }
+
+            content()
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(BroadcastTheme.panelBackground)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(BroadcastTheme.hairlineBorder, lineWidth: 1)
+        )
+    }
+
+    private func settingBinding<Value: Equatable>(
+        _ keyPath: WritableKeyPath<CurationSettings, Value>
+    ) -> Binding<Value> {
+        Binding(
+            get: { viewModel.settings[keyPath: keyPath] },
+            set: { newValue in
+                guard viewModel.settings[keyPath: keyPath] != newValue else { return }
+                autoSaveSetting { $0[keyPath: keyPath] = newValue }
+            }
+        )
+    }
+
+    private func autoSaveSetting(_ mutate: (inout CurationSettings) -> Void) {
+        let before = viewModel.settings
+        var updated = before
+        mutate(&updated)
+        guard updated != before else { return }
+        viewModel.settings = updated
+        Task { await viewModel.saveSettings() }
+    }
+
+    private func refreshMediaSessionHealth() async {
+        uiState.isCheckingMediaSession = true
+        defer { uiState.isCheckingMediaSession = false }
+        let health = await sessionStore.checkYouTubeSessionHealth()
+        uiState.mediaSessionHealth = health
+        await accountContext.onMediaSessionHealthChanged?(health)
+    }
+
+    private func refreshHistorySyncStatus() async {
+        guard let historySyncService else { return }
+        uiState.historySyncStatus = await historySyncService.status()
+    }
+
+    private func triggerWatchHistorySync() async {
+        uiState.isSyncingWatchHistory = true
+        uiState.historySyncFeedback = nil
+        defer { uiState.isSyncingWatchHistory = false }
+
+        do {
+            if let customSync = accountContext.onSyncWatchHistoryNow {
+                let count = try await customSync()
+                uiState.historySyncFeedback = "Synced \(count) watch history entries."
+                if let historySyncService {
+                    uiState.historySyncStatus = await historySyncService.status()
+                } else {
+                    uiState.historySyncStatus.lastSyncedCount = count
+                    uiState.historySyncStatus.lastSyncAt = Int(Date().timeIntervalSince1970)
+                    uiState.historySyncStatus.lastError = nil
+                }
+            } else if let historySyncService {
+                let count = try await historySyncService.syncWatchHistoryNow()
+                uiState.historySyncStatus = await historySyncService.status()
+                uiState.historySyncFeedback = "Synced \(count) watch history entries."
+            }
+        } catch {
+            if let historySyncService {
+                uiState.historySyncStatus = await historySyncService.status()
+            } else {
+                uiState.historySyncStatus.lastError = error.localizedDescription
+            }
+        }
+    }
+
+    private func formattedLastSyncText(unix: Int?) -> String {
+        guard let unix else { return "Last synced: Never" }
+        return "Last synced: \(formattedUnixDate(unix))"
+    }
+
+    private func formattedUnixDate(_ unix: Int) -> String {
+        Date(timeIntervalSince1970: TimeInterval(unix))
+            .formatted(date: .abbreviated, time: .shortened)
+    }
+}

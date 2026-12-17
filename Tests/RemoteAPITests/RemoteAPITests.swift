@@ -1,0 +1,348 @@
+import Foundation
+import Testing
+import TubeGuideDomain
+import TubeGuideRemoteAPI
+
+@Suite("Remote Control REST API (Auth, Parser, Router, Config Store, Live Loopback Server)")
+struct RemoteAPITests {
+    private actor MockControlHandler: RemoteAPIControlHandler {
+        var isPlaying = true
+        var isMuted = false
+        var volume = 0.8
+        var activeThemeId = "t-science"
+        var audioMode: AudioNormalizationMode = .standardBroadcast
+        var lastAction: String?
+        var lastSkipScope: VideoSkipScope?
+        var lastSkipVideoId: String?
+        var lastBlockScope: RemoteAPIBlockScope?
+        var lastChannelRequest: RemoteAPIChannelChangeRequest?
+
+        func getStatus() async -> RemoteAPIStatusResponse {
+            RemoteAPIStatusResponse(
+                isPlaying: isPlaying,
+                isMuted: isMuted,
+                volume: volume,
+                isFullScreen: false,
+                audioNormalizationMode: audioMode.rawValue,
+                activeChannel: RemoteAPIChannelSummary(
+                    themeId: activeThemeId,
+                    channelNumber: 6,
+                    formattedChannelNumber: "CH 06",
+                    name: "Science & Space",
+                    slotCount: 12,
+                    nowAiringTitle: "Quantum Engines"
+                ),
+                nowAiring: RemoteAPIVideoSummary(
+                    videoId: "vid_q1",
+                    title: "Quantum Engines",
+                    channelId: "UC_SCI",
+                    channelTitle: "Space Lab",
+                    elapsedSec: 120,
+                    durationSec: 900
+                ),
+                nextUp: nil
+            )
+        }
+
+        func listChannels() async -> [RemoteAPIChannelSummary] {
+            [
+                RemoteAPIChannelSummary(
+                    themeId: "t-all",
+                    channelNumber: 2,
+                    formattedChannelNumber: "CH 02",
+                    name: "All Subscriptions",
+                    slotCount: 24,
+                    nowAiringTitle: "Daily Brief"
+                ),
+                RemoteAPIChannelSummary(
+                    themeId: "t-science",
+                    channelNumber: 6,
+                    formattedChannelNumber: "CH 06",
+                    name: "Science & Space",
+                    slotCount: 12,
+                    nowAiringTitle: "Quantum Engines"
+                )
+            ]
+        }
+
+        func skip(scope: VideoSkipScope, themeId: String?, videoId: String?) async throws -> RemoteAPICommandResult {
+            lastAction = "skip"
+            lastSkipScope = scope
+            lastSkipVideoId = videoId
+            return RemoteAPICommandResult(
+                action: "skip",
+                message: "Skipped (\(scope.rawValue))",
+                status: await getStatus()
+            )
+        }
+
+        func block(scope: RemoteAPIBlockScope, channelId: String?, themeId: String?) async throws -> RemoteAPICommandResult {
+            lastAction = "block"
+            lastBlockScope = scope
+            return RemoteAPICommandResult(
+                action: "block",
+                message: "Blocked (\(scope.rawValue))",
+                status: await getStatus()
+            )
+        }
+
+        func changeChannel(_ request: RemoteAPIChannelChangeRequest) async throws -> RemoteAPICommandResult {
+            lastAction = "channel"
+            lastChannelRequest = request
+            if let themeId = request.themeId {
+                activeThemeId = themeId
+            } else if request.channelNumber == 2 {
+                activeThemeId = "t-all"
+            }
+            return RemoteAPICommandResult(
+                action: "channel",
+                message: "Changed channel",
+                status: await getStatus()
+            )
+        }
+
+        func pause() async -> RemoteAPICommandResult {
+            isPlaying = false
+            lastAction = "pause"
+            return RemoteAPICommandResult(action: "pause", message: "Paused", status: await getStatus())
+        }
+
+        func play() async -> RemoteAPICommandResult {
+            isPlaying = true
+            lastAction = "play"
+            return RemoteAPICommandResult(action: "play", message: "Playing", status: await getStatus())
+        }
+
+        func togglePlay() async -> RemoteAPICommandResult {
+            isPlaying.toggle()
+            lastAction = "toggle-play"
+            return RemoteAPICommandResult(action: "toggle-play", message: "Toggled", status: await getStatus())
+        }
+
+        func setMuted(_ muted: Bool?) async -> RemoteAPICommandResult {
+            isMuted = muted ?? !isMuted
+            lastAction = "mute"
+            return RemoteAPICommandResult(action: "mute", message: "Mute updated", status: await getStatus())
+        }
+
+        func setVolume(_ volume: Double) async -> RemoteAPICommandResult {
+            self.volume = volume
+            if volume > 0 { isMuted = false }
+            lastAction = "volume"
+            return RemoteAPICommandResult(action: "volume", message: "Volume updated", status: await getStatus())
+        }
+
+        func setOrCycleAudioNorm(_ mode: AudioNormalizationMode?) async throws -> RemoteAPICommandResult {
+            audioMode = mode ?? audioMode.nextQuickToggle
+            lastAction = "audio-norm"
+            return RemoteAPICommandResult(action: "audio-norm", message: "Audio norm updated", status: await getStatus())
+        }
+    }
+
+    @Test("Configuration store persists 0600 file, generates 256-bit URL-safe tokens, and rotates cleanly")
+    func configStoreEnforces0600PermissionsAndTokenRotation() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tubeguide-remote-api-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fileURL = dir.appendingPathComponent("remote-api-config.json")
+        let store = RemoteAPIConfigurationStore(fileURL: fileURL)
+
+        let created = store.loadOrCreateDefault()
+        #expect(created.isEnabled == true)
+        #expect(created.allowLAN == false)
+        #expect(created.port == RemoteAPIConfiguration.defaultPort)
+        #expect(created.bearerToken.count >= 40)
+
+        var st = stat()
+        #expect(stat(fileURL.path, &st) == 0)
+        #expect((st.st_mode & 0o777) == 0o600)
+
+        let reloaded = try #require(store.load())
+        #expect(reloaded == created)
+
+        let rotated = try store.regenerateToken()
+        #expect(rotated.bearerToken != created.bearerToken)
+        #expect(rotated.bearerToken.count >= 40)
+    }
+
+    @Test("Constant-time Bearer token check accepts exact matches and rejects missing/malformed/wrong tokens")
+    func bearerAuthVerification() {
+        let token = "secret_token_ABC123"
+        #expect(RemoteAPIAuth.isAuthorized(authorizationHeader: "Bearer \(token)", expectedToken: token) == true)
+        #expect(RemoteAPIAuth.isAuthorized(authorizationHeader: "bearer \(token)", expectedToken: token) == true)
+        #expect(RemoteAPIAuth.isAuthorized(authorizationHeader: "Bearer wrong_token", expectedToken: token) == false)
+        #expect(RemoteAPIAuth.isAuthorized(authorizationHeader: "Basic \(token)", expectedToken: token) == false)
+        #expect(RemoteAPIAuth.isAuthorized(authorizationHeader: nil, expectedToken: token) == false)
+        #expect(RemoteAPIAuth.isAuthorized(authorizationHeader: "Bearer \(token)", expectedToken: "") == false)
+    }
+
+    @Test("HTTP parser handles valid requests, query stripping, partial chunks, and oversized 413 rejections")
+    func httpParserHandlesFramingAndLimits() throws {
+        let raw = "POST /api/v1/player/skip?ignored=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok\r\nContent-Length: 16\r\n\r\n{\"scope\":\"once\"}"
+        let parsed = RemoteHTTPParser.parse(Data(raw.utf8))
+        guard case .complete(let req) = parsed else {
+            Issue.record("Expected complete parse, got \(parsed)")
+            return
+        }
+        #expect(req.method == "POST")
+        #expect(req.path == "/api/v1/player/skip")
+        #expect(req.headers["authorization"] == "Bearer tok")
+        #expect(String(data: req.body, encoding: .utf8) == "{\"scope\":\"once\"}")
+
+        // Truncated body -> incomplete
+        let partial = RemoteHTTPParser.parse(Data(raw.dropLast(4).utf8))
+        #expect(partial == .incomplete)
+
+        // Oversized buffer -> 413
+        let huge = Data(repeating: 0x41, count: RemoteHTTPParser.maxRequestBytes + 1)
+        let hugeResult = RemoteHTTPParser.parse(huge)
+        if case .invalid(let status, _) = hugeResult {
+            #expect(status == 413)
+        } else {
+            Issue.record("Expected 413 invalid result")
+        }
+    }
+
+    @Test("REST router authenticates and dispatches skip, block, channel, pause, mute, volume, and status")
+    func routerDispatchesAllControlEndpoints() async throws {
+        let token = "test_bearer_token_999"
+        let authHeader = ["authorization": "Bearer \(token)"]
+        let handler = MockControlHandler()
+
+        // 1. Unauthorized -> 401 with WWW-Authenticate
+        let unauth = await RemoteAPIRouter.handle(
+            RemoteHTTPRequest(method: "GET", path: "/api/v1/status"),
+            expectedToken: token,
+            handler: handler
+        )
+        #expect(unauth.statusCode == 401)
+        #expect(unauth.headers["WWW-Authenticate"]?.contains("Bearer") == true)
+
+        // 2. Skip 30 days
+        let skipResp = await RemoteAPIRouter.handle(
+            RemoteHTTPRequest(method: "POST", path: "/api/v1/player/skip", headers: authHeader, body: Data("{\"scope\":\"30d\"}".utf8)),
+            expectedToken: token,
+            handler: handler
+        )
+        #expect(skipResp.statusCode == 200)
+        #expect(await handler.lastSkipScope == .thirtyDays)
+
+        // 3. Block channel globally
+        let blockResp = await RemoteAPIRouter.handle(
+            RemoteHTTPRequest(method: "POST", path: "/api/v1/player/block", headers: authHeader, body: Data("{\"scope\":\"global\"}".utf8)),
+            expectedToken: token,
+            handler: handler
+        )
+        #expect(blockResp.statusCode == 200)
+        #expect(await handler.lastBlockScope == .global)
+
+        // 4. Change channel by number
+        let chanResp = await RemoteAPIRouter.handle(
+            RemoteHTTPRequest(method: "POST", path: "/api/v1/player/channel", headers: authHeader, body: Data("{\"channelNumber\":2}".utf8)),
+            expectedToken: token,
+            handler: handler
+        )
+        #expect(chanResp.statusCode == 200)
+        #expect(await handler.activeThemeId == "t-all")
+
+        // 5. Pause & Play
+        let pauseResp = await RemoteAPIRouter.handle(
+            RemoteHTTPRequest(method: "POST", path: "/api/v1/player/pause", headers: authHeader),
+            expectedToken: token,
+            handler: handler
+        )
+        #expect(pauseResp.statusCode == 200)
+        #expect(await handler.isPlaying == false)
+
+        // 6. Mute toggle & Volume (percentage scale and 0..1 scale)
+        let muteResp = await RemoteAPIRouter.handle(
+            RemoteHTTPRequest(method: "POST", path: "/api/v1/player/mute", headers: authHeader),
+            expectedToken: token,
+            handler: handler
+        )
+        #expect(muteResp.statusCode == 200)
+        #expect(await handler.isMuted == true)
+
+        let volResp = await RemoteAPIRouter.handle(
+            RemoteHTTPRequest(method: "POST", path: "/api/v1/player/volume", headers: authHeader, body: Data("{\"volume\":45}".utf8)),
+            expectedToken: token,
+            handler: handler
+        )
+        #expect(volResp.statusCode == 200)
+        #expect(abs((await handler.volume) - 0.45) < 1e-6)
+        #expect(await handler.isMuted == false)
+
+        // 7. Wrong HTTP verb -> 405 Method Not Allowed
+        let badVerb = await RemoteAPIRouter.handle(
+            RemoteHTTPRequest(method: "GET", path: "/api/v1/player/skip", headers: authHeader),
+            expectedToken: token,
+            handler: handler
+        )
+        #expect(badVerb.statusCode == 405)
+        #expect(badVerb.headers["Allow"] == "POST")
+
+        // 8. Unknown path -> 404
+        let notFound = await RemoteAPIRouter.handle(
+            RemoteHTTPRequest(method: "GET", path: "/api/v1/does-not-exist", headers: authHeader),
+            expectedToken: token,
+            handler: handler
+        )
+        #expect(notFound.statusCode == 404)
+    }
+
+    @Test("Live loopback RemoteAPIServer serves authenticated HTTP requests over TCP and stops cleanly")
+    func liveLoopbackServerIntegration() async throws {
+        let token = RemoteAPIConfiguration.generateBearerToken()
+        let config = RemoteAPIConfiguration(
+            isEnabled: true,
+            port: 0,
+            allowLAN: false,
+            bearerToken: token
+        )
+        let handler = MockControlHandler()
+        let server = RemoteAPIServer()
+        let port = try await server.start(configuration: config, handler: handler)
+        #expect(port > 0)
+
+        defer {
+            Task { await server.stop() }
+        }
+
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+
+        // 1. Unauthorized GET /api/v1/status -> 401
+        let statusURL = try #require(URL(string: "http://127.0.0.1:\(port)/api/v1/status"))
+        let (_, unauthResp) = try await session.data(from: statusURL)
+        let unauthHTTP = try #require(unauthResp as? HTTPURLResponse)
+        #expect(unauthHTTP.statusCode == 401)
+
+        // 2. Authorized GET /api/v1/status -> 200 JSON
+        var authGet = URLRequest(url: statusURL)
+        authGet.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        let (statusData, okResp) = try await session.data(for: authGet)
+        let okHTTP = try #require(okResp as? HTTPURLResponse)
+        #expect(okHTTP.statusCode == 200)
+        let decodedStatus = try JSONDecoder().decode(RemoteAPIStatusResponse.self, from: statusData)
+        #expect(decodedStatus.activeChannel?.formattedChannelNumber == "CH 06")
+        #expect(decodedStatus.volumePercent == 80)
+
+        // 3. Authorized POST /api/v1/player/mute -> mutes player
+        let muteURL = try #require(URL(string: "http://127.0.0.1:\(port)/api/v1/player/mute"))
+        var mutePost = URLRequest(url: muteURL)
+        mutePost.httpMethod = "POST"
+        mutePost.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        mutePost.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        mutePost.httpBody = Data("{\"muted\":true}".utf8)
+        let (muteData, muteResp) = try await session.data(for: mutePost)
+        let muteHTTP = try #require(muteResp as? HTTPURLResponse)
+        #expect(muteHTTP.statusCode == 200)
+        let muteResult = try JSONDecoder().decode(RemoteAPICommandResult.self, from: muteData)
+        #expect(muteResult.ok == true)
+        #expect(muteResult.status?.isMuted == true)
+
+        await server.stop()
+        #expect(await server.isRunning == false)
+    }
+}

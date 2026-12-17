@@ -1,0 +1,197 @@
+import Foundation
+import TubeGuideDomain
+
+internal struct DatabaseMigration: Sendable {
+    internal let version: Int
+    internal let name: String
+    internal let statements: [String]
+}
+
+internal enum DatabaseMigrator {
+    internal static let latestVersion: Int = migrations.map(\.version).max() ?? 0
+
+    internal static let migrations: [DatabaseMigration] = [
+        DatabaseMigration(
+            version: 1,
+            name: "initial_schema_v1",
+            statements: [
+                // Section 4: Verbatim core tables
+                """
+                CREATE TABLE IF NOT EXISTS channels (
+                    channel_id          TEXT PRIMARY KEY,
+                    title               TEXT NOT NULL,
+                    handle              TEXT,
+                    thumbnail_url       TEXT,
+                    is_subscribed       INTEGER NOT NULL DEFAULT 0,
+                    is_blocked          INTEGER NOT NULL DEFAULT 0,
+                    median_views        INTEGER NOT NULL DEFAULT 0,
+                    rss_etag            TEXT,
+                    rss_last_modified   TEXT,
+                    last_polled_at      INTEGER
+                );
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS themes (
+                    theme_id            TEXT PRIMARY KEY,
+                    channel_number      INTEGER NOT NULL UNIQUE,
+                    name                TEXT NOT NULL,
+                    color_hex           TEXT NOT NULL,
+                    icon_name           TEXT NOT NULL,
+                    is_active           INTEGER NOT NULL DEFAULT 1,
+                    min_duration_sec    INTEGER NOT NULL DEFAULT 180,
+                    max_duration_sec    INTEGER NOT NULL DEFAULT 7200,
+                    allow_shorts        INTEGER NOT NULL DEFAULT 0,
+                    discovery_queries   TEXT NOT NULL DEFAULT '[]',
+                    sort_order          INTEGER NOT NULL DEFAULT 0
+                );
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS theme_channels (
+                    theme_id            TEXT NOT NULL REFERENCES themes(theme_id) ON DELETE CASCADE,
+                    channel_id          TEXT NOT NULL REFERENCES channels(channel_id) ON DELETE CASCADE,
+                    PRIMARY KEY (theme_id, channel_id)
+                );
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS theme_excluded_channels (
+                    theme_id            TEXT NOT NULL REFERENCES themes(theme_id) ON DELETE CASCADE,
+                    channel_id          TEXT NOT NULL REFERENCES channels(channel_id) ON DELETE CASCADE,
+                    excluded_at         INTEGER NOT NULL,
+                    PRIMARY KEY (theme_id, channel_id)
+                );
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS theme_keyword_rules (
+                    rule_id             INTEGER PRIMARY KEY AUTOINCREMENT,
+                    theme_id            TEXT NOT NULL REFERENCES themes(theme_id) ON DELETE CASCADE,
+                    rule_type           TEXT NOT NULL CHECK (rule_type IN ('include', 'exclude')),
+                    pattern             TEXT NOT NULL
+                );
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS videos (
+                    video_id                TEXT PRIMARY KEY,
+                    channel_id              TEXT NOT NULL REFERENCES channels(channel_id),
+                    title                   TEXT NOT NULL,
+                    description             TEXT,
+                    published_at            INTEGER NOT NULL,
+                    raw_duration_sec        INTEGER NOT NULL,
+                    effective_duration_sec  INTEGER NOT NULL,
+                    view_count              INTEGER NOT NULL DEFAULT 0,
+                    like_count              INTEGER NOT NULL DEFAULT 0,
+                    thumbnail_url           TEXT,
+                    tags_json               TEXT NOT NULL DEFAULT '[]',
+                    category_id             TEXT,
+                    is_short                INTEGER NOT NULL DEFAULT 0,
+                    is_live_or_upcoming     INTEGER NOT NULL DEFAULT 0,
+                    is_unavailable          INTEGER NOT NULL DEFAULT 0,
+                    is_dismissed            INTEGER NOT NULL DEFAULT 0,
+                    discovery_theme_id      TEXT REFERENCES themes(theme_id) ON DELETE SET NULL,
+                    fetched_at              INTEGER NOT NULL
+                );
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS sponsor_segments (
+                    segment_uuid        TEXT PRIMARY KEY,
+                    video_id            TEXT NOT NULL REFERENCES videos(video_id) ON DELETE CASCADE,
+                    category            TEXT NOT NULL,
+                    action_type         TEXT NOT NULL,
+                    start_sec           REAL NOT NULL,
+                    end_sec             REAL NOT NULL,
+                    votes               INTEGER NOT NULL DEFAULT 0
+                );
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS watch_history (
+                    video_id            TEXT PRIMARY KEY,
+                    watched_at          INTEGER NOT NULL,
+                    progress_sec        INTEGER NOT NULL DEFAULT 0,
+                    percent_watched     INTEGER NOT NULL DEFAULT 100,
+                    allow_replay        INTEGER NOT NULL DEFAULT 0,
+                    source              TEXT NOT NULL CHECK (source IN ('local', 'yt_history_sync', 'takeout', 'manual', 'tvos'))
+                );
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS epg_schedule (
+                    slot_id             INTEGER PRIMARY KEY AUTOINCREMENT,
+                    theme_id            TEXT NOT NULL REFERENCES themes(theme_id) ON DELETE CASCADE,
+                    video_id            TEXT NOT NULL REFERENCES videos(video_id) ON DELETE CASCADE,
+                    start_time          INTEGER NOT NULL,
+                    end_time            INTEGER NOT NULL,
+                    curation_score      REAL NOT NULL,
+                    UNIQUE (theme_id, start_time)
+                );
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS sponsorblock_stats (
+                    stat_id             INTEGER PRIMARY KEY AUTOINCREMENT,
+                    video_id            TEXT NOT NULL,
+                    segment_uuid        TEXT NOT NULL,
+                    category            TEXT NOT NULL,
+                    saved_sec           REAL NOT NULL,
+                    skipped_at          INTEGER NOT NULL
+                );
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS settings (
+                    key                 TEXT PRIMARY KEY,
+                    value_json          TEXT NOT NULL,
+                    updated_at          INTEGER NOT NULL
+                );
+                """,
+                // Operational quota & discovery cache tables
+                """
+                CREATE TABLE IF NOT EXISTS api_quota_ledger (
+                    date_key            TEXT PRIMARY KEY,
+                    total_units_used    INTEGER NOT NULL DEFAULT 0,
+                    search_units_used   INTEGER NOT NULL DEFAULT 0
+                );
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS discovery_cache (
+                    query_key           TEXT PRIMARY KEY,
+                    theme_id            TEXT NOT NULL,
+                    video_ids_json      TEXT NOT NULL DEFAULT '[]',
+                    cached_at           INTEGER NOT NULL
+                );
+                """,
+                // Helpful query indexes
+                "CREATE INDEX IF NOT EXISTS idx_videos_channel_id ON videos(channel_id);",
+                "CREATE INDEX IF NOT EXISTS idx_videos_published_at ON videos(published_at);",
+                "CREATE INDEX IF NOT EXISTS idx_epg_schedule_theme_start ON epg_schedule(theme_id, start_time);",
+                "CREATE INDEX IF NOT EXISTS idx_epg_schedule_video_id ON epg_schedule(video_id);",
+                "CREATE INDEX IF NOT EXISTS idx_sponsor_segments_video_id ON sponsor_segments(video_id);",
+                "CREATE INDEX IF NOT EXISTS idx_theme_keyword_rules_theme_id ON theme_keyword_rules(theme_id);",
+                "CREATE INDEX IF NOT EXISTS idx_discovery_cache_theme_id ON discovery_cache(theme_id);"
+            ]
+        ),
+        DatabaseMigration(
+            version: 2,
+            name: "query_performance_indexes_v2",
+            statements: [
+                "CREATE INDEX IF NOT EXISTS idx_watch_history_source_pct ON watch_history(source, allow_replay, percent_watched);",
+                "CREATE INDEX IF NOT EXISTS idx_watch_history_watched_at ON watch_history(watched_at DESC, video_id ASC);",
+                "CREATE INDEX IF NOT EXISTS idx_videos_channel_flags ON videos(channel_id, is_unavailable, is_live_or_upcoming, is_dismissed);",
+                "CREATE INDEX IF NOT EXISTS idx_videos_discovery_theme_id ON videos(discovery_theme_id) WHERE discovery_theme_id IS NOT NULL;",
+                "CREATE INDEX IF NOT EXISTS idx_videos_published_at_id ON videos(published_at DESC, video_id ASC);",
+                "CREATE INDEX IF NOT EXISTS idx_videos_candidates_published ON videos(published_at DESC, video_id ASC) WHERE is_unavailable = 0 AND is_live_or_upcoming = 0 AND is_dismissed = 0;",
+                "CREATE INDEX IF NOT EXISTS idx_epg_schedule_theme_end ON epg_schedule(theme_id, end_time, start_time);",
+                "CREATE INDEX IF NOT EXISTS idx_epg_schedule_end_time ON epg_schedule(end_time);",
+                "CREATE INDEX IF NOT EXISTS idx_epg_schedule_start_end ON epg_schedule(start_time, end_time);",
+                "CREATE INDEX IF NOT EXISTS idx_sponsorblock_stats_skipped_at ON sponsorblock_stats(skipped_at DESC, stat_id DESC);"
+            ]
+        )
+    ]
+
+    internal static func migrate(_ connection: SQLiteConnection) throws {
+        let currentVersion = try connection.queryScalarInt("PRAGMA user_version;") ?? 0
+        for migration in migrations where migration.version > currentVersion {
+            try connection.inTransaction {
+                for sql in migration.statements {
+                    try connection.execute(sql)
+                }
+                try connection.execute("PRAGMA user_version = \(migration.version);")
+            }
+        }
+    }
+}

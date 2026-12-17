@@ -1,0 +1,329 @@
+name: TubeGuide macOS Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release semver version (e.g. 1.0.0; optional leading 'v' is stripped)"
+        required: true
+        type: string
+      allow_unsigned:
+        description: "Allow unsigned ad-hoc draft preview when Developer ID signing/notarization secrets are absent"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  release-macos:
+    name: Build, Package & Release (macOS)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version and tag
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_ALLOW_UNSIGNED: ${{ inputs.allow_unsigned }}
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            RAW_VERSION="${INPUT_VERSION}"
+            VERSION="${RAW_VERSION#v}"
+            TAG_NAME="v${VERSION}"
+          else
+            TAG_NAME="${GITHUB_REF_NAME}"
+            VERSION="${TAG_NAME#v}"
+          fi
+
+          if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Error: Invalid semver version '${VERSION}'." >&2
+            exit 1
+          fi
+
+          ALLOW_UNSIGNED="false"
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${INPUT_ALLOW_UNSIGNED}" == "true" ]]; then
+            ALLOW_UNSIGNED="true"
+          fi
+
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "allow_unsigned=${ALLOW_UNSIGNED}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release version=${VERSION}, tag=${TAG_NAME}, allow_unsigned=${ALLOW_UNSIGNED}"
+
+      - name: Show Swift version
+        run: swift --version
+
+      - name: Run unit & integration test suite
+        run: ./Scripts/test.sh --parallel
+
+      - name: Configure Developer ID signing & notarization credentials
+        id: signing
+        env:
+          ALLOW_UNSIGNED: ${{ steps.meta.outputs.allow_unsigned }}
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          DEVELOPER_ID_APPLICATION: ${{ secrets.DEVELOPER_ID_APPLICATION }}
+          MACOS_ENTITLEMENTS_BASE64: ${{ secrets.MACOS_ENTITLEMENTS_BASE64 }}
+          MACOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.MACOS_PROVISIONING_PROFILE_BASE64 }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          NOTARYTOOL_API_KEY_BASE64: ${{ secrets.NOTARYTOOL_API_KEY_BASE64 }}
+          NOTARYTOOL_API_KEY_ID: ${{ secrets.NOTARYTOOL_API_KEY_ID }}
+          NOTARYTOOL_API_ISSUER: ${{ secrets.NOTARYTOOL_API_ISSUER }}
+        run: |
+          HAS_SIGNING="false"
+          if [[ -n "$MACOS_CERT_P12_BASE64" && -n "$MACOS_CERT_PASSWORD" && -n "$DEVELOPER_ID_APPLICATION" ]]; then
+            HAS_SIGNING="true"
+          fi
+
+          HAS_API_KEY_NOTARY="false"
+          if [[ -n "$NOTARYTOOL_API_KEY_BASE64" && -n "$NOTARYTOOL_API_KEY_ID" ]]; then
+            HAS_API_KEY_NOTARY="true"
+          fi
+
+          HAS_APPLE_ID_NOTARY="false"
+          if [[ -n "$APPLE_ID" && -n "$APPLE_TEAM_ID" && -n "$APPLE_APP_PASSWORD" ]]; then
+            HAS_APPLE_ID_NOTARY="true"
+          fi
+
+          HAS_NOTARY="false"
+          if [[ "$HAS_API_KEY_NOTARY" == "true" || "$HAS_APPLE_ID_NOTARY" == "true" ]]; then
+            HAS_NOTARY="true"
+          fi
+
+          if [[ "$HAS_SIGNING" != "true" ]]; then
+            if [[ "$ALLOW_UNSIGNED" != "true" ]]; then
+              echo "Error: Developer ID signing secrets are incomplete; refusing to publish an unsigned release." >&2
+              [[ -n "$MACOS_CERT_P12_BASE64" ]] || echo "  Missing secret: MACOS_CERT_P12_BASE64" >&2
+              [[ -n "$MACOS_CERT_PASSWORD" ]] || echo "  Missing secret: MACOS_CERT_PASSWORD" >&2
+              [[ -n "$DEVELOPER_ID_APPLICATION" ]] || echo "  Missing secret: DEVELOPER_ID_APPLICATION" >&2
+              echo "Configure signing & notarization secrets, or run workflow_dispatch with allow_unsigned=true for a draft preview." >&2
+              exit 1
+            fi
+
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "keychain_path=" >> "$GITHUB_OUTPUT"
+            echo "entitlements_path=" >> "$GITHUB_OUTPUT"
+            echo "provisioning_profile_path=" >> "$GITHUB_OUTPUT"
+            echo "notary_profile=" >> "$GITHUB_OUTPUT"
+            echo "notary_api_key_path=" >> "$GITHUB_OUTPUT"
+            echo "Unsigned draft preview explicitly requested via workflow_dispatch; proceeding with ad-hoc signing."
+            exit 0
+          fi
+
+          if [[ "$HAS_NOTARY" != "true" && "$ALLOW_UNSIGNED" != "true" ]]; then
+            echo "Error: Apple notarization secrets are missing; refusing to publish an unnotarized release." >&2
+            echo "Configure either (NOTARYTOOL_API_KEY_BASE64 + NOTARYTOOL_API_KEY_ID [+ optional NOTARYTOOL_API_ISSUER])" >&2
+            echo "or (APPLE_ID + APPLE_TEAM_ID + APPLE_APP_PASSWORD)." >&2
+            exit 1
+          fi
+
+          CERT_PATH="$RUNNER_TEMP/developer_id.p12"
+          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
+
+          (
+            umask 077
+            printf '%s' "$MACOS_CERT_P12_BASE64" | base64 --decode > "$CERT_PATH"
+          )
+
+          security -i >/dev/null <<EOF
+          create-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
+          set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+          unlock-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
+          EOF
+
+          security import "$CERT_PATH" \
+            -P "$MACOS_CERT_PASSWORD" \
+            -A \
+            -t cert \
+            -f pkcs12 \
+            -k "$KEYCHAIN_PATH"
+
+          security -i >/dev/null <<EOF
+          set-key-partition-list -S apple-tool:,apple: -k "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
+          EOF
+          security list-keychain -d user -s "$KEYCHAIN_PATH" login.keychain-db
+          rm -f "$CERT_PATH"
+
+          ENTITLEMENTS_FILE=""
+          if [[ -n "$MACOS_ENTITLEMENTS_BASE64" ]]; then
+            ENTITLEMENTS_FILE="$RUNNER_TEMP/TubeGuide.entitlements"
+            printf '%s' "$MACOS_ENTITLEMENTS_BASE64" | base64 --decode > "$ENTITLEMENTS_FILE"
+            plutil -lint "$ENTITLEMENTS_FILE" >/dev/null
+          fi
+
+          PROVISIONING_PROFILE_FILE=""
+          if [[ -n "$MACOS_PROVISIONING_PROFILE_BASE64" ]]; then
+            PROVISIONING_PROFILE_FILE="$RUNNER_TEMP/TubeGuide.provisionprofile"
+            printf '%s' "$MACOS_PROVISIONING_PROFILE_BASE64" | base64 --decode > "$PROVISIONING_PROFILE_FILE"
+          fi
+
+          NOTARY_PROFILE=""
+          NOTARY_API_KEY_FILE=""
+          if [[ "$HAS_API_KEY_NOTARY" == "true" ]]; then
+            NOTARY_API_KEY_FILE="$RUNNER_TEMP/notary_api_key.p8"
+            (
+              umask 077
+              printf '%s' "$NOTARYTOOL_API_KEY_BASE64" | base64 --decode > "$NOTARY_API_KEY_FILE"
+            )
+            echo "App Store Connect API key prepared for notarization."
+          elif [[ "$HAS_APPLE_ID_NOTARY" == "true" ]]; then
+            NOTARY_PROFILE="tubeguide-ci-notary"
+            # Store APPLE_APP_PASSWORD into the temporary keychain via a private PTY
+            # so it never appears on command-line argv in process listings.
+            python3 - "$KEYCHAIN_PATH" "$NOTARY_PROFILE" "$APPLE_ID" "$APPLE_TEAM_ID" <<'PY'
+          import os
+          import pty
+          import select
+          import signal
+          import sys
+          import time
+
+          keychain_path, profile_name, apple_id, team_id = sys.argv[1:5]
+          app_password = os.environ.get("APPLE_APP_PASSWORD", "")
+          if not app_password:
+              sys.stderr.write("Error: APPLE_APP_PASSWORD is empty.\n")
+              sys.exit(1)
+
+          pid, master_fd = pty.fork()
+          if pid == 0:
+              os.execvp("xcrun", [
+                  "xcrun", "notarytool", "store-credentials", profile_name,
+                  "--apple-id", apple_id,
+                  "--team-id", team_id,
+                  "--keychain", keychain_path,
+                  "--no-validate",
+              ])
+
+          buf = bytearray()
+          sent = False
+          deadline = time.monotonic() + 30.0
+          timed_out = False
+          status = 0
+
+          try:
+              while True:
+                  remaining = deadline - time.monotonic()
+                  if remaining <= 0:
+                      timed_out = True
+                      break
+                  rlist, _, _ = select.select([master_fd], [], [], min(0.25, remaining))
+                  if rlist:
+                      try:
+                          chunk = os.read(master_fd, 4096)
+                      except OSError:
+                          break
+                      if not chunk:
+                          break
+                      buf.extend(chunk)
+                      if not sent and b"password" in bytes(buf).lower():
+                          os.write(master_fd, (app_password + "\n").encode("utf-8"))
+                          sent = True
+                  else:
+                      wpid, status = os.waitpid(pid, os.WNOHANG)
+                      if wpid == pid:
+                          pid = 0
+                          break
+          finally:
+              if timed_out and pid > 0:
+                  try:
+                      os.kill(pid, signal.SIGTERM)
+                  except OSError:
+                      pass
+              if pid > 0:
+                  _, status = os.waitpid(pid, 0)
+              os.close(master_fd)
+
+          rc = os.waitstatus_to_exitcode(status)
+          if timed_out or rc != 0:
+              safe_output = bytes(buf).decode("utf-8", "replace").replace(app_password, "***")
+              sys.stderr.write(f"Error: Failed to store notarytool keychain profile (rc={rc}, timeout={timed_out}).\n")
+              if safe_output.strip():
+                  sys.stderr.write(safe_output + "\n")
+              sys.exit(1)
+          PY
+            echo "Notarization credentials stored in temporary keychain profile '${NOTARY_PROFILE}'."
+          fi
+
+          echo "configured=true" >> "$GITHUB_OUTPUT"
+          echo "keychain_path=${KEYCHAIN_PATH}" >> "$GITHUB_OUTPUT"
+          echo "entitlements_path=${ENTITLEMENTS_FILE}" >> "$GITHUB_OUTPUT"
+          echo "provisioning_profile_path=${PROVISIONING_PROFILE_FILE}" >> "$GITHUB_OUTPUT"
+          echo "notary_profile=${NOTARY_PROFILE}" >> "$GITHUB_OUTPUT"
+          echo "notary_api_key_path=${NOTARY_API_KEY_FILE}" >> "$GITHUB_OUTPUT"
+          echo "Developer ID certificate imported into temporary keychain."
+
+      - name: Build TubeGuide.app bundle (Universal)
+        env:
+          DEVELOPER_ID_APPLICATION: ${{ steps.signing.outputs.configured == 'true' && secrets.DEVELOPER_ID_APPLICATION || '' }}
+          ENTITLEMENTS_PATH: ${{ steps.signing.outputs.entitlements_path }}
+          APP_PROVISIONING_PROFILE: ${{ steps.signing.outputs.provisioning_profile_path }}
+        run: |
+          ./Scripts/Release/build_app_bundle.sh \
+            --version "${{ steps.meta.outputs.version }}" \
+            --build-number "${{ github.run_number }}" \
+            --universal
+
+      - name: Package DMG, notarize (when configured), and render Homebrew Cask
+        env:
+          DEVELOPER_ID_APPLICATION: ${{ steps.signing.outputs.configured == 'true' && secrets.DEVELOPER_ID_APPLICATION || '' }}
+          NOTARYTOOL_KEYCHAIN_PROFILE: ${{ steps.signing.outputs.notary_profile }}
+          NOTARYTOOL_KEYCHAIN_PATH: ${{ steps.signing.outputs.keychain_path }}
+          NOTARYTOOL_API_KEY_PATH: ${{ steps.signing.outputs.notary_api_key_path }}
+          NOTARYTOOL_API_KEY_ID: ${{ steps.signing.outputs.configured == 'true' && secrets.NOTARYTOOL_API_KEY_ID || '' }}
+          NOTARYTOOL_API_ISSUER: ${{ steps.signing.outputs.configured == 'true' && secrets.NOTARYTOOL_API_ISSUER || '' }}
+        run: |
+          ./Scripts/Release/package_dmg.sh --version "${{ steps.meta.outputs.version }}"
+
+      - name: Upload workflow build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: TubeGuide-${{ steps.meta.outputs.version }}-macos
+          path: |
+            dist/TubeGuide-${{ steps.meta.outputs.version }}.dmg
+            dist/TubeGuide-${{ steps.meta.outputs.version }}.dmg.sha256
+            dist/tubeguide.rb
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag_name }}
+          name: TubeGuide ${{ steps.meta.outputs.tag_name }}
+          generate_release_notes: true
+          draft: ${{ github.event_name == 'workflow_dispatch' || steps.signing.outputs.configured != 'true' }}
+          files: |
+            dist/TubeGuide-${{ steps.meta.outputs.version }}.dmg
+            dist/TubeGuide-${{ steps.meta.outputs.version }}.dmg.sha256
+            dist/tubeguide.rb
+
+      - name: Clean up temporary signing keychain and credentials
+        if: always()
+        env:
+          KEYCHAIN_PATH: ${{ steps.signing.outputs.keychain_path }}
+          ENTITLEMENTS_PATH: ${{ steps.signing.outputs.entitlements_path }}
+          PROVISIONING_PROFILE_PATH: ${{ steps.signing.outputs.provisioning_profile_path }}
+          NOTARY_API_KEY_PATH: ${{ steps.signing.outputs.notary_api_key_path }}
+        run: |
+          if [[ -n "$KEYCHAIN_PATH" && -f "$KEYCHAIN_PATH" ]]; then
+            security delete-keychain "$KEYCHAIN_PATH" || true
+          fi
+          if [[ -n "$ENTITLEMENTS_PATH" && -f "$ENTITLEMENTS_PATH" ]]; then
+            rm -f "$ENTITLEMENTS_PATH"
+          fi
+          if [[ -n "$PROVISIONING_PROFILE_PATH" && -f "$PROVISIONING_PROFILE_PATH" ]]; then
+            rm -f "$PROVISIONING_PROFILE_PATH"
+          fi
+          if [[ -n "$NOTARY_API_KEY_PATH" && -f "$NOTARY_API_KEY_PATH" ]]; then
+            rm -f "$NOTARY_API_KEY_PATH"
+          fi
+          rm -f "$RUNNER_TEMP/developer_id.p12"

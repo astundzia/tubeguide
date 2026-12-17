@@ -1,0 +1,196 @@
+name: TubeGuide
+options:
+  bundleIdPrefix: com.astundzia
+  deploymentTarget:
+    macOS: "14.0"
+    tvOS: "17.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+  defaultConfig: Debug
+
+packages:
+  TubeGuide:
+    path: .
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    CODE_SIGN_STYLE: Automatic
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+
+targets:
+  TubeGuideMac:
+    type: application
+    platform: macOS
+    deploymentTarget: "14.0"
+    sources:
+      - path: Apps/TubeGuideMac/Sources/App
+      - path: Resources/Assets.xcassets
+    info:
+      path: .xcodegen/TubeGuideMac-Info.plist
+      properties:
+        CFBundleDisplayName: TubeGuide
+        CFBundleName: TubeGuide
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSApplicationCategoryType: public.app-category.entertainment
+        LSMinimumSystemVersion: $(MACOSX_DEPLOYMENT_TARGET)
+        NSHighResolutionCapable: true
+        NSPrincipalClass: NSApplication
+        NSRequiresAquaSystemAppearance: false
+        NSDocumentsFolderUsageDescription: TubeGuide optionally accesses your iCloud Drive folder to sync your channels, themes, and watch history across Macs.
+        CFBundleURLTypes:
+          - CFBundleTypeRole: Viewer
+            CFBundleURLName: com.astundzia.tubeguide
+            CFBundleURLSchemes:
+              - tubeguide
+    entitlements:
+      path: .xcodegen/TubeGuideMac.entitlements
+      properties:
+        com.apple.security.app-sandbox: false
+        com.apple.security.network.client: true
+        com.apple.security.network.server: true
+        com.apple.security.application-groups:
+          - group.com.astundzia.tubeguide
+        com.apple.developer.icloud-services:
+          - CloudKit
+        com.apple.developer.icloud-container-identifiers:
+          - iCloud.com.astundzia.tubeguide
+        com.apple.developer.ubiquity-kvstore-identifier: $(TeamIdentifierPrefix)$(CFBundleIdentifier)
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.astundzia.tubeguide
+        PRODUCT_NAME: TubeGuide
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        LD_RUNPATH_SEARCH_PATHS:
+          - $(inherited)
+          - "@executable_path/../Frameworks"
+    dependencies:
+      - package: TubeGuide
+        product: TubeGuideDomain
+      - package: TubeGuide
+        product: TubeGuidePersistence
+      - package: TubeGuide
+        product: TubeGuideSponsorBlock
+      - package: TubeGuide
+        product: TubeGuideAuth
+      - package: TubeGuide
+        product: TubeGuideIngestionRSS
+      - package: TubeGuide
+        product: TubeGuideAudioDSP
+      - package: TubeGuide
+        product: TubeGuideIngestionAPI
+      - package: TubeGuide
+        product: TubeGuideScheduler
+      - package: TubeGuide
+        product: TubeGuideCloudSync
+      - package: TubeGuide
+        product: TubeGuideTelemetry
+      - package: TubeGuide
+        product: TubeGuideSharedUI
+      - package: TubeGuide
+        product: TubeGuideMacWebPlayer
+      - package: TubeGuide
+        product: TubeGuideMacHistorySync
+      - package: TubeGuide
+        product: TubeGuideMacGuideGrid
+      - package: TubeGuide
+        product: TubeGuideMacHoverHUD
+      - package: TubeGuide
+        product: TubeGuideMacThemesSettings
+
+  TubeGuideTV:
+    type: application
+    platform: tvOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Apps/TubeGuideTV/Sources/App
+      - path: Apps/TubeGuideTV/Sources/GuideAndOSD
+      - path: Apps/TubeGuideTV/Sources/SettingsAndAuth
+      - path: Resources/TVAssets.xcassets
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.astundzia.tubeguide.tv
+        PRODUCT_NAME: TubeGuide
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        INFOPLIST_FILE: Apps/TubeGuideTV/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Apps/TubeGuideTV/TubeGuideTV.entitlements
+        TARGETED_DEVICE_FAMILY: "3"
+        LD_RUNPATH_SEARCH_PATHS:
+          - $(inherited)
+          - "@executable_path/Frameworks"
+    dependencies:
+      - package: TubeGuide
+        product: TubeGuideDomain
+      - package: TubeGuide
+        product: TubeGuidePersistence
+      - package: TubeGuide
+        product: TubeGuideSponsorBlock
+      - package: TubeGuide
+        product: TubeGuideAuth
+      - package: TubeGuide
+        product: TubeGuideIngestionRSS
+      - package: TubeGuide
+        product: TubeGuideAudioDSP
+      - package: TubeGuide
+        product: TubeGuideInnerTube
+      - package: TubeGuide
+        product: TubeGuideScheduler
+      - package: TubeGuide
+        product: TubeGuideCloudSync
+      - package: TubeGuide
+        product: TubeGuideTelemetry
+      - package: TubeGuide
+        product: TubeGuideSharedUI
+      - package: TubeGuide
+        product: TubeGuideTVPlayerEngine
+      - package: TubeGuide
+        product: TubeGuideTVLogic
+      - target: TubeGuideTVTopShelf
+        embed: true
+
+  TubeGuideTVTopShelf:
+    type: app-extension
+    platform: tvOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Apps/TubeGuideTVTopShelf
+        excludes:
+          - Info.plist
+          - TubeGuideTVTopShelf.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.astundzia.tubeguide.tv.topshelf
+        PRODUCT_NAME: TubeGuideTVTopShelf
+        INFOPLIST_FILE: Apps/TubeGuideTVTopShelf/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Apps/TubeGuideTVTopShelf/TubeGuideTVTopShelf.entitlements
+        TARGETED_DEVICE_FAMILY: "3"
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+        LD_RUNPATH_SEARCH_PATHS:
+          - $(inherited)
+          - "@executable_path/Frameworks"
+          - "@executable_path/../../Frameworks"
+    dependencies:
+      - package: TubeGuide
+        product: TubeGuideDomain
+      - package: TubeGuide
+        product: TubeGuideTVLogic
+      - sdk: TVServices.framework
+
+schemes:
+  TubeGuideMac:
+    build:
+      targets:
+        TubeGuideMac: all
+    run:
+      config: Debug
+  TubeGuideTV:
+    build:
+      targets:
+        TubeGuideTV: all
+        TubeGuideTVTopShelf: all
+    run:
+      config: Debug

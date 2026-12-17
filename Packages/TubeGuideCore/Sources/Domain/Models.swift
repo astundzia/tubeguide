@@ -1,0 +1,1108 @@
+import Foundation
+
+// MARK: - Core Entities (Section 4 SQLite Schema)
+
+public struct Channel: Sendable, Codable, Equatable, Hashable, Identifiable {
+    public var id: String { channelId }
+    public var channelId: String
+    public var title: String
+    public var handle: String?
+    public var thumbnailURL: String?
+    public var isSubscribed: Bool
+    public var isBlocked: Bool
+    public var medianViews: Int
+    public var rssETag: String?
+    public var rssLastModified: String?
+    public var lastPolledAt: Int?
+
+    public init(
+        channelId: String,
+        title: String,
+        handle: String? = nil,
+        thumbnailURL: String? = nil,
+        isSubscribed: Bool = false,
+        isBlocked: Bool = false,
+        medianViews: Int = 0,
+        rssETag: String? = nil,
+        rssLastModified: String? = nil,
+        lastPolledAt: Int? = nil
+    ) {
+        self.channelId = channelId
+        self.title = title
+        self.handle = handle
+        self.thumbnailURL = thumbnailURL
+        self.isSubscribed = isSubscribed
+        self.isBlocked = isBlocked
+        self.medianViews = medianViews
+        self.rssETag = rssETag
+        self.rssLastModified = rssLastModified
+        self.lastPolledAt = lastPolledAt
+    }
+}
+
+public struct Theme: Sendable, Codable, Equatable, Hashable, Identifiable {
+    public var id: String { themeId }
+    public var themeId: String
+    public var channelNumber: Int
+    public var name: String
+    public var colorHex: String
+    public var iconName: String
+    public var isActive: Bool
+    public var minDurationSec: Int
+    public var maxDurationSec: Int
+    public var allowShorts: Bool
+    public var discoveryQueries: [String]
+    public var sortOrder: Int
+
+    public init(
+        themeId: String = UUID().uuidString,
+        channelNumber: Int,
+        name: String,
+        colorHex: String = "#3B82F6",
+        iconName: String = "tv",
+        isActive: Bool = true,
+        minDurationSec: Int = 180,
+        maxDurationSec: Int = 7200,
+        allowShorts: Bool = false,
+        discoveryQueries: [String] = [],
+        sortOrder: Int = 0
+    ) {
+        self.themeId = themeId
+        self.channelNumber = channelNumber
+        self.name = name
+        self.colorHex = colorHex
+        self.iconName = iconName
+        self.isActive = isActive
+        self.minDurationSec = minDurationSec
+        self.maxDurationSec = maxDurationSec
+        self.allowShorts = allowShorts
+        self.discoveryQueries = discoveryQueries
+        self.sortOrder = sortOrder
+    }
+
+    public var formattedChannelNumber: String {
+        String(format: "CH %02d", channelNumber)
+    }
+}
+
+public struct ThemeChannel: Sendable, Codable, Equatable, Hashable {
+    public var themeId: String
+    public var channelId: String
+
+    public init(themeId: String, channelId: String) {
+        self.themeId = themeId
+        self.channelId = channelId
+    }
+}
+
+public struct ThemeExcludedChannel: Sendable, Codable, Equatable, Hashable {
+    public var themeId: String
+    public var channelId: String
+    public var excludedAt: Int
+
+    public init(themeId: String, channelId: String, excludedAt: Int) {
+        self.themeId = themeId
+        self.channelId = channelId
+        self.excludedAt = excludedAt
+    }
+}
+
+public struct ThemeKeywordRule: Sendable, Codable, Equatable, Hashable, Identifiable {
+    public enum RuleType: String, Sendable, Codable, CaseIterable {
+        case include
+        case exclude
+    }
+
+    public var id: Int64 { ruleId ?? -1 }
+    public var ruleId: Int64?
+    public var themeId: String
+    public var ruleType: RuleType
+    public var pattern: String
+
+    public init(
+        ruleId: Int64? = nil,
+        themeId: String,
+        ruleType: RuleType,
+        pattern: String
+    ) {
+        self.ruleId = ruleId
+        self.themeId = themeId
+        self.ruleType = ruleType
+        self.pattern = pattern
+    }
+}
+
+public struct Video: Sendable, Codable, Equatable, Hashable, Identifiable {
+    public var id: String { videoId }
+    public var videoId: String
+    public var channelId: String
+    public var title: String
+    public var description: String?
+    public var publishedAt: Int
+    public var rawDurationSec: Int
+    public var effectiveDurationSec: Int
+    public var viewCount: Int
+    public var likeCount: Int
+    public var thumbnailURL: String?
+    public var tags: [String]
+    public var categoryId: String?
+    public var isShort: Bool
+    public var isLiveOrUpcoming: Bool
+    public var isUnavailable: Bool
+    public var isDismissed: Bool
+    public var discoveryThemeId: String?
+    public var fetchedAt: Int
+
+    public init(
+        videoId: String,
+        channelId: String,
+        title: String,
+        description: String? = nil,
+        publishedAt: Int,
+        rawDurationSec: Int,
+        effectiveDurationSec: Int? = nil,
+        viewCount: Int = 0,
+        likeCount: Int = 0,
+        thumbnailURL: String? = nil,
+        tags: [String] = [],
+        categoryId: String? = nil,
+        isShort: Bool = false,
+        isLiveOrUpcoming: Bool = false,
+        isUnavailable: Bool = false,
+        isDismissed: Bool = false,
+        discoveryThemeId: String? = nil,
+        fetchedAt: Int
+    ) {
+        self.videoId = videoId
+        self.channelId = channelId
+        self.title = title
+        self.description = description
+        self.publishedAt = publishedAt
+        self.rawDurationSec = rawDurationSec
+        self.effectiveDurationSec = effectiveDurationSec ?? rawDurationSec
+        self.viewCount = viewCount
+        self.likeCount = likeCount
+        self.thumbnailURL = thumbnailURL
+        self.tags = tags
+        self.categoryId = categoryId
+        self.isShort = isShort
+        self.isLiveOrUpcoming = isLiveOrUpcoming
+        self.isUnavailable = isUnavailable
+        self.isDismissed = isDismissed
+        self.discoveryThemeId = discoveryThemeId
+        self.fetchedAt = fetchedAt
+    }
+}
+
+// MARK: - SponsorBlock
+
+public enum SponsorCategory: String, Sendable, Codable, CaseIterable, Hashable {
+    case sponsor
+    case selfpromo
+    case interaction
+    case intro
+    case outro
+    case preview
+    case musicOfftopic = "music_offtopic"
+    case filler
+
+    public var displayName: String {
+        switch self {
+        case .sponsor: return "Sponsor"
+        case .selfpromo: return "Self-Promo"
+        case .interaction: return "Interaction"
+        case .intro: return "Intro / Intermission"
+        case .outro: return "Endcards / Outro"
+        case .preview: return "Preview / Recap"
+        case .musicOfftopic: return "Non-Music Section"
+        case .filler: return "Filler Tangent"
+        }
+    }
+
+    public var colorHex: String {
+        switch self {
+        case .sponsor: return "#2ECC71"
+        case .selfpromo: return "#F1C40F"
+        case .intro, .preview: return "#00CEC9"
+        case .outro: return "#9B59B6"
+        case .interaction: return "#E84393"
+        case .musicOfftopic: return "#E67E22"
+        case .filler: return "#74B9FF"
+        }
+    }
+}
+
+public enum SponsorActionType: String, Sendable, Codable, CaseIterable, Hashable {
+    case skip
+    case mute
+    case full
+    case poi
+}
+
+public enum SponsorCategoryBehavior: String, Sendable, Codable, CaseIterable, Hashable {
+    case autoSkip = "auto_skip"
+    case promptToSkip = "prompt_to_skip"
+    case seekbarOnly = "seekbar_only"
+    case off
+
+    public var displayName: String {
+        switch self {
+        case .autoSkip: return "Auto-Skip"
+        case .promptToSkip: return "Prompt to Skip"
+        case .seekbarOnly: return "Seekbar Only"
+        case .off: return "Off"
+        }
+    }
+}
+
+public struct SponsorSegment: Sendable, Codable, Equatable, Hashable, Identifiable {
+    public var id: String { segmentUUID }
+    public var segmentUUID: String
+    public var videoId: String
+    public var category: SponsorCategory
+    public var actionType: SponsorActionType
+    public var startSec: Double
+    public var endSec: Double
+    public var votes: Int
+
+    public init(
+        segmentUUID: String,
+        videoId: String,
+        category: SponsorCategory,
+        actionType: SponsorActionType = .skip,
+        startSec: Double,
+        endSec: Double,
+        votes: Int = 0
+    ) {
+        self.segmentUUID = segmentUUID
+        self.videoId = videoId
+        self.category = category
+        self.actionType = actionType
+        self.startSec = startSec
+        self.endSec = endSec
+        self.votes = votes
+    }
+
+    public var durationSec: Double {
+        max(0, endSec - startSec)
+    }
+}
+
+public struct TimeIntervalRange: Sendable, Codable, Equatable, Hashable {
+    public var start: Double
+    public var end: Double
+
+    public init(start: Double, end: Double) {
+        self.start = start
+        self.end = end
+    }
+
+    public var duration: Double {
+        max(0, end - start)
+    }
+}
+
+public struct SponsorBlockStat: Sendable, Codable, Equatable, Hashable, Identifiable {
+    public var id: Int64 { statId ?? -1 }
+    public var statId: Int64?
+    public var videoId: String
+    public var segmentUUID: String
+    public var category: SponsorCategory
+    public var savedSec: Double
+    public var skippedAt: Int
+
+    public init(
+        statId: Int64? = nil,
+        videoId: String,
+        segmentUUID: String,
+        category: SponsorCategory,
+        savedSec: Double,
+        skippedAt: Int
+    ) {
+        self.statId = statId
+        self.videoId = videoId
+        self.segmentUUID = segmentUUID
+        self.category = category
+        self.savedSec = savedSec
+        self.skippedAt = skippedAt
+    }
+}
+
+public struct SponsorSkipEvent: Sendable, Codable, Equatable, Identifiable {
+    public var id: String { "\(segmentUUID)-\(skippedAt)" }
+    public var videoId: String
+    public var segmentUUID: String
+    public var category: SponsorCategory
+    public var startSec: Double
+    public var endSec: Double
+    public var savedSec: Double
+    public var skippedAt: Int
+
+    public init(
+        videoId: String,
+        segmentUUID: String,
+        category: SponsorCategory,
+        startSec: Double,
+        endSec: Double,
+        savedSec: Double,
+        skippedAt: Int
+    ) {
+        self.videoId = videoId
+        self.segmentUUID = segmentUUID
+        self.category = category
+        self.startSec = startSec
+        self.endSec = endSec
+        self.savedSec = savedSec
+        self.skippedAt = skippedAt
+    }
+}
+
+// MARK: - Watch History & EPG Schedule
+
+public enum WatchHistorySource: String, Sendable, Codable, CaseIterable, Hashable {
+    case local
+    case ytHistorySync = "yt_history_sync"
+    case takeout
+    case manual
+    case tvos
+}
+
+public struct WatchHistoryEntry: Sendable, Codable, Equatable, Hashable, Identifiable {
+    public var id: String { videoId }
+    public var videoId: String
+    public var watchedAt: Int
+    public var progressSec: Int
+    public var percentWatched: Int
+    public var allowReplay: Bool
+    public var source: WatchHistorySource
+
+    public init(
+        videoId: String,
+        watchedAt: Int,
+        progressSec: Int = 0,
+        percentWatched: Int = 100,
+        allowReplay: Bool = false,
+        source: WatchHistorySource
+    ) {
+        self.videoId = videoId
+        self.watchedAt = watchedAt
+        self.progressSec = progressSec
+        self.percentWatched = percentWatched
+        self.allowReplay = allowReplay
+        self.source = source
+    }
+
+    /// Canonical single-source-of-truth watched-video eligibility rule used across `CandidateFilter`,
+    /// `EPGScheduler`, `GuideSnapshotCoordinator`, and `GuideViewModel`.
+    public func isConsideredWatched(
+        watchedThresholdPct: Int,
+        minSeconds: Int = ConfigConstants.watchedMinSeconds
+    ) -> Bool {
+        guard !allowReplay else { return false }
+        switch source {
+        case .takeout, .manual:
+            return true
+        case .ytHistorySync:
+            let ytSyncFloor = min(10, watchedThresholdPct)
+            return percentWatched >= ytSyncFloor
+        case .local, .tvos:
+            return percentWatched >= watchedThresholdPct || progressSec >= minSeconds
+        }
+    }
+
+    /// Convenience overload reading threshold from `CurationSettings`.
+    public func isConsideredWatched(settings: CurationSettings) -> Bool {
+        isConsideredWatched(
+            watchedThresholdPct: settings.watchedThresholdPct,
+            minSeconds: ConfigConstants.watchedMinSeconds
+        )
+    }
+}
+
+public struct EPGSlot: Sendable, Codable, Equatable, Hashable, Identifiable {
+    public var id: Int64 { slotId ?? Int64(startTime) }
+    public var slotId: Int64?
+    public var themeId: String
+    public var videoId: String
+    public var startTime: Int
+    public var endTime: Int
+    public var curationScore: Double
+
+    public init(
+        slotId: Int64? = nil,
+        themeId: String,
+        videoId: String,
+        startTime: Int,
+        endTime: Int,
+        curationScore: Double
+    ) {
+        self.slotId = slotId
+        self.themeId = themeId
+        self.videoId = videoId
+        self.startTime = startTime
+        self.endTime = endTime
+        self.curationScore = curationScore
+    }
+
+    public var durationSec: Int {
+        max(0, endTime - startTime)
+    }
+
+    public func isAiring(at timestamp: Int) -> Bool {
+        startTime <= timestamp && timestamp < endTime
+    }
+}
+
+public struct EnrichedEPGSlot: Sendable, Codable, Equatable, Hashable, Identifiable {
+    public var id: String { "\(slot.themeId)-\(slot.startTime)-\(slot.videoId)" }
+    public var slot: EPGSlot
+    public var video: Video
+    public var channel: Channel
+    public var segments: [SponsorSegment]
+
+    public init(
+        slot: EPGSlot,
+        video: Video,
+        channel: Channel,
+        segments: [SponsorSegment] = []
+    ) {
+        self.slot = slot
+        self.video = video
+        self.channel = channel
+        self.segments = segments
+    }
+}
+
+// MARK: - Settings & Curation Preferences
+
+public enum RecencyWindow: String, Sendable, Codable, CaseIterable, Hashable {
+    case pastWeek = "7d"
+    case pastMonth = "30d"
+    case past6Months = "180d"
+    case pastYear = "365d"
+    case allTime = "all_time"
+
+    public var displayName: String {
+        switch self {
+        case .pastWeek: return "Past Week"
+        case .pastMonth: return "Past Month"
+        case .past6Months: return "Past 6 Months"
+        case .pastYear: return "Past Year"
+        case .allTime: return "Anytime Classic"
+        }
+    }
+
+    public var durationSeconds: Int? {
+        switch self {
+        case .pastWeek: return 7 * 86_400
+        case .pastMonth: return 30 * 86_400
+        case .past6Months: return 180 * 86_400
+        case .pastYear: return 365 * 86_400
+        case .allTime: return nil
+        }
+    }
+
+    /// Half-life tau in days equals half of the active recency window (default 365 days for all_time).
+    public var halfLifeDays: Double {
+        switch self {
+        case .pastWeek: return 3.5
+        case .pastMonth: return 15.0
+        case .past6Months: return 90.0
+        case .pastYear: return 182.5
+        case .allTime: return 365.0
+        }
+    }
+
+    public var nextWiderTier: RecencyWindow? {
+        switch self {
+        case .pastWeek: return .pastMonth
+        case .pastMonth: return .past6Months
+        case .past6Months: return .pastYear
+        case .pastYear: return .allTime
+        case .allTime: return nil
+        }
+    }
+}
+
+public enum ViewPriorityLevel: Int, Sendable, Codable, CaseIterable, Hashable {
+    case off = 0
+    case low = 1
+    case medium = 2
+    case high = 3
+    case maximum = 4
+
+    public var weight: Double {
+        Double(rawValue) * 0.5
+    }
+
+    public var displayName: String {
+        switch self {
+        case .off: return "Off"
+        case .low: return "Low Priority"
+        case .medium: return "Balanced"
+        case .high: return "High Priority"
+        case .maximum: return "Maximum Priority"
+        }
+    }
+}
+
+public enum AudioNormalizationMode: String, Sendable, Codable, CaseIterable, Hashable {
+    case off
+    case standardBroadcast = "standard_broadcast"
+    case lateNightBoost = "late_night_boost"
+    case attenuateOnly = "attenuate_only"
+
+    public var targetLUFS: Double {
+        switch self {
+        case .off: return -16.0
+        case .standardBroadcast, .attenuateOnly: return ConfigConstants.audioNormTargetLUFS
+        case .lateNightBoost: return ConfigConstants.audioNormNightTargetLUFS
+        }
+    }
+
+    public var displayName: String {
+        switch self {
+        case .off: return "Off"
+        case .standardBroadcast: return "Standard Broadcast (-16 LUFS)"
+        case .lateNightBoost: return "Late Night Boost (-14 LUFS)"
+        case .attenuateOnly: return "Attenuate Only (Preserve Dynamics)"
+        }
+    }
+
+    public var shortBadge: String {
+        switch self {
+        case .off: return "Off"
+        case .standardBroadcast: return "Norm ON"
+        case .lateNightBoost: return "Night"
+        case .attenuateOnly: return "Atten"
+        }
+    }
+
+    /// Quick cycle for `Shift + A` and Hover HUD toggle (`-16 LUFS` -> `Night` -> `Off`).
+    public var nextQuickToggle: AudioNormalizationMode {
+        switch self {
+        case .standardBroadcast: return .lateNightBoost
+        case .lateNightBoost: return .off
+        case .off, .attenuateOnly: return .standardBroadcast
+        }
+    }
+}
+
+public enum VideoQualityPreference: String, Sendable, Codable, CaseIterable, Hashable {
+    case hd1080Premium = "hd1080_premium"
+    case hd1440 = "hd1440"
+    case hd2160 = "hd2160"
+
+    public var youtubeQualityToken: String {
+        switch self {
+        case .hd1080Premium: return "hd1080"
+        case .hd1440: return "hd1440"
+        case .hd2160: return "hd2160"
+        }
+    }
+
+    public var prefersEnhancedBitrate: Bool {
+        self == .hd1080Premium
+    }
+
+    public var displayName: String {
+        switch self {
+        case .hd1080Premium: return "1080p Enhanced Bitrate (YouTube Premium)"
+        case .hd1440: return "1440p QHD"
+        case .hd2160: return "2160p 4K"
+        }
+    }
+}
+
+public enum ChannelTuningMode: String, Sendable, Codable, CaseIterable, Hashable {
+    case startFromBeginning = "start_from_zero"
+    case syncToLiveClock = "sync_to_live_clock"
+
+    public var displayName: String {
+        switch self {
+        case .startFromBeginning: return "Start from 0:00"
+        case .syncToLiveClock: return "Sync to Live Guide Clock"
+        }
+    }
+}
+
+public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
+    public var doNotReplayWatched: Bool
+    public var watchedThresholdPct: Int
+    public var viewPriority: ViewPriorityLevel
+    public var preferSubscribedRatio: Double
+    public var dynamicCreatorVariety: Bool
+    public var recencyWindow: RecencyWindow
+    public var defaultQuality: VideoQualityPreference
+    public var audioNormalizationMode: AudioNormalizationMode
+    public var perThemeAudioOverrides: [String: AudioNormalizationMode]
+    public var launchFullScreenOnSelect: Bool
+    public var continuousPlay: Bool
+    public var channelTuningMode: ChannelTuningMode
+    public var sponsorBlockEnabled: Bool
+    public var sponsorBlockCategoryRules: [SponsorCategory: SponsorCategoryBehavior]
+    public var rssPollIntervalSec: Int
+    public var epgZoomPointsPerMinute: Double
+    public var launchAtLogin: Bool
+    public var cloudKitSyncEnabled: Bool
+    public var syncAuthSessionsViaICloud: Bool
+
+    public static let defaultSponsorBlockRules: [SponsorCategory: SponsorCategoryBehavior] = [
+        .sponsor: .autoSkip,
+        .selfpromo: .autoSkip,
+        .interaction: .seekbarOnly,
+        .intro: .autoSkip,
+        .outro: .autoSkip,
+        .preview: .seekbarOnly,
+        .musicOfftopic: .promptToSkip,
+        .filler: .seekbarOnly
+    ]
+
+    public init(
+        doNotReplayWatched: Bool = true,
+        watchedThresholdPct: Int = ConfigConstants.watchedProgressThresholdPct,
+        viewPriority: ViewPriorityLevel = .high,
+        preferSubscribedRatio: Double = 0.80,
+        dynamicCreatorVariety: Bool = true,
+        recencyWindow: RecencyWindow = .past6Months,
+        defaultQuality: VideoQualityPreference = .hd1080Premium,
+        audioNormalizationMode: AudioNormalizationMode = .standardBroadcast,
+        perThemeAudioOverrides: [String: AudioNormalizationMode] = [:],
+        launchFullScreenOnSelect: Bool = false,
+        continuousPlay: Bool = true,
+        channelTuningMode: ChannelTuningMode = .syncToLiveClock,
+        sponsorBlockEnabled: Bool = true,
+        sponsorBlockCategoryRules: [SponsorCategory: SponsorCategoryBehavior] = CurationSettings.defaultSponsorBlockRules,
+        rssPollIntervalSec: Int = ConfigConstants.rssPollIntervalSec,
+        epgZoomPointsPerMinute: Double = ConfigConstants.defaultEPGZoomPointsPerMinute,
+        launchAtLogin: Bool = false,
+        cloudKitSyncEnabled: Bool = true,
+        syncAuthSessionsViaICloud: Bool = true
+    ) {
+        self.doNotReplayWatched = doNotReplayWatched
+        self.watchedThresholdPct = watchedThresholdPct
+        self.viewPriority = viewPriority
+        self.preferSubscribedRatio = min(1.0, max(0.0, preferSubscribedRatio))
+        self.dynamicCreatorVariety = dynamicCreatorVariety
+        self.recencyWindow = recencyWindow
+        self.defaultQuality = defaultQuality
+        self.audioNormalizationMode = audioNormalizationMode
+        self.perThemeAudioOverrides = perThemeAudioOverrides
+        self.launchFullScreenOnSelect = launchFullScreenOnSelect
+        self.continuousPlay = continuousPlay
+        self.channelTuningMode = channelTuningMode
+        self.sponsorBlockEnabled = sponsorBlockEnabled
+        self.sponsorBlockCategoryRules = sponsorBlockCategoryRules
+        self.rssPollIntervalSec = rssPollIntervalSec
+        self.epgZoomPointsPerMinute = epgZoomPointsPerMinute
+        self.launchAtLogin = launchAtLogin
+        self.cloudKitSyncEnabled = cloudKitSyncEnabled
+        self.syncAuthSessionsViaICloud = syncAuthSessionsViaICloud
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case doNotReplayWatched
+        case watchedThresholdPct
+        case viewPriority
+        case preferSubscribedRatio
+        case dynamicCreatorVariety
+        case recencyWindow
+        case defaultQuality
+        case audioNormalizationMode
+        case perThemeAudioOverrides
+        case launchFullScreenOnSelect
+        case continuousPlay
+        case channelTuningMode
+        case sponsorBlockEnabled
+        case sponsorBlockCategoryRules
+        case rssPollIntervalSec
+        case epgZoomPointsPerMinute
+        case launchAtLogin
+        case cloudKitSyncEnabled
+        case syncAuthSessionsViaICloud
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let defaults = CurationSettings()
+        self.doNotReplayWatched = try container.decodeIfPresent(Bool.self, forKey: .doNotReplayWatched) ?? defaults.doNotReplayWatched
+        self.watchedThresholdPct = try container.decodeIfPresent(Int.self, forKey: .watchedThresholdPct) ?? defaults.watchedThresholdPct
+        self.viewPriority = try container.decodeIfPresent(ViewPriorityLevel.self, forKey: .viewPriority) ?? defaults.viewPriority
+        let ratio = try container.decodeIfPresent(Double.self, forKey: .preferSubscribedRatio) ?? defaults.preferSubscribedRatio
+        self.preferSubscribedRatio = min(1.0, max(0.0, ratio))
+        self.dynamicCreatorVariety = try container.decodeIfPresent(Bool.self, forKey: .dynamicCreatorVariety) ?? defaults.dynamicCreatorVariety
+        self.recencyWindow = try container.decodeIfPresent(RecencyWindow.self, forKey: .recencyWindow) ?? defaults.recencyWindow
+        self.defaultQuality = try container.decodeIfPresent(VideoQualityPreference.self, forKey: .defaultQuality) ?? defaults.defaultQuality
+        self.audioNormalizationMode = try container.decodeIfPresent(AudioNormalizationMode.self, forKey: .audioNormalizationMode) ?? defaults.audioNormalizationMode
+        self.perThemeAudioOverrides = try container.decodeIfPresent([String: AudioNormalizationMode].self, forKey: .perThemeAudioOverrides) ?? defaults.perThemeAudioOverrides
+        self.launchFullScreenOnSelect = try container.decodeIfPresent(Bool.self, forKey: .launchFullScreenOnSelect) ?? defaults.launchFullScreenOnSelect
+        self.continuousPlay = try container.decodeIfPresent(Bool.self, forKey: .continuousPlay) ?? defaults.continuousPlay
+        self.channelTuningMode = try container.decodeIfPresent(ChannelTuningMode.self, forKey: .channelTuningMode) ?? defaults.channelTuningMode
+        self.sponsorBlockEnabled = try container.decodeIfPresent(Bool.self, forKey: .sponsorBlockEnabled) ?? defaults.sponsorBlockEnabled
+        self.sponsorBlockCategoryRules = try container.decodeIfPresent([SponsorCategory: SponsorCategoryBehavior].self, forKey: .sponsorBlockCategoryRules) ?? defaults.sponsorBlockCategoryRules
+        self.rssPollIntervalSec = try container.decodeIfPresent(Int.self, forKey: .rssPollIntervalSec) ?? defaults.rssPollIntervalSec
+        self.epgZoomPointsPerMinute = try container.decodeIfPresent(Double.self, forKey: .epgZoomPointsPerMinute) ?? defaults.epgZoomPointsPerMinute
+        self.launchAtLogin = try container.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? defaults.launchAtLogin
+        self.cloudKitSyncEnabled = try container.decodeIfPresent(Bool.self, forKey: .cloudKitSyncEnabled) ?? defaults.cloudKitSyncEnabled
+        self.syncAuthSessionsViaICloud = try container.decodeIfPresent(Bool.self, forKey: .syncAuthSessionsViaICloud) ?? defaults.syncAuthSessionsViaICloud
+    }
+
+    public func effectiveAudioMode(for themeId: String?) -> AudioNormalizationMode {
+        if let themeId, let override = perThemeAudioOverrides[themeId] {
+            return override
+        }
+        return audioNormalizationMode
+    }
+
+    public var autoSkipCategories: Set<SponsorCategory> {
+        guard sponsorBlockEnabled else { return [] }
+        return Set(sponsorBlockCategoryRules.compactMap { category, behavior in
+            behavior == .autoSkip ? category : nil
+        })
+    }
+
+    public var activeSponsorBlockCategories: [SponsorCategory] {
+        guard sponsorBlockEnabled else { return [] }
+        return SponsorCategory.allCases.filter { category in
+            (sponsorBlockCategoryRules[category] ?? .off) != .off
+        }
+    }
+}
+
+// MARK: - Operational Models (Auth, Quota, Ingestion, Playback, Sync, Undo)
+
+public struct OAuthTokenSet: Sendable, Codable, Equatable {
+    public var accessToken: String
+    public var refreshToken: String?
+    public var expiresAt: Int
+    public var tokenType: String
+    public var scope: String?
+    public var accountEmail: String?
+
+    public init(
+        accessToken: String,
+        refreshToken: String? = nil,
+        expiresAt: Int,
+        tokenType: String = "Bearer",
+        scope: String? = nil,
+        accountEmail: String? = nil
+    ) {
+        self.accessToken = accessToken
+        self.refreshToken = refreshToken
+        self.expiresAt = expiresAt
+        self.tokenType = tokenType
+        self.scope = scope
+        self.accountEmail = accountEmail
+    }
+
+    public func isExpired(at timestamp: Int, leewaySec: Int = 60) -> Bool {
+        timestamp + leewaySec >= expiresAt
+    }
+}
+
+/// Serializable HTTP cookie representation used for optional owner-only (`0600`) YouTube/Google
+/// media session sync across the user's own Macs via private iCloud Drive.
+public struct SyncedHTTPCookie: Sendable, Codable, Equatable, Hashable {
+    public var name: String
+    public var value: String
+    public var domain: String
+    public var path: String
+    public var expiresAt: Double?
+    public var isSecure: Bool
+    public var isHTTPOnly: Bool
+    public var sameSitePolicy: String?
+
+    public init(
+        name: String,
+        value: String,
+        domain: String,
+        path: String = "/",
+        expiresAt: Double? = nil,
+        isSecure: Bool = true,
+        isHTTPOnly: Bool = false,
+        sameSitePolicy: String? = nil
+    ) {
+        self.name = name
+        self.value = value
+        self.domain = domain
+        self.path = path
+        self.expiresAt = expiresAt
+        self.isSecure = isSecure
+        self.isHTTPOnly = isHTTPOnly
+        self.sameSitePolicy = sameSitePolicy
+    }
+
+    /// Strict domain allowlist ensuring only YouTube & Google session cookies are ever exported or imported.
+    public static func isAllowedYouTubeSessionDomain(_ domain: String) -> Bool {
+        let normalized = domain.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else { return false }
+        let stripped = normalized.hasPrefix(".") ? String(normalized.dropFirst()) : normalized
+        return stripped == "youtube.com"
+            || stripped.hasSuffix(".youtube.com")
+            || stripped == "google.com"
+            || stripped.hasSuffix(".google.com")
+    }
+
+    public func isExpired(at now: Date = Date()) -> Bool {
+        guard let expiresAt else { return false }
+        return expiresAt <= now.timeIntervalSince1970
+    }
+}
+
+public struct DailyQuotaStatus: Sendable, Codable, Equatable {
+    public var dateKey: String
+    public var totalUnitsUsed: Int
+    public var searchUnitsUsed: Int
+    public var maxDailyUnits: Int
+    public var maxDailySearchUnits: Int
+
+    public init(
+        dateKey: String,
+        totalUnitsUsed: Int = 0,
+        searchUnitsUsed: Int = 0,
+        maxDailyUnits: Int = ConfigConstants.maxDailyTotalQuotaUnits,
+        maxDailySearchUnits: Int = ConfigConstants.maxDailySearchQuotaUnits
+    ) {
+        self.dateKey = dateKey
+        self.totalUnitsUsed = totalUnitsUsed
+        self.searchUnitsUsed = searchUnitsUsed
+        self.maxDailyUnits = maxDailyUnits
+        self.maxDailySearchUnits = maxDailySearchUnits
+    }
+
+    public var remainingTotalUnits: Int {
+        max(0, maxDailyUnits - totalUnitsUsed)
+    }
+
+    public var remainingSearchUnits: Int {
+        max(0, maxDailySearchUnits - searchUnitsUsed)
+    }
+}
+
+public struct RSSVideoStub: Sendable, Codable, Equatable, Hashable {
+    public var videoId: String
+    public var channelId: String
+    public var title: String
+    public var publishedAt: Int
+    public var thumbnailURL: String?
+    public var description: String?
+
+    public init(
+        videoId: String,
+        channelId: String,
+        title: String,
+        publishedAt: Int,
+        thumbnailURL: String? = nil,
+        description: String? = nil
+    ) {
+        self.videoId = videoId
+        self.channelId = channelId
+        self.title = title
+        self.publishedAt = publishedAt
+        self.thumbnailURL = thumbnailURL
+        self.description = description
+    }
+}
+
+public struct RSSPollResult: Sendable, Equatable {
+    public enum Status: Sendable, Equatable {
+        case notModified
+        case updated(videos: [RSSVideoStub], etag: String?, lastModified: String?)
+        case failed(String)
+    }
+
+    public var channelId: String
+    public var status: Status
+    public var polledAt: Int
+
+    public init(channelId: String, status: Status, polledAt: Int) {
+        self.channelId = channelId
+        self.status = status
+        self.polledAt = polledAt
+    }
+}
+
+public struct PlayerTelemetry: Sendable, Codable, Equatable {
+    public var videoId: String
+    public var currentTimeSec: Double
+    public var durationSec: Double
+    public var isPlaying: Bool
+    public var isMuted: Bool
+    public var qualityLabel: String
+    public var loudnessGainDb: Double
+    public var estimatedLUFS: Double
+    public var isUnavailable: Bool
+
+    public init(
+        videoId: String = "",
+        currentTimeSec: Double = 0,
+        durationSec: Double = 0,
+        isPlaying: Bool = false,
+        isMuted: Bool = false,
+        qualityLabel: String = "",
+        loudnessGainDb: Double = 0,
+        estimatedLUFS: Double = ConfigConstants.audioNormTargetLUFS,
+        isUnavailable: Bool = false
+    ) {
+        self.videoId = videoId
+        self.currentTimeSec = currentTimeSec
+        self.durationSec = durationSec
+        self.isPlaying = isPlaying
+        self.isMuted = isMuted
+        self.qualityLabel = qualityLabel
+        self.loudnessGainDb = loudnessGainDb
+        self.estimatedLUFS = estimatedLUFS
+        self.isUnavailable = isUnavailable
+    }
+
+    public var percentWatched: Int {
+        guard durationSec > 0 else { return 0 }
+        return min(100, max(0, Int((currentTimeSec / durationSec) * 100.0)))
+    }
+}
+
+public enum VideoSkipScope: String, Sendable, Codable, Equatable, CaseIterable, Identifiable {
+    case once
+    case thirtyDays
+    case forever
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .once: return "Skip Video"
+        case .thirtyDays: return "Skip for 30 Days"
+        case .forever: return "Skip Forever"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .once: return "Skip this airing now and play the next video."
+        case .thirtyDays: return "Hide this video in TubeGuide for 30 days."
+        case .forever: return "Never schedule this video again in TubeGuide."
+        }
+    }
+}
+
+public struct CurationUndoAction: Sendable, Codable, Equatable, Identifiable {
+    public enum Kind: String, Sendable, Codable {
+        case skipVideo
+        case dismissVideo
+        case hideCreatorFromTheme
+        case blockChannelGlobally
+    }
+
+    public var id: UUID
+    public var kind: Kind
+    public var message: String
+    public var themeId: String?
+    public var channelId: String?
+    public var videoId: String?
+    public var previousSlotsSnapshot: [EPGSlot]
+    public var createdAt: Int
+    public var expiresAt: Int
+
+    public init(
+        id: UUID = UUID(),
+        kind: Kind,
+        message: String,
+        themeId: String? = nil,
+        channelId: String? = nil,
+        videoId: String? = nil,
+        previousSlotsSnapshot: [EPGSlot] = [],
+        createdAt: Int,
+        expiresAt: Int
+    ) {
+        self.id = id
+        self.kind = kind
+        self.message = message
+        self.themeId = themeId
+        self.channelId = channelId
+        self.videoId = videoId
+        self.previousSlotsSnapshot = previousSlotsSnapshot
+        self.createdAt = createdAt
+        self.expiresAt = expiresAt
+    }
+}
+
+public struct CloudSyncStatus: Sendable, Codable, Equatable {
+    public var isEnabled: Bool
+    public var accountAvailable: Bool
+    public var lastSyncedAt: Int?
+    public var pendingChangesCount: Int
+    public var lastError: String?
+
+    public init(
+        isEnabled: Bool = true,
+        accountAvailable: Bool = false,
+        lastSyncedAt: Int? = nil,
+        pendingChangesCount: Int = 0,
+        lastError: String? = nil
+    ) {
+        self.isEnabled = isEnabled
+        self.accountAvailable = accountAvailable
+        self.lastSyncedAt = lastSyncedAt
+        self.pendingChangesCount = pendingChangesCount
+        self.lastError = lastError
+    }
+}
+
+public struct TakeoutImportSummary: Sendable, Codable, Equatable {
+    public var totalEntries: Int
+    public var importedCount: Int
+    public var skippedDuplicates: Int
+    public var malformedCount: Int
+
+    public init(
+        totalEntries: Int = 0,
+        importedCount: Int = 0,
+        skippedDuplicates: Int = 0,
+        malformedCount: Int = 0
+    ) {
+        self.totalEntries = totalEntries
+        self.importedCount = importedCount
+        self.skippedDuplicates = skippedDuplicates
+        self.malformedCount = malformedCount
+    }
+}
+
+public struct DiscoveryCacheEntry: Sendable, Codable, Equatable {
+    public var queryKey: String
+    public var themeId: String
+    public var videoIds: [String]
+    public var cachedAt: Int
+
+    public init(queryKey: String, themeId: String, videoIds: [String], cachedAt: Int) {
+        self.queryKey = queryKey
+        self.themeId = themeId
+        self.videoIds = videoIds
+        self.cachedAt = cachedAt
+    }
+}
+
+public enum DomainError: Error, Sendable, Equatable, LocalizedError {
+    case persistenceError(String)
+    case notFound(String)
+    case invalidInput(String)
+    case authenticationRequired
+    case authenticationFailed(String)
+    case quotaExceeded(operation: String, remaining: Int)
+    case networkError(String)
+    case decodingError(String)
+    case syncError(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .persistenceError(let msg): return "Persistence error: \(msg)"
+        case .notFound(let msg): return "Not found: \(msg)"
+        case .invalidInput(let msg): return "Invalid input: \(msg)"
+        case .authenticationRequired: return "Google sign-in is required."
+        case .authenticationFailed(let msg): return "Authentication failed: \(msg)"
+        case .quotaExceeded(let op, let rem): return "YouTube API quota exceeded for \(op) (remaining: \(rem))."
+        case .networkError(let msg): return "Network error: \(msg)"
+        case .decodingError(let msg): return "Decoding error: \(msg)"
+        case .syncError(let msg): return "Cloud sync error: \(msg)"
+        }
+    }
+}
