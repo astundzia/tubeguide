@@ -982,64 +982,60 @@ public actor ICloudDriveSyncTransport: CloudSyncTransport, GuideSnapshotTranspor
     public func loadLatestAuthSession(now: Date = Date()) async -> CloudSyncedAuthSession? {
         guard await checkAccountAvailability() else { return nil }
         let sessions = (try? await readAllAuthSessions()) ?? []
+        return Self.mergeAuthSessions(sessions, now: now, fallbackDeviceId: deviceId)
+    }
+
+    /// Pure synchronous merge helper (kept outside the async frame for clarity and Swift 6.1 SIL stability).
+    private static func mergeAuthSessions(
+        _ sessions: [CloudSyncedAuthSession],
+        now: Date,
+        fallbackDeviceId: String
+    ) -> CloudSyncedAuthSession? {
         guard !sessions.isEmpty else { return nil }
 
-        struct BestOAuthCandidate {
-            let tokens: OAuthTokenSet
-            let updatedAt: Int
-            let deviceId: String
-        }
-        struct BestCookieCandidate {
-            let cookies: [SyncedHTTPCookie]
-            let updatedAt: Int
-            let deviceId: String
+        let validSessions = sessions.filter {
+            $0.schemaVersion >= 1 && $0.schemaVersion <= CloudSyncedAuthSession.currentSchemaVersion
         }
 
-        var bestOAuth: BestOAuthCandidate?
-        var bestCookies: BestCookieCandidate?
-
-        for session in sessions {
-            guard session.schemaVersion >= 1,
-                  session.schemaVersion <= CloudSyncedAuthSession.currentSchemaVersion else { continue }
-
-            if let tokens = session.oauthTokens, !tokens.accessToken.isEmpty {
-                let candidateHasRefresh = (tokens.refreshToken?.isEmpty == false)
-                if let current = bestOAuth {
-                    let currentHasRefresh = (current.tokens.refreshToken?.isEmpty == false)
-                    let preferCandidate = (candidateHasRefresh && !currentHasRefresh)
-                        || (candidateHasRefresh == currentHasRefresh && session.updatedAt > current.updatedAt)
-                        || (candidateHasRefresh == currentHasRefresh && session.updatedAt == current.updatedAt && session.sourceDeviceId > current.deviceId)
-                    if preferCandidate {
-                        bestOAuth = BestOAuthCandidate(tokens: tokens, updatedAt: session.updatedAt, deviceId: session.sourceDeviceId)
-                    }
-                } else {
-                    bestOAuth = BestOAuthCandidate(tokens: tokens, updatedAt: session.updatedAt, deviceId: session.sourceDeviceId)
-                }
+        let oauthCandidates: [(tokens: OAuthTokenSet, updatedAt: Int, deviceId: String)] = validSessions.compactMap { session in
+            guard let tokens = session.oauthTokens, !tokens.accessToken.isEmpty else { return nil }
+            return (tokens, session.updatedAt, session.sourceDeviceId)
+        }
+        let bestOAuth = oauthCandidates.max { lhs, rhs in
+            let lhsHasRefresh = (lhs.tokens.refreshToken?.isEmpty == false)
+            let rhsHasRefresh = (rhs.tokens.refreshToken?.isEmpty == false)
+            if lhsHasRefresh != rhsHasRefresh {
+                return !lhsHasRefresh && rhsHasRefresh
             }
+            if lhs.updatedAt != rhs.updatedAt {
+                return lhs.updatedAt < rhs.updatedAt
+            }
+            return lhs.deviceId < rhs.deviceId
+        }
 
+        let cookieCandidates: [(cookies: [SyncedHTTPCookie], updatedAt: Int, deviceId: String)] = validSessions.compactMap { session in
             let activeCookies = session.mediaCookies.filter {
                 SyncedHTTPCookie.isAllowedYouTubeSessionDomain($0.domain)
                     && !$0.name.isEmpty
                     && !$0.value.isEmpty
                     && !$0.isExpired(at: now)
             }
-            if !activeCookies.isEmpty {
-                if let current = bestCookies {
-                    if session.updatedAt > current.updatedAt
-                        || (session.updatedAt == current.updatedAt && activeCookies.count > current.cookies.count)
-                        || (session.updatedAt == current.updatedAt && activeCookies.count == current.cookies.count && session.sourceDeviceId > current.deviceId)
-                    {
-                        bestCookies = BestCookieCandidate(cookies: activeCookies, updatedAt: session.updatedAt, deviceId: session.sourceDeviceId)
-                    }
-                } else {
-                    bestCookies = BestCookieCandidate(cookies: activeCookies, updatedAt: session.updatedAt, deviceId: session.sourceDeviceId)
-                }
+            guard !activeCookies.isEmpty else { return nil }
+            return (activeCookies, session.updatedAt, session.sourceDeviceId)
+        }
+        let bestCookies = cookieCandidates.max { lhs, rhs in
+            if lhs.updatedAt != rhs.updatedAt {
+                return lhs.updatedAt < rhs.updatedAt
             }
+            if lhs.cookies.count != rhs.cookies.count {
+                return lhs.cookies.count < rhs.cookies.count
+            }
+            return lhs.deviceId < rhs.deviceId
         }
 
         guard bestOAuth != nil || bestCookies != nil else { return nil }
         let latestAt = max(bestOAuth?.updatedAt ?? 0, bestCookies?.updatedAt ?? 0)
-        let sourceDevice = bestCookies?.deviceId ?? bestOAuth?.deviceId ?? deviceId
+        let sourceDevice = bestCookies?.deviceId ?? bestOAuth?.deviceId ?? fallbackDeviceId
         return CloudSyncedAuthSession(
             schemaVersion: CloudSyncedAuthSession.currentSchemaVersion,
             sourceDeviceId: sourceDevice,
