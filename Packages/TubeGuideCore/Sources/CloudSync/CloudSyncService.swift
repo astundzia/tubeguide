@@ -20,6 +20,8 @@ public actor CloudSyncService: CloudSyncing {
     private let store: any DatabaseStore
     private let transport: any CloudSyncTransport
     private let clock: any ClockProviding
+    private let sortedJSONEncoder: JSONEncoder
+    private let jsonDecoder = JSONDecoder()
 
     private var lastErrorMessage: String?
 
@@ -31,6 +33,9 @@ public actor CloudSyncService: CloudSyncing {
         self.store = store
         self.transport = transport
         self.clock = clock
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        self.sortedJSONEncoder = encoder
     }
 
     // MARK: - CloudSyncing
@@ -163,10 +168,10 @@ public actor CloudSyncService: CloudSyncing {
     }
 
     public func syncNow() async throws -> CloudSyncStatus {
-        let isEnabled = try await isCloudKitSyncEnabled()
+        let currentSettings = try await store.fetchCurationSettings()
         let lastSyncedAt = try await loadLastSyncedAt()
 
-        guard isEnabled else {
+        guard currentSettings.cloudKitSyncEnabled else {
             return CloudSyncStatus(
                 isEnabled: false,
                 accountAvailable: false,
@@ -190,10 +195,9 @@ public actor CloudSyncService: CloudSyncing {
         }
 
         do {
-            let savedLastSync = try await loadLastSyncedAt()
             let savedToken = try await loadChangeToken()
             let (savedTimestamps, savedSnapshots) = try await loadSyncMetadata()
-            let isInitialSync = savedLastSync == nil
+            let isInitialSync = lastSyncedAt == nil
                 && savedToken == nil
                 && savedSnapshots.isEmpty
                 && savedTimestamps.isEmpty
@@ -201,10 +205,12 @@ public actor CloudSyncService: CloudSyncing {
             // Always pull before pushing so newer remote edits, tombstones, and existing cloud
             // state from other Macs are reconciled before emitting local deltas (prevents offline
             // edits or fresh 2nd-Mac starter-theme defaults from overwriting remote state).
-            // Reuse in-memory `(timestamps, snapshots)` across pull -> push so we never re-decode
-            // multi-megabyte watch-history snapshot JSON 4x per sync.
+            // Reuse in-memory `(timestamps, snapshots)`, `savedToken`, and `currentSettings`
+            // across pull -> push to avoid redundant SQLite/JSON reads.
             let afterPull = try await performPullPhase(
                 ignoreSavedToken: false,
+                preloadedChangeToken: savedToken,
+                preloadedLocalSettings: currentSettings,
                 preferRemote: false,
                 preferRemoteOverStarterDefaults: isInitialSync,
                 timestamps: savedTimestamps,
@@ -317,17 +323,27 @@ public actor CloudSyncService: CloudSyncing {
 
     private func performPullPhase(
         ignoreSavedToken: Bool = false,
+        preloadedChangeToken: Data?? = nil,
+        preloadedLocalSettings: CurationSettings? = nil,
         preferRemote: Bool = false,
         preferRemoteOverStarterDefaults: Bool = false,
         timestamps initialTimestamps: [String: Int],
         snapshots initialSnapshots: [String: CloudSyncRecordEnvelope]
     ) async throws -> (timestamps: [String: Int], snapshots: [String: CloudSyncRecordEnvelope]) {
-        let savedToken = ignoreSavedToken ? nil : (try await loadChangeToken())
+        let savedToken: Data?
+        if ignoreSavedToken {
+            savedToken = nil
+        } else if let preloadedChangeToken {
+            savedToken = preloadedChangeToken
+        } else {
+            savedToken = try await loadChangeToken()
+        }
         let (rawRemoteRecords, nextToken) = try await transport.pullRecords(sinceToken: savedToken)
         let remoteRecords = rawRemoteRecords.filter(\.isSupportedSchemaVersion)
 
         var timestamps = initialTimestamps
         var snapshots = initialSnapshots
+        var didMutateMetadata = false
 
         if !remoteRecords.isEmpty {
             // Compute local effective timestamps for any uncommitted local mutations so stale
@@ -372,7 +388,12 @@ public actor CloudSyncService: CloudSyncing {
 
             let localSettingsAreStarterDefault: Bool
             if preferRemoteOverStarterDefaults && !preferRemote {
-                let localSettings = try await store.fetchCurationSettings()
+                let localSettings: CurationSettings
+                if let preloadedLocalSettings {
+                    localSettings = preloadedLocalSettings
+                } else {
+                    localSettings = try await store.fetchCurationSettings()
+                }
                 var normalized = localSettings
                 normalized.perThemeAudioOverrides = normalized.perThemeAudioOverrides.filter {
                     !$0.key.hasPrefix("starter-")
@@ -450,19 +471,20 @@ public actor CloudSyncService: CloudSyncing {
                     title: title,
                     isBlocked: effectiveBlocked
                 )
-                recordApplied(envelope, timestamps: &timestamps, snapshots: &snapshots)
+                recordApplied(envelope, timestamps: &timestamps, snapshots: &snapshots, didMutate: &didMutateMetadata)
             }
 
             // Pass 2a: Theme deletions first (frees channel numbers before upserting updated themes).
             for envelope in themeDeletions {
                 guard case .theme(let theme) = envelope.payload else { continue }
                 try await store.deleteTheme(themeId: theme.themeId)
-                recordApplied(envelope, timestamps: &timestamps, snapshots: &snapshots)
+                recordApplied(envelope, timestamps: &timestamps, snapshots: &snapshots, didMutate: &didMutateMetadata)
                 markCascadedThemeChildrenTombstoned(
                     themeId: theme.themeId,
                     updatedAt: envelope.updatedAt,
                     timestamps: &timestamps,
-                    snapshots: &snapshots
+                    snapshots: &snapshots,
+                    didMutate: &didMutateMetadata
                 )
             }
 
@@ -471,7 +493,8 @@ public actor CloudSyncService: CloudSyncing {
                 try await applyThemeUpserts(
                     themeUpserts,
                     timestamps: &timestamps,
-                    snapshots: &snapshots
+                    snapshots: &snapshots,
+                    didMutate: &didMutateMetadata
                 )
             }
 
@@ -480,7 +503,7 @@ public actor CloudSyncService: CloudSyncing {
                 guard case .themeChannel(let mapping) = envelope.payload else { continue }
                 if envelope.isDeleted {
                     try await store.removeChannel(mapping.channelId, fromTheme: mapping.themeId)
-                    recordApplied(envelope, timestamps: &timestamps, snapshots: &snapshots)
+                    recordApplied(envelope, timestamps: &timestamps, snapshots: &snapshots, didMutate: &didMutateMetadata)
                 } else {
                     guard try await store.fetchTheme(id: mapping.themeId) != nil else {
                         // Parent theme does not exist (deleted or not yet received); skip cleanly.
@@ -488,7 +511,7 @@ public actor CloudSyncService: CloudSyncing {
                     }
                     try await ensureChannelExists(channelId: mapping.channelId)
                     try await store.assignChannel(mapping.channelId, toTheme: mapping.themeId)
-                    recordApplied(envelope, timestamps: &timestamps, snapshots: &snapshots)
+                    recordApplied(envelope, timestamps: &timestamps, snapshots: &snapshots, didMutate: &didMutateMetadata)
                 }
             }
 
@@ -497,7 +520,7 @@ public actor CloudSyncService: CloudSyncing {
                 guard case .themeExclusion(let exclusion) = envelope.payload else { continue }
                 if envelope.isDeleted {
                     try await store.removeExcludedChannel(exclusion.channelId, fromTheme: exclusion.themeId)
-                    recordApplied(envelope, timestamps: &timestamps, snapshots: &snapshots)
+                    recordApplied(envelope, timestamps: &timestamps, snapshots: &snapshots, didMutate: &didMutateMetadata)
                 } else {
                     guard try await store.fetchTheme(id: exclusion.themeId) != nil else {
                         continue
@@ -508,7 +531,7 @@ public actor CloudSyncService: CloudSyncing {
                         fromTheme: exclusion.themeId,
                         excludedAt: exclusion.excludedAt
                     )
-                    recordApplied(envelope, timestamps: &timestamps, snapshots: &snapshots)
+                    recordApplied(envelope, timestamps: &timestamps, snapshots: &snapshots, didMutate: &didMutateMetadata)
                 }
             }
 
@@ -518,7 +541,7 @@ public actor CloudSyncService: CloudSyncing {
                 if !envelope.isDeleted {
                     try await store.saveCurationSettings(settings, updatedAt: envelope.updatedAt)
                 }
-                recordApplied(envelope, timestamps: &timestamps, snapshots: &snapshots)
+                recordApplied(envelope, timestamps: &timestamps, snapshots: &snapshots, didMutate: &didMutateMetadata)
             }
 
             // Pass 6: Watch history ledger (no FK to videos table) — batch upserts in a single
@@ -543,13 +566,15 @@ public actor CloudSyncService: CloudSyncing {
             }
             for envelope in watchLedgerRecords {
                 guard case .watchLedger = envelope.payload else { continue }
-                recordApplied(envelope, timestamps: &timestamps, snapshots: &snapshots)
+                recordApplied(envelope, timestamps: &timestamps, snapshots: &snapshots, didMutate: &didMutateMetadata)
             }
 
-            try await persistRecordMetadata(timestamps: timestamps, snapshots: snapshots)
+            if didMutateMetadata {
+                try await persistRecordMetadata(timestamps: timestamps, snapshots: snapshots)
+            }
         }
 
-        if let nextToken {
+        if let nextToken, nextToken != savedToken {
             try await saveChangeToken(nextToken)
         }
         return (timestamps, snapshots)
@@ -586,7 +611,8 @@ public actor CloudSyncService: CloudSyncing {
     private func applyThemeUpserts(
         _ envelopes: [CloudSyncRecordEnvelope],
         timestamps: inout [String: Int],
-        snapshots: inout [String: CloudSyncRecordEnvelope]
+        snapshots: inout [String: CloudSyncRecordEnvelope],
+        didMutate: inout Bool
     ) async throws {
         let existingThemes = try await store.fetchAllThemes()
         var existingById: [String: Theme] = Dictionary(
@@ -650,7 +676,7 @@ public actor CloudSyncService: CloudSyncing {
             }
             try await store.upsertTheme(theme)
             occupiedByOtherThemes.insert(theme.channelNumber)
-            recordApplied(appliedEnvelope, timestamps: &timestamps, snapshots: &snapshots)
+            recordApplied(appliedEnvelope, timestamps: &timestamps, snapshots: &snapshots, didMutate: &didMutate)
         }
     }
 
@@ -670,8 +696,12 @@ public actor CloudSyncService: CloudSyncing {
     private func recordApplied(
         _ envelope: CloudSyncRecordEnvelope,
         timestamps: inout [String: Int],
-        snapshots: inout [String: CloudSyncRecordEnvelope]
+        snapshots: inout [String: CloudSyncRecordEnvelope],
+        didMutate: inout Bool
     ) {
+        if timestamps[envelope.recordName] != envelope.updatedAt || snapshots[envelope.recordName] != envelope {
+            didMutate = true
+        }
         timestamps[envelope.recordName] = envelope.updatedAt
         snapshots[envelope.recordName] = envelope
     }
@@ -680,7 +710,8 @@ public actor CloudSyncService: CloudSyncing {
         themeId: String,
         updatedAt: Int,
         timestamps: inout [String: Int],
-        snapshots: inout [String: CloudSyncRecordEnvelope]
+        snapshots: inout [String: CloudSyncRecordEnvelope],
+        didMutate: inout Bool
     ) {
         for (recordName, previous) in snapshots {
             guard !previous.isDeleted, previous.updatedAt <= updatedAt else { continue }
@@ -694,6 +725,7 @@ public actor CloudSyncService: CloudSyncing {
                 )
                 snapshots[recordName] = tombstone
                 timestamps[recordName] = updatedAt
+                didMutate = true
             case .themeExclusion(let exclusion) where exclusion.themeId == themeId:
                 let tombstone = CloudSyncRecordEnvelope(
                     payload: previous.payload,
@@ -703,6 +735,7 @@ public actor CloudSyncService: CloudSyncing {
                 )
                 snapshots[recordName] = tombstone
                 timestamps[recordName] = updatedAt
+                didMutate = true
             default:
                 break
             }
@@ -862,9 +895,10 @@ public actor CloudSyncService: CloudSyncing {
         }
 
         // 4. Global curation settings (only included when explicitly saved so a fresh empty
-        // device does not overwrite older custom settings on another device).
+        // device does not overwrite older custom settings on another device). Decode directly
+        // from the already-fetched row to avoid reading `curation_settings` twice.
         if let rawSetting = try await store.fetchSetting(key: CloudSyncMetadataKey.curationSettings) {
-            let curationSettings = try await store.fetchCurationSettings()
+            let curationSettings = try decodeCurationSettings(from: rawSetting.valueJSON)
             let payload: CloudSyncRecordEnvelope.Payload = .settings(curationSettings)
             let recordName = CloudSyncRecordEnvelope.recordName(for: payload)
             records[recordName] = LocalDurableRecord(
@@ -925,16 +959,27 @@ public actor CloudSyncService: CloudSyncing {
         return settings.cloudKitSyncEnabled
     }
 
+    private func decodeCurationSettings(from valueJSON: String) throws -> CurationSettings {
+        guard let data = valueJSON.data(using: .utf8) else {
+            throw DomainError.decodingError("Stored curation_settings value is not valid UTF-8.")
+        }
+        do {
+            return try jsonDecoder.decode(CurationSettings.self, from: data)
+        } catch {
+            throw DomainError.decodingError("Failed to decode curation_settings JSON: \(error.localizedDescription)")
+        }
+    }
+
     private func loadLastSyncedAt() async throws -> Int? {
         guard let setting = try await store.fetchSetting(key: CloudSyncMetadataKey.lastSyncedAt),
               let data = setting.valueJSON.data(using: .utf8) else {
             return nil
         }
-        return try? JSONDecoder().decode(Int.self, from: data)
+        return try? jsonDecoder.decode(Int.self, from: data)
     }
 
     private func saveLastSyncedAt(_ timestamp: Int) async throws {
-        let data = try JSONEncoder().encode(timestamp)
+        let data = try sortedJSONEncoder.encode(timestamp)
         guard let json = String(data: data, encoding: .utf8) else {
             throw DomainError.syncError("Failed to encode cloud_sync_last_synced_at.")
         }
@@ -950,14 +995,14 @@ public actor CloudSyncService: CloudSyncing {
               let data = setting.valueJSON.data(using: .utf8) else {
             return nil
         }
-        let base64 = try JSONDecoder().decode(String.self, from: data)
+        let base64 = try jsonDecoder.decode(String.self, from: data)
         guard !base64.isEmpty else { return nil }
         return Data(base64Encoded: base64)
     }
 
     private func saveChangeToken(_ token: Data) async throws {
         let base64 = token.base64EncodedString()
-        let data = try JSONEncoder().encode(base64)
+        let data = try sortedJSONEncoder.encode(base64)
         guard let json = String(data: data, encoding: .utf8) else {
             throw DomainError.syncError("Failed to encode cloud_sync_change_token.")
         }
@@ -973,7 +1018,7 @@ public actor CloudSyncService: CloudSyncing {
               let data = setting.valueJSON.data(using: .utf8) else {
             return [:]
         }
-        return try JSONDecoder().decode([String: Int].self, from: data)
+        return try jsonDecoder.decode([String: Int].self, from: data)
     }
 
     private func loadRecordSnapshots() async throws -> [String: CloudSyncRecordEnvelope] {
@@ -989,10 +1034,8 @@ public actor CloudSyncService: CloudSyncing {
         snapshots: [String: CloudSyncRecordEnvelope]
     ) async throws {
         let now = clock.nowUnix
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
 
-        let tsData = try encoder.encode(timestamps)
+        let tsData = try sortedJSONEncoder.encode(timestamps)
         guard let tsJSON = String(data: tsData, encoding: .utf8) else {
             throw DomainError.syncError("Failed to encode cloud_sync_record_timestamps.")
         }
@@ -1002,7 +1045,7 @@ public actor CloudSyncService: CloudSyncing {
             updatedAt: now
         )
 
-        let snapData = try encoder.encode(snapshots)
+        let snapData = try sortedJSONEncoder.encode(snapshots)
         guard let snapJSON = String(data: snapData, encoding: .utf8) else {
             throw DomainError.syncError("Failed to encode cloud_sync_record_snapshots.")
         }

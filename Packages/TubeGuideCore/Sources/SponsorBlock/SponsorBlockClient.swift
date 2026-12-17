@@ -7,13 +7,38 @@ import TubeGuideDomain
 public final class SponsorBlockClient: SegmentProviding, Sendable {
     public static let defaultBaseURL = URL(string: "https://sponsor.ajay.app/api/skipSegments")!
     public static let defaultTimeoutInterval: TimeInterval = TimeInterval(ConfigConstants.sponsorBlockTimeoutMs) / 1000.0
+    public static let defaultResourceTimeoutInterval: TimeInterval = max(5.0, defaultTimeoutInterval * 2.5)
+
+    public static let defaultURLSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.timeoutIntervalForRequest = defaultTimeoutInterval
+        config.timeoutIntervalForResource = defaultResourceTimeoutInterval
+        return URLSession(configuration: config)
+    }()
+
+    private static let encodedActionTypesJSON: String = {
+        let rawActionTypes = [
+            SponsorActionType.skip.rawValue,
+            SponsorActionType.mute.rawValue,
+            SponsorActionType.full.rawValue
+        ]
+        if let data = try? JSONEncoder().encode(rawActionTypes),
+           let json = String(data: data, encoding: .utf8)
+        {
+            return json
+        }
+        return #"["skip","mute","full"]"#
+    }()
 
     public let baseURL: URL
     public let timeoutInterval: TimeInterval
     private let session: URLSession
 
     public init(
-        session: URLSession = .shared,
+        session: URLSession = SponsorBlockClient.defaultURLSession,
         baseURL: URL = SponsorBlockClient.defaultBaseURL,
         timeoutInterval: TimeInterval = SponsorBlockClient.defaultTimeoutInterval
     ) {
@@ -46,6 +71,8 @@ public final class SponsorBlockClient: SegmentProviding, Sendable {
         } catch let error as DomainError {
             throw error
         } catch is CancellationError {
+            throw CancellationError()
+        } catch let urlError as URLError where urlError.code == .cancelled {
             throw CancellationError()
         } catch {
             throw DomainError.networkError("SponsorBlock request failed: \(error.localizedDescription)")
@@ -152,28 +179,12 @@ public final class SponsorBlockClient: SegmentProviding, Sendable {
             throw DomainError.invalidInput("Failed to serialize SponsorBlock categories as UTF-8.")
         }
 
-        let rawActionTypes = [
-            SponsorActionType.skip.rawValue,
-            SponsorActionType.mute.rawValue,
-            SponsorActionType.full.rawValue
-        ]
-        let actionTypesData: Data
-        do {
-            actionTypesData = try JSONEncoder().encode(rawActionTypes)
-        } catch {
-            throw DomainError.invalidInput("Failed to encode SponsorBlock actionTypes: \(error.localizedDescription)")
-        }
-
-        guard let actionTypesJSON = String(data: actionTypesData, encoding: .utf8) else {
-            throw DomainError.invalidInput("Failed to serialize SponsorBlock actionTypes as UTF-8.")
-        }
-
         guard var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else {
             throw DomainError.invalidInput("Invalid SponsorBlock base URL: \(baseURL.absoluteString)")
         }
         components.queryItems = [
             URLQueryItem(name: "categories", value: categoriesJSON),
-            URLQueryItem(name: "actionTypes", value: actionTypesJSON)
+            URLQueryItem(name: "actionTypes", value: Self.encodedActionTypesJSON)
         ]
 
         guard let finalURL = components.url else {
@@ -183,9 +194,11 @@ public final class SponsorBlockClient: SegmentProviding, Sendable {
     }
 
     private func parseSegments(from data: Data, targetVideoId: String) throws -> [SponsorSegment] {
+        let decoder = JSONDecoder()
+        decoder.userInfo[.sponsorBlockTargetVideoId] = targetVideoId
         let entries: [RawVideoEntry]
         do {
-            entries = try JSONDecoder().decode([RawVideoEntry].self, from: data)
+            entries = try decoder.decode([RawVideoEntry].self, from: data)
         } catch {
             throw DomainError.decodingError("Failed to decode SponsorBlock response: \(error.localizedDescription)")
         }
@@ -260,6 +273,10 @@ private struct LossyElement<Value: Decodable>: Decodable {
     }
 }
 
+private extension CodingUserInfoKey {
+    static let sponsorBlockTargetVideoId = CodingUserInfoKey(rawValue: "tubeguide.sponsorBlock.targetVideoId")!
+}
+
 private struct RawVideoEntry: Decodable {
     let videoID: String?
     let segments: [LossyElement<RawSegment>]
@@ -271,8 +288,15 @@ private struct RawVideoEntry: Decodable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.videoID = try container.decodeIfPresent(String.self, forKey: .videoID)
-        self.segments = (try? container.decodeIfPresent([LossyElement<RawSegment>].self, forKey: .segments)) ?? []
+        let decodedVideoID = try container.decodeIfPresent(String.self, forKey: .videoID)
+        self.videoID = decodedVideoID
+        if let targetVideoId = decoder.userInfo[.sponsorBlockTargetVideoId] as? String,
+           decodedVideoID != targetVideoId
+        {
+            self.segments = []
+        } else {
+            self.segments = (try? container.decodeIfPresent([LossyElement<RawSegment>].self, forKey: .segments)) ?? []
+        }
     }
 }
 

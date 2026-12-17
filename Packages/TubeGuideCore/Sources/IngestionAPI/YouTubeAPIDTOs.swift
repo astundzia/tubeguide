@@ -46,14 +46,14 @@ internal struct YouTubeFlexibleInt: Decodable, Sendable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
-        if let intValue = try? container.decode(Int.self) {
-            self.value = intValue
-            return
-        }
         if let stringValue = try? container.decode(String.self),
            let parsed = Int(stringValue.trimmingCharacters(in: .whitespacesAndNewlines))
         {
             self.value = parsed
+            return
+        }
+        if let intValue = try? container.decode(Int.self) {
+            self.value = intValue
             return
         }
         throw DecodingError.dataCorruptedError(

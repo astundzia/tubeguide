@@ -45,9 +45,13 @@ public actor WatchtimeHeartbeatReporter: WatchtimeHeartbeatReporting {
     )
 
     public static let defaultURLSession: URLSession = {
-        let config = URLSessionConfiguration.default
+        let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = requestTimeoutInterval
         config.timeoutIntervalForResource = requestTimeoutInterval
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
         return URLSession(configuration: config)
     }()
 
@@ -68,6 +72,7 @@ public actor WatchtimeHeartbeatReporter: WatchtimeHeartbeatReporting {
 
     private var telemetryMetrics = WatchtimeTelemetryMetrics()
     private var activeSession: ActiveHeartbeatSession?
+    private var sessionGeneration: UInt64 = 0
 
     public init(
         auth: (any AuthProviding)? = nil,
@@ -263,8 +268,14 @@ public actor WatchtimeHeartbeatReporter: WatchtimeHeartbeatReporting {
         intervalSec: TimeInterval = WatchtimeHeartbeatReporter.defaultHeartbeatIntervalSec,
         positionProvider: @escaping @Sendable () async -> (currentTimeSec: Double, isPlaying: Bool)
     ) async {
+        sessionGeneration &+= 1
+        let myGeneration = sessionGeneration
+
         if activeSession != nil {
-            await flushAndStop()
+            await flushAndStopCurrentSession(finalTimeSec: nil)
+            guard sessionGeneration == myGeneration, !Task.isCancelled else {
+                return
+            }
         }
 
         let safeStartSec = Self.sanitizeSeconds(initialTimeSec)
@@ -274,6 +285,7 @@ public actor WatchtimeHeartbeatReporter: WatchtimeHeartbeatReporting {
             max(0.01, intervalSec.isFinite ? intervalSec : Self.defaultHeartbeatIntervalSec)
         )
 
+        activeSession?.task?.cancel()
         let newSession = ActiveHeartbeatSession(
             id: sessionId,
             resolution: resolution,
@@ -286,10 +298,17 @@ public actor WatchtimeHeartbeatReporter: WatchtimeHeartbeatReporting {
 
         await reportPlaybackStart(resolution: resolution, currentTimeSec: safeStartSec)
 
-        // Guard against a concurrent `flushAndStop()`, `reportPause()`, or channel switch during `reportPlaybackStart`.
-        guard var current = activeSession, current.id == sessionId else { return }
+        // Guard against a concurrent `flushAndStop()`, `reportPause()`, cancellation, or channel switch during `reportPlaybackStart`.
+        guard sessionGeneration == myGeneration,
+              !Task.isCancelled,
+              var current = activeSession,
+              current.id == sessionId
+        else {
+            return
+        }
 
         let sleepNanoseconds = UInt64(clampedInterval * 1_000_000_000)
+        current.task?.cancel()
         let task = Task { [weak self] in
             while !Task.isCancelled {
                 do {
@@ -298,7 +317,10 @@ public actor WatchtimeHeartbeatReporter: WatchtimeHeartbeatReporting {
                     break
                 }
                 guard !Task.isCancelled, let self else { break }
-                await self.performScheduledTick(sessionId: sessionId)
+                let shouldContinue = await self.performScheduledTick(sessionId: sessionId)
+                if !shouldContinue {
+                    break
+                }
             }
         }
         current.task = task
@@ -327,6 +349,13 @@ public actor WatchtimeHeartbeatReporter: WatchtimeHeartbeatReporting {
     /// Cancels the active periodic timer and transmits a final watchtime flush (`final=1`)
     /// on channel switch, video completion, or player teardown.
     public func flushAndStop(finalTimeSec: Double? = nil) async {
+        sessionGeneration &+= 1
+        await flushAndStopCurrentSession(finalTimeSec: finalTimeSec)
+    }
+
+    // MARK: - Private Helpers
+
+    private func flushAndStopCurrentSession(finalTimeSec: Double?) async {
         guard let current = activeSession else { return }
         current.task?.cancel()
         activeSession = nil
@@ -351,18 +380,20 @@ public actor WatchtimeHeartbeatReporter: WatchtimeHeartbeatReporting {
         )
     }
 
-    // MARK: - Private Helpers
-
-    private func performScheduledTick(sessionId: UUID) async {
-        guard let current = activeSession, current.id == sessionId else { return }
+    private func performScheduledTick(sessionId: UUID) async -> Bool {
+        guard let current = activeSession, current.id == sessionId else { return false }
         let sample = await current.positionProvider()
-        guard var latest = activeSession, latest.id == sessionId else { return }
+        guard var latest = activeSession, latest.id == sessionId else { return false }
 
         let startSec = latest.lastReportedSec
         let endSec = max(startSec, Self.sanitizeSeconds(sample.currentTimeSec))
         latest.lastReportedSec = endSec
         latest.isPlaying = sample.isPlaying
         activeSession = latest
+
+        if !sample.isPlaying && endSec == startSec {
+            return true
+        }
 
         await reportWatchtimeHeartbeat(
             resolution: latest.resolution,
@@ -371,6 +402,7 @@ public actor WatchtimeHeartbeatReporter: WatchtimeHeartbeatReporting {
             isPlaying: sample.isPlaying,
             isFinal: false
         )
+        return activeSession?.id == sessionId
     }
 
     private func sendTelemetryGET(url: URL, label: String) async -> Bool {

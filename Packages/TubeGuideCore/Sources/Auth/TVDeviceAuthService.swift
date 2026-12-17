@@ -71,7 +71,19 @@ public actor TVDeviceAuthService: AuthProviding {
     public static let defaultTokenEndpoint = OAuthClientConfiguration.defaultTokenEndpoint
     public static let deviceGrantType = "urn:ietf:params:oauth:grant-type:device_code"
     public static let defaultRequestTimeoutSec: TimeInterval = 20
+    public static let defaultResourceTimeoutSec: TimeInterval = 30
     public static let slowDownBackoffStepSec: Int = 5
+
+    public static let defaultURLSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = defaultRequestTimeoutSec
+        config.timeoutIntervalForResource = defaultResourceTimeoutSec
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        return URLSession(configuration: config)
+    }()
 
     public static let defaultScopes: [String] = [
         "https://www.googleapis.com/auth/youtube.readonly",
@@ -105,7 +117,7 @@ public actor TVDeviceAuthService: AuthProviding {
         configuration: OAuthClientConfiguration,
         deviceCodeEndpoint: URL = TVDeviceAuthService.defaultDeviceCodeEndpoint,
         credentialStore: any CredentialStoring = KeychainCredentialStore(),
-        session: URLSession = .shared,
+        session: URLSession = TVDeviceAuthService.defaultURLSession,
         clock: any ClockProviding = SystemClock(),
         expiryLeewaySec: Int = 60,
         requestTimeoutSec: TimeInterval = TVDeviceAuthService.defaultRequestTimeoutSec
@@ -232,7 +244,7 @@ public actor TVDeviceAuthService: AuthProviding {
             let tokenSet = OAuthTokenSet(
                 accessToken: response.accessToken,
                 refreshToken: response.refreshToken,
-                expiresAt: clock.nowUnix + (response.expiresIn ?? 3600),
+                expiresAt: clock.nowUnix + Self.clampedTokenExpiresIn(response.expiresIn),
                 tokenType: response.tokenType ?? "Bearer",
                 scope: response.scope ?? defaultScope,
                 accountEmail: Self.extractEmail(fromIDToken: response.idToken)
@@ -613,11 +625,15 @@ extension TVDeviceAuthService {
         return OAuthTokenSet(
             accessToken: response.accessToken,
             refreshToken: preservedRefresh,
-            expiresAt: clock.nowUnix + (response.expiresIn ?? 3600),
+            expiresAt: clock.nowUnix + clampedTokenExpiresIn(response.expiresIn),
             tokenType: response.tokenType ?? existingTokens.tokenType,
             scope: response.scope ?? existingTokens.scope,
             accountEmail: extractEmail(fromIDToken: response.idToken) ?? existingTokens.accountEmail
         )
+    }
+
+    private static func clampedTokenExpiresIn(_ raw: Int?) -> Int {
+        min(31_536_000, max(60, raw ?? 3600))
     }
 
     private static func postFormRequest(
@@ -629,6 +645,7 @@ extension TVDeviceAuthService {
     ) async throws -> (Data, HTTPURLResponse) {
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         request.timeoutInterval = timeoutSec
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")

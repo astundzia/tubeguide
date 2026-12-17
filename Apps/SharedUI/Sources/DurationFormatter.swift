@@ -25,11 +25,13 @@ public enum DurationFormatter: Sendable {
         let hours = clamped / 3600
         let minutes = (clamped % 3600) / 60
         let secs = clamped % 60
+        let secPad = secs < 10 ? "0" : ""
 
         if hours > 0 {
-            return String(format: "%d:%02d:%02d", hours, minutes, secs)
+            let minPad = minutes < 10 ? "0" : ""
+            return "\(hours):\(minPad)\(minutes):\(secPad)\(secs)"
         } else {
-            return String(format: "%d:%02d", minutes, secs)
+            return "\(minutes):\(secPad)\(secs)"
         }
     }
 
@@ -76,15 +78,16 @@ public enum DurationFormatter: Sendable {
     }
 
     /// Formats a Unix timestamp as a compact 12-hour broadcast time label (e.g. `"8:30 PM"`).
+    /// Zero-allocation integer arithmetic (no `Calendar` or `String(format:)` bridging on hot EPG scroll paths).
     public static func formatClockTime(unix: Int, timeZone: TimeZone = .current) -> String {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = timeZone
-        let date = Date(timeIntervalSince1970: TimeInterval(unix))
-        let components = calendar.dateComponents([.hour, .minute], from: date)
-        let hour24 = components.hour ?? 0
-        let minute = components.minute ?? 0
+        let offsetSec = timeZone.secondsFromGMT(for: Date(timeIntervalSince1970: TimeInterval(unix)))
+        let localSec = Int64(unix) + Int64(offsetSec)
+        let secOfDay = Int(((localSec % 86_400) + 86_400) % 86_400)
+        let hour24 = secOfDay / 3600
+        let minute = (secOfDay % 3600) / 60
         let isPM = hour24 >= 12
         let hour12 = hour24 % 12 == 0 ? 12 : hour24 % 12
-        return String(format: "%d:%02d %@", hour12, minute, isPM ? "PM" : "AM")
+        let minPad = minute < 10 ? "0" : ""
+        return "\(hour12):\(minPad)\(minute) \(isPM ? "PM" : "AM")"
     }
 }

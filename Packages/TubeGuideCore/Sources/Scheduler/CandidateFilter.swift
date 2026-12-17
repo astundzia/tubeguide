@@ -71,7 +71,6 @@ public struct CandidateFilter: Sendable {
             .compactMap { CompiledKeywordRule(pattern: $0.pattern) }
 
         var hardPassed: [Video] = []
-        hardPassed.reserveCapacity(context.videos.count)
 
         for video in context.videos {
             // Rule 1: Availability & Dismissal
@@ -101,6 +100,21 @@ public struct CandidateFilter: Sendable {
                 continue
             }
 
+            // Rule 5: Watch Filter (`doNotReplayWatched`) using canonical TubeGuideDomain eligibility.
+            // Evaluated ahead of keyword/regex matching as an O(1) dictionary lookup.
+            if context.settings.doNotReplayWatched,
+               let watchEntry = context.watchHistoryByVideoId[video.videoId],
+               watchEntry.isConsideredWatched(settings: context.settings) {
+                continue
+            }
+
+            // Rule 6: Cross-Theme 72h Schedule Deduplication (+ explicit pass exclusions).
+            // Evaluated ahead of keyword/regex matching as O(1) set lookups.
+            if context.scheduledVideoIds.contains(video.videoId)
+                || context.extraExcludedVideoIds.contains(video.videoId) {
+                continue
+            }
+
             // Rule 4: Theme Membership & Keyword Rules
             let isIncluded = context.themeChannelIds.contains(video.channelId)
                 || video.discoveryThemeId == context.theme.themeId
@@ -110,19 +124,6 @@ public struct CandidateFilter: Sendable {
             }
             let isExcludedByKeyword = excludeRules.contains { $0.matches(video: video) }
             guard !isExcludedByKeyword else {
-                continue
-            }
-
-            // Rule 5: Watch Filter (`doNotReplayWatched`) using canonical TubeGuideDomain eligibility.
-            if context.settings.doNotReplayWatched,
-               let watchEntry = context.watchHistoryByVideoId[video.videoId],
-               watchEntry.isConsideredWatched(settings: context.settings) {
-                continue
-            }
-
-            // Rule 6: Cross-Theme 72h Schedule Deduplication (+ explicit pass exclusions)
-            if context.scheduledVideoIds.contains(video.videoId)
-                || context.extraExcludedVideoIds.contains(video.videoId) {
                 continue
             }
 
@@ -185,6 +186,8 @@ public struct CandidateFilter: Sendable {
 }
 
 private enum CompiledKeywordRule {
+    static let maxRegexPatternLength = 256
+
     case substring(String)
     case regex(NSRegularExpression)
 
@@ -193,6 +196,7 @@ private enum CompiledKeywordRule {
         if pattern.count >= 2 && pattern.hasPrefix("/") && pattern.hasSuffix("/") {
             let inner = String(pattern.dropFirst().dropLast())
             guard !inner.isEmpty,
+                  inner.count <= Self.maxRegexPatternLength,
                   let expression = try? NSRegularExpression(pattern: inner, options: [.caseInsensitive]) else {
                 return nil
             }

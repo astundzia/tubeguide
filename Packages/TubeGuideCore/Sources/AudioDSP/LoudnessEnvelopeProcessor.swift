@@ -41,7 +41,8 @@ public struct LoudnessEnvelopeProcessor: Sendable {
     /// Computes initial Stage 1 makeup gain (dB) from measured content loudness (LUFS).
     public static func initialPreGainDb(
         contentLoudnessDb: Double?,
-        mode: AudioNormalizationMode
+        mode: AudioNormalizationMode,
+        maxBoostDb: Double? = nil
     ) -> Double {
         let profile = AudioDSPProfile.profile(for: mode)
         guard profile.enabled,
@@ -51,7 +52,8 @@ public struct LoudnessEnvelopeProcessor: Sendable {
             return 0.0
         }
 
-        let upperBound = profile.allowBoost ? min(profile.maxMakeupGainDb, maxPreGainDb) : 0.0
+        let effectiveMaxBoost = maxBoostDb.map { min(maxPreGainDb, max(0.0, $0.isFinite ? $0 : maxPreGainDb)) } ?? maxPreGainDb
+        let upperBound = profile.allowBoost ? min(profile.maxMakeupGainDb, effectiveMaxBoost) : 0.0
         let lowerBound = max(profile.minGainDb, minPreGainDb)
         let rawGainDb = profile.targetLUFS - loudness
         return clamp(rawGainDb, lower: lowerBound, upper: upperBound)
@@ -93,7 +95,10 @@ public struct LoudnessEnvelopeProcessor: Sendable {
         deltaTimeSec: Double,
         mode: AudioNormalizationMode,
         minGainDb: Double? = nil,
-        maxGainDb: Double? = nil
+        maxGainDb: Double? = nil,
+        upwardSlewDbPerSec: Double? = nil,
+        downwardSlewDbPerSec: Double? = nil,
+        deadbandDb: Double = 0.0
     ) -> Double {
         let profile = AudioDSPProfile.profile(for: mode)
         guard profile.enabled else {
@@ -111,6 +116,11 @@ public struct LoudnessEnvelopeProcessor: Sendable {
             return clamp(safeCurrent, lower: lowerBound, upper: upperBound)
         }
 
+        let upRate = (upwardSlewDbPerSec ?? profile.slewDbPerSec)
+        let downRate = (downwardSlewDbPerSec ?? profile.slewDbPerSec)
+        let maxUpStep = max(0.0, upRate.isFinite ? upRate : profile.slewDbPerSec) * deltaTimeSec
+        let maxDownStep = max(0.0, downRate.isFinite ? downRate : profile.slewDbPerSec) * deltaTimeSec
+
         let momentary = momentaryRmsDbfs.isNaN ? silenceFloorDbfs : momentaryRmsDbfs
         let shortTerm = shortTermRmsDbfs.isNaN ? silenceFloorDbfs : shortTermRmsDbfs
 
@@ -123,8 +133,7 @@ public struct LoudnessEnvelopeProcessor: Sendable {
             if tailTarget >= safeCurrent {
                 return clamp(safeCurrent, lower: lowerBound, upper: upperBound)
             }
-            let maxStep = profile.slewDbPerSec * deltaTimeSec
-            let stepped = max(tailTarget, safeCurrent - maxStep)
+            let stepped = max(tailTarget, safeCurrent - maxDownStep)
             return clamp(stepped, lower: lowerBound, upper: upperBound)
         }
 
@@ -143,14 +152,18 @@ public struct LoudnessEnvelopeProcessor: Sendable {
 
         let rawTargetGainDb = profile.targetLUFS - effectiveRmsDbfs
         let clampedTargetGainDb = clamp(rawTargetGainDb, lower: lowerBound, upper: upperBound)
-
-        let maxStep = profile.slewDbPerSec * deltaTimeSec
         let delta = clampedTargetGainDb - safeCurrent
+
+        // Optional deadband around target avoids subtle vocal gain pumping on steady speech.
+        if deadbandDb > 0, abs(delta) <= deadbandDb, safeCurrent >= lowerBound, safeCurrent <= upperBound {
+            return safeCurrent
+        }
+
         let nextGainDb: Double
-        if delta > maxStep {
-            nextGainDb = safeCurrent + maxStep
-        } else if delta < -maxStep {
-            nextGainDb = safeCurrent - maxStep
+        if delta > maxUpStep {
+            nextGainDb = safeCurrent + maxUpStep
+        } else if delta < -maxDownStep {
+            nextGainDb = safeCurrent - maxDownStep
         } else {
             nextGainDb = clampedTargetGainDb
         }

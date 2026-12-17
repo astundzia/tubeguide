@@ -64,6 +64,7 @@ public final class RecommendedThemesViewModel {
 
         do {
             let initialReport = try await WatchHistoryThemeRecommender.analyze(in: store)
+            var finalReport = initialReport
             if enrichMissingMetadata
                 && initialReport.totalWatchHistoryCount > 0
                 && initialReport.analyzedVideoCount < min(30, initialReport.totalWatchHistoryCount)
@@ -78,14 +79,14 @@ public final class RecommendedThemesViewModel {
                     limit: 50,
                     now: clock.nowUnix
                 )
+                progressMessage = "Clustering topics & favorite creators…"
+                finalReport = try await WatchHistoryThemeRecommender.analyze(in: store)
             }
 
-            progressMessage = "Clustering topics & favorite creators…"
-            let updatedReport = try await WatchHistoryThemeRecommender.analyze(in: store)
-            self.report = updatedReport
+            self.report = finalReport
 
             // Pre-select up to 4 top brand-new recommendations so the user can add in one click.
-            let defaultSelection = updatedReport.recommendations
+            let defaultSelection = finalReport.recommendations
                 .filter { !$0.alreadyExists && !addedIds.contains($0.id) }
                 .prefix(4)
                 .map(\.id)

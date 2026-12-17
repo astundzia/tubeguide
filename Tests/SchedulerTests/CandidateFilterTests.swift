@@ -378,4 +378,14 @@ struct CandidateFilterTests {
         #expect(result.candidates.count == 15)
         #expect(result.candidates.allSatisfy { $0.videoId.hasPrefix("sub_month_") })
     }
+
+    @Test("Regex keyword rules enforce a 256-character upper bound")
+    func regexPatternLengthBoundAt256Chars() {
+        let valid256 = "/" + String(repeating: "a", count: 256) + "/"
+        let oversized257 = "/" + String(repeating: "a", count: 257) + "/"
+        let matchingTitle = String(repeating: "a", count: 300)
+
+        #expect(CandidateFilter.matchesKeywordPattern(valid256, in: matchingTitle, tags: []) == true)
+        #expect(CandidateFilter.matchesKeywordPattern(oversized257, in: matchingTitle, tags: []) == false)
+    }
 }

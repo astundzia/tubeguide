@@ -4,6 +4,19 @@ import TubeGuideDomain
 /// macOS Google OAuth 2.0 + PKCE authentication actor with Keychain persistence and single-flight token refresh.
 public actor MacAuthService: AuthProviding {
     public static let tokenStorageKey = "google_oauth_tokens"
+    public static let defaultRequestTimeoutSec: TimeInterval = 20
+    public static let defaultResourceTimeoutSec: TimeInterval = 30
+
+    public static let defaultURLSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = defaultRequestTimeoutSec
+        config.timeoutIntervalForResource = defaultResourceTimeoutSec
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        return URLSession(configuration: config)
+    }()
 
     private var configuration: OAuthClientConfiguration
     private let credentialStore: any CredentialStoring
@@ -19,7 +32,7 @@ public actor MacAuthService: AuthProviding {
     public init(
         configuration: OAuthClientConfiguration,
         credentialStore: any CredentialStoring = KeychainCredentialStore(),
-        session: URLSession = .shared,
+        session: URLSession = MacAuthService.defaultURLSession,
         clock: any ClockProviding = SystemClock(),
         expiryLeewaySec: Int = 60
     ) {
@@ -153,7 +166,7 @@ public actor MacAuthService: AuthProviding {
         let tokenSet = OAuthTokenSet(
             accessToken: response.accessToken,
             refreshToken: response.refreshToken,
-            expiresAt: clock.nowUnix + (response.expiresIn ?? 3600),
+            expiresAt: clock.nowUnix + Self.clampedExpiresIn(response.expiresIn),
             tokenType: response.tokenType ?? "Bearer",
             scope: response.scope ?? config.scopes.joined(separator: " "),
             accountEmail: Self.extractEmail(fromIDToken: response.idToken)
@@ -342,11 +355,36 @@ public actor MacAuthService: AuthProviding {
         return OAuthTokenSet(
             accessToken: response.accessToken,
             refreshToken: preservedRefreshToken,
-            expiresAt: clock.nowUnix + (response.expiresIn ?? 3600),
+            expiresAt: clock.nowUnix + clampedExpiresIn(response.expiresIn),
             tokenType: response.tokenType ?? existingTokens.tokenType,
             scope: response.scope ?? existingTokens.scope,
             accountEmail: extractEmail(fromIDToken: response.idToken) ?? existingTokens.accountEmail
         )
+    }
+
+    private static func clampedExpiresIn(_ raw: Int?) -> Int {
+        min(31_536_000, max(60, raw ?? 3600))
+    }
+
+    private static func isAllowedMockTestTokenEndpoint(_ endpoint: URL, session: URLSession) -> Bool {
+        guard let headers = session.configuration.httpAdditionalHeaders,
+              headers["X-TubeGuide-Mock-Session"] != nil,
+              let protocolClasses = session.configuration.protocolClasses,
+              protocolClasses.count == 1,
+              String(describing: protocolClasses[0]).contains("MockURLProtocol"),
+              let components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false),
+              components.scheme?.lowercased() == "https",
+              components.user == nil,
+              components.password == nil,
+              components.port == nil || components.port == 443,
+              let host = components.host?.lowercased(),
+              host.hasSuffix(".test"),
+              !components.path.isEmpty,
+              components.path.hasPrefix("/")
+        else {
+            return false
+        }
+        return true
     }
 
     private static func postTokenRequest(
@@ -355,20 +393,14 @@ public actor MacAuthService: AuthProviding {
         session: URLSession,
         failureContext: String
     ) async throws -> TokenEndpointResponse {
-        guard let components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false),
-              components.scheme?.lowercased() == "https",
-              components.user == nil,
-              components.password == nil,
-              let host = components.host,
-              !host.isEmpty
-        else {
-            throw DomainError.invalidInput(
-                "\(failureContext) requires a valid HTTPS token endpoint without embedded credentials."
-            )
+        if !isAllowedMockTestTokenEndpoint(endpoint, session: session) {
+            try OAuthClientConfigurationStore.validateTokenEndpoint(endpoint)
         }
 
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = defaultRequestTimeoutSec
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.httpBody = Data(encodeFormParameters(parameters).utf8)

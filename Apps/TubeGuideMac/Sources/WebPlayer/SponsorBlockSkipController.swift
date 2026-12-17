@@ -31,7 +31,11 @@ public struct SponsorBlockSkipController: Sendable, Equatable {
     private var isUserManuallyMuted: Bool = false
     public private(set) var skippedSegmentUUIDs: Set<String> = []
     public private(set) var lastObservedTimeSec: Double?
+    public private(set) var expectedStartSeconds: Double = 0
 
+    private var hasSettledInitialStart: Bool = true
+    private var initialStartSettleDeadline: TimeInterval = 0
+    private var lastObservedDurationSec: Double = 0
     private var lastSkippedSegmentUUIDs: Set<String> = []
     private var graceLockExpiries: [String: TimeInterval] = [:]
     private var pendingSeekTarget: Double?
@@ -54,7 +58,15 @@ public struct SponsorBlockSkipController: Sendable, Equatable {
     }
 
     /// Resets per-video tracking state when switching to a new video.
-    public mutating func reset(for videoId: String, segments: [SponsorSegment]) {
+    /// When `expectedStartSeconds > 1`, segments ending before `expectedStartSeconds` are pre-marked
+    /// skipped and evaluation waits for initial resume seek to settle so a 0:00 sponsor segment
+    /// cannot yank a resumed video back to the beginning.
+    public mutating func reset(
+        for videoId: String,
+        segments: [SponsorSegment],
+        expectedStartSeconds: Double = 0
+    ) {
+        let safeStart = (expectedStartSeconds.isFinite && expectedStartSeconds > 0) ? expectedStartSeconds : 0
         self.videoId = videoId
         self.segments = Self.sortedSegments(segments)
         self.lastSkippedEvent = nil
@@ -69,11 +81,47 @@ public struct SponsorBlockSkipController: Sendable, Equatable {
         self.unavailableSince = nil
         self.confirmedUnplayableVideoId = nil
         self.lastObservedTimeSec = nil
+        self.lastObservedDurationSec = 0
+        self.expectedStartSeconds = safeStart
+        if safeStart > 1.0 {
+            self.hasSettledInitialStart = false
+            self.initialStartSettleDeadline = 0
+            for segment in self.segments where segment.endSec <= safeStart - Self.skipTailGuardSec {
+                self.skippedSegmentUUIDs.insert(segment.segmentUUID)
+            }
+        } else {
+            self.hasSettledInitialStart = true
+            self.initialStartSettleDeadline = 0
+        }
+    }
+
+    /// Resets transient mute/prompt/seek state after a WebContent process crash reload
+    /// while preserving skipped UUIDs and arming `expectedStartSeconds`.
+    public mutating func resetTransientPlaybackStateForReload(expectedStartSeconds: Double) {
+        let safeStart = (expectedStartSeconds.isFinite && expectedStartSeconds > 0) ? expectedStartSeconds : 0
+        self.activePromptSegment = nil
+        self.activeMuteSegment = nil
+        self.didInitiateMute = false
+        self.pendingSeekTarget = nil
+        self.pendingSeekExpiresAt = 0
+        self.expectedStartSeconds = safeStart
+        if safeStart > 1.0 {
+            self.hasSettledInitialStart = false
+            self.initialStartSettleDeadline = 0
+            for segment in self.segments where segment.endSec <= safeStart - Self.skipTailGuardSec {
+                self.skippedSegmentUUIDs.insert(segment.segmentUUID)
+            }
+        }
     }
 
     /// Replaces the segment list for the current video without clearing playback timers or grace locks.
     public mutating func updateSegments(_ segments: [SponsorSegment]) {
         self.segments = Self.sortedSegments(segments)
+        if expectedStartSeconds > 1.0 {
+            for segment in self.segments where segment.endSec <= expectedStartSeconds - Self.skipTailGuardSec {
+                self.skippedSegmentUUIDs.insert(segment.segmentUUID)
+            }
+        }
     }
 
     /// Evaluates live player telemetry at monotonic/epoch timestamp `now` and returns all resulting decisions.
@@ -109,10 +157,32 @@ public struct SponsorBlockSkipController: Sendable, Equatable {
             confirmedUnplayableVideoId = nil
         }
 
-        // Prune expired manual-scrub / undo grace locks.
-        graceLockExpiries = graceLockExpiries.filter { $0.value > now }
+        // Prune expired manual-scrub / undo grace locks only when non-empty.
+        if !graceLockExpiries.isEmpty {
+            graceLockExpiries = graceLockExpiries.filter { $0.value > now }
+        }
 
         let currentTime = telemetry.currentTimeSec
+        guard currentTime.isFinite, currentTime >= 0 else {
+            return decisions
+        }
+        if telemetry.durationSec.isFinite && telemetry.durationSec > 0 {
+            lastObservedDurationSec = telemetry.durationSec
+        }
+
+        // Wait for initial `&t=Ns` resume seek to settle before running SponsorBlock evaluation
+        // so early `t=0` ticks on a video with a 0:00 sponsor segment never yank playback back.
+        if !hasSettledInitialStart && expectedStartSeconds > 1.0 {
+            if initialStartSettleDeadline == 0 {
+                initialStartSettleDeadline = now + 6.0
+            }
+            if currentTime >= expectedStartSeconds - 5.0 || now >= initialStartSettleDeadline {
+                hasSettledInitialStart = true
+            } else {
+                return decisions
+            }
+        }
+
         lastObservedTimeSec = currentTime
 
         // Clear any in-flight skip seek ceiling once telemetry reaches the target or expires.
@@ -144,9 +214,13 @@ public struct SponsorBlockSkipController: Sendable, Equatable {
 
         // 3. Auto-skip evaluation for `.skip` action segments in `.autoSkip` categories,
         //    coalescing overlapping/contiguous ranges so playback always jumps to the furthest endSec.
+        var didEmitAutoSkip = false
         if let coalesced = matchingCoalescedAutoSkip(at: currentTime, now: now) {
             let primary = coalesced.primary
-            let mergedEnd = coalesced.mergedEnd
+            let clampedMergedEnd = (lastObservedDurationSec > 0 && coalesced.mergedEnd > lastObservedDurationSec)
+                ? lastObservedDurationSec
+                : coalesced.mergedEnd
+            let mergedEnd = max(currentTime, clampedMergedEnd)
             let subsumedUUIDs = coalesced.subsumedUUIDs
 
             if let inFlightTarget = pendingSeekTarget, mergedEnd <= inFlightTarget {
@@ -167,6 +241,7 @@ public struct SponsorBlockSkipController: Sendable, Equatable {
                 lastSkippedSegmentUUIDs = subsumedUUIDs
                 pendingSeekTarget = mergedEnd
                 pendingSeekExpiresAt = now + Self.pendingSeekTimeoutSec
+                didEmitAutoSkip = true
 
                 if let activePrompt = activePromptSegment,
                    subsumedUUIDs.contains(activePrompt.segmentUUID)
@@ -174,8 +249,21 @@ public struct SponsorBlockSkipController: Sendable, Equatable {
                     activePromptSegment = nil
                     decisions.append(.clearPrompt)
                 }
+                if activeMuteSegment != nil {
+                    let shouldRestoreUnmute = didInitiateMute && !isUserManuallyMuted
+                    activeMuteSegment = nil
+                    didInitiateMute = false
+                    if shouldRestoreUnmute {
+                        decisions.append(.setMuted(false, segment: nil))
+                    }
+                }
                 decisions.append(.seekTo(seconds: mergedEnd, event: event))
             }
+        }
+
+        // Do not emit stale pre-seek mute/prompt decisions on the tick an auto-skip fires.
+        guard !didEmitAutoSkip else {
+            return decisions
         }
 
         // 4. Mute segment enter / exit evaluation (`actionType == .mute`), preserving user mute state.
@@ -248,22 +336,25 @@ public struct SponsorBlockSkipController: Sendable, Equatable {
 
         let effectiveVideoId = videoId.isEmpty ? segment.videoId : videoId
         let referenceTime = max(lastObservedTimeSec ?? segment.startSec, segment.startSec)
-        let savedSec = max(0, segment.endSec - referenceTime)
+        let effectiveEnd = (lastObservedDurationSec > 0 && segment.endSec > lastObservedDurationSec)
+            ? lastObservedDurationSec
+            : segment.endSec
+        let savedSec = max(0, effectiveEnd - referenceTime)
 
         let event = SponsorSkipEvent(
             videoId: effectiveVideoId,
             segmentUUID: segment.segmentUUID,
             category: segment.category,
             startSec: segment.startSec,
-            endSec: segment.endSec,
+            endSec: effectiveEnd,
             savedSec: savedSec,
             skippedAt: Int(now)
         )
         lastSkippedEvent = event
         lastSkippedSegmentUUIDs = [segment.segmentUUID]
-        pendingSeekTarget = segment.endSec
+        pendingSeekTarget = effectiveEnd
         pendingSeekExpiresAt = now + Self.pendingSeekTimeoutSec
-        return .seekTo(seconds: segment.endSec, event: event)
+        return .seekTo(seconds: effectiveEnd, event: event)
     }
 
     /// Undoes the most recent skip, returning its `startSec`, keeping the undone segment locked
@@ -345,7 +436,7 @@ public struct SponsorBlockSkipController: Sendable, Equatable {
                       !skippedSegmentUUIDs.contains(segment.segmentUUID),
                       !isGraceLocked(segment.segmentUUID, at: now),
                       segment.endSec > segment.startSec,
-                      segment.startSec <= mergedEnd
+                      segment.startSec <= mergedEnd + Self.skipTailGuardSec
                 else {
                     continue
                 }

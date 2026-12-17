@@ -34,7 +34,7 @@ struct SQLiteSchemaAndCascadeTests {
         #expect(FileManager.default.fileExists(atPath: dbURL.path))
         #expect(try await store.journalMode().lowercased() == "wal")
         #expect(try await store.foreignKeysEnabled() == true)
-        #expect(DatabaseMigrator.latestVersion == 2)
+        #expect(DatabaseMigrator.latestVersion == 3)
         #expect(try await store.schemaVersion() == DatabaseMigrator.latestVersion)
 
         // Verify all 13 tables exist
@@ -60,11 +60,9 @@ struct SQLiteSchemaAndCascadeTests {
             #expect(found == table, "Expected table '\(table)' to exist")
         }
 
-        // Verify required v1 and v2 performance indexes exist
+        // Verify required v1, v2, and v3 performance indexes exist (redundant v1 duplicates dropped in v3)
         let expectedIndexes = [
             "idx_videos_channel_id",
-            "idx_videos_published_at",
-            "idx_epg_schedule_theme_start",
             "idx_sponsor_segments_video_id",
             "idx_watch_history_source_pct",
             "idx_watch_history_watched_at",
@@ -75,7 +73,9 @@ struct SQLiteSchemaAndCascadeTests {
             "idx_epg_schedule_theme_end",
             "idx_epg_schedule_end_time",
             "idx_epg_schedule_start_end",
-            "idx_sponsorblock_stats_skipped_at"
+            "idx_sponsorblock_stats_skipped_at",
+            "idx_channels_blocked",
+            "idx_channels_subscribed"
         ]
         for idx in expectedIndexes {
             let found = try await store.queryScalarString(
@@ -268,13 +268,15 @@ struct SQLiteSchemaAndCascadeTests {
         }
 
         let upgraded = try SQLiteDatabaseStore(url: dbURL)
-        #expect(try await upgraded.schemaVersion() == 2)
+        #expect(try await upgraded.schemaVersion() == 3)
         #expect(try await upgraded.fetchChannel(id: "UC_V1")?.title == "Legacy V1 Channel")
 
         for idx in [
             "idx_watch_history_source_pct",
             "idx_videos_channel_flags",
-            "idx_epg_schedule_theme_end"
+            "idx_epg_schedule_theme_end",
+            "idx_channels_blocked",
+            "idx_channels_subscribed"
         ] {
             let found = try await upgraded.queryScalarString(
                 "SELECT name FROM sqlite_master WHERE type = 'index' AND name = '\(idx)';"

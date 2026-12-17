@@ -178,13 +178,22 @@ public final class LoopbackOAuthServer: @unchecked Sendable {
                 return (listenFD, wakeupReadFD)
             }()
 
+            let clampedTimeoutSec: TimeInterval
+            if timeoutSec.isNaN {
+                clampedTimeoutSec = 60.0
+            } else if timeoutSec >= 3600.0 {
+                clampedTimeoutSec = 3600.0
+            } else {
+                clampedTimeoutSec = max(0.05, timeoutSec)
+            }
+
             return try await withCheckedThrowingContinuation { continuation in
                 DispatchQueue.global(qos: .userInitiated).async {
                     let outcome = self.runAcceptLoop(
                         listenFD: descriptors.listenFD,
                         wakeupReadFD: descriptors.wakeupReadFD,
                         expectedState: expectedState,
-                        timeoutSec: max(0.05, timeoutSec)
+                        timeoutSec: clampedTimeoutSec
                     )
 
                     self.lock.lock()
@@ -248,7 +257,7 @@ public final class LoopbackOAuthServer: @unchecked Sendable {
                 )
             }
 
-            let pollTimeoutMs = Int32(min(max(1, Int(remainingSec * 1000.0)), 250))
+            let pollTimeoutMs = Int32(min(max(1, Int(min(remainingSec, 1.0) * 1000.0)), 250))
             var pollFDs: [pollfd] = [
                 pollfd(fd: listenFD, events: Int16(POLLIN), revents: 0),
                 pollfd(fd: wakeupReadFD, events: Int16(POLLIN), revents: 0)
@@ -524,10 +533,12 @@ public final class LoopbackOAuthServer: @unchecked Sendable {
         }
 
         if let oauthError = queryMap["error"], !oauthError.isEmpty {
-            let description = queryMap["error_description"]
-            let detail = (description?.isEmpty == false)
-                ? "\(oauthError): \(description!)"
-                : oauthError
+            let detail: String
+            if let description = queryMap["error_description"], !description.isEmpty {
+                detail = "\(oauthError): \(description)"
+            } else {
+                detail = oauthError
+            }
             sendHTTPResponse(
                 to: clientFD,
                 wakeupReadFD: wakeupReadFD,
@@ -738,7 +749,7 @@ public final class LoopbackOAuthServer: @unchecked Sendable {
                 return .incomplete
             }
 
-            let pollTimeoutMs = Int32(min(max(1, Int(remainingSec * 1000.0)), 200))
+            let pollTimeoutMs = Int32(min(max(1, Int(min(remainingSec, 1.0) * 1000.0)), 200))
             var pollFDs: [pollfd] = [
                 pollfd(fd: clientFD, events: Int16(POLLIN), revents: 0),
                 pollfd(fd: wakeupReadFD, events: Int16(POLLIN), revents: 0)
@@ -836,7 +847,7 @@ public final class LoopbackOAuthServer: @unchecked Sendable {
                     break
                 }
 
-                let pollTimeoutMs = Int32(min(max(1, Int(remainingSec * 1000.0)), 200))
+                let pollTimeoutMs = Int32(min(max(1, Int(min(remainingSec, 1.0) * 1000.0)), 200))
                 var pollFDs: [pollfd] = [
                     pollfd(fd: clientFD, events: Int16(POLLOUT), revents: 0),
                     pollfd(fd: wakeupReadFD, events: Int16(POLLIN), revents: 0)

@@ -26,13 +26,17 @@ public actor YouTubeDataAPIClient: YouTubeDataAPIClienting {
     public static let maxRateLimitCooldownSec: Int = 300
 
     public static let defaultURLSession: URLSession = {
-        let config = URLSessionConfiguration.default
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
         config.timeoutIntervalForRequest = requestTimeoutInterval
         config.timeoutIntervalForResource = resourceTimeoutInterval
         return URLSession(configuration: config)
     }()
 
     private static let subscriptionsPageSize = 50
+    private static let maxSubscriptionPages = 200
     private static let videosBatchSize = 50
     private static let searchMaxResults = 25
 
@@ -131,8 +135,10 @@ public actor YouTubeDataAPIClient: YouTubeDataAPIClienting {
         var fetchedIndexById: [String: Int] = [:]
         var seenPageTokens: Set<String> = []
         var nextPageToken: String? = nil
+        var pagesFetched = 0
 
         repeat {
+            pagesFetched += 1
             var queryItems = [
                 URLQueryItem(name: "part", value: "snippet"),
                 URLQueryItem(name: "mine", value: "true"),
@@ -173,7 +179,8 @@ public actor YouTubeDataAPIClient: YouTubeDataAPIClienting {
                 }
             }
 
-            if let token = Self.nonEmptyTrimmed(page.nextPageToken),
+            if pagesFetched < Self.maxSubscriptionPages,
+               let token = Self.nonEmptyTrimmed(page.nextPageToken),
                seenPageTokens.insert(token).inserted
             {
                 nextPageToken = token
@@ -493,7 +500,10 @@ public actor YouTubeDataAPIClient: YouTubeDataAPIClienting {
                         ?? 0
 
                     let effectiveDurationSec: Int
-                    if let existing, existing.effectiveDurationSec > 0 {
+                    if let existing,
+                       existing.effectiveDurationSec > 0,
+                       existing.rawDurationSec == rawDurationSec
+                    {
                         effectiveDurationSec = existing.effectiveDurationSec
                     } else {
                         effectiveDurationSec = rawDurationSec

@@ -60,6 +60,10 @@ public enum ConfigConstants {
     public static let cloudKitContainerId: String = "iCloud.com.astundzia.tubeguide"
     /// Default EPG horizontal zoom scale (1 minute = 8 pt).
     public static let defaultEPGZoomPointsPerMinute: Double = 8.0
+    /// Minimum EPG horizontal zoom scale (1 minute = 4 pt).
+    public static let minEPGZoomPointsPerMinute: Double = 4.0
+    /// Maximum EPG horizontal zoom scale (1 minute = 16 pt).
+    public static let maxEPGZoomPointsPerMinute: Double = 16.0
     /// Minimum effective slot duration in seconds after SponsorBlock adjustment.
     public static let minEffectiveDurationSec: Int = 60
 }

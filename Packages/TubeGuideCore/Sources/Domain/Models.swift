@@ -702,6 +702,10 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
     public var launchAtLogin: Bool
     public var cloudKitSyncEnabled: Bool
     public var syncAuthSessionsViaICloud: Bool
+    public var resumePartiallyWatchedVideos: Bool
+    public var skipEndScreenEnabled: Bool
+    public var skipEndScreenLeadSeconds: Int
+    public var maxNormalizationBoostDb: Double
 
     public static let defaultSponsorBlockRules: [SponsorCategory: SponsorCategoryBehavior] = [
         .sponsor: .autoSkip,
@@ -735,11 +739,15 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
         epgZoomPointsPerMinute: Double = ConfigConstants.defaultEPGZoomPointsPerMinute,
         launchAtLogin: Bool = false,
         cloudKitSyncEnabled: Bool = true,
-        syncAuthSessionsViaICloud: Bool = true
+        syncAuthSessionsViaICloud: Bool = true,
+        resumePartiallyWatchedVideos: Bool = true,
+        skipEndScreenEnabled: Bool = true,
+        skipEndScreenLeadSeconds: Int = 5,
+        maxNormalizationBoostDb: Double = 6.0
     ) {
         self.doNotReplayWatched = doNotReplayWatched
         self.recordWatchHistory = recordWatchHistory
-        self.watchedThresholdPct = watchedThresholdPct
+        self.watchedThresholdPct = min(100, max(5, watchedThresholdPct))
         self.viewPriority = viewPriority
         self.preferSubscribedRatio = min(1.0, max(0.0, preferSubscribedRatio))
         self.dynamicCreatorVariety = dynamicCreatorVariety
@@ -753,11 +761,17 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
         self.channelTuningMode = channelTuningMode
         self.sponsorBlockEnabled = sponsorBlockEnabled
         self.sponsorBlockCategoryRules = sponsorBlockCategoryRules
-        self.rssPollIntervalSec = rssPollIntervalSec
-        self.epgZoomPointsPerMinute = epgZoomPointsPerMinute
+        self.rssPollIntervalSec = min(86_400, max(60, rssPollIntervalSec))
+        let safeZoom = epgZoomPointsPerMinute.isFinite ? epgZoomPointsPerMinute : ConfigConstants.defaultEPGZoomPointsPerMinute
+        self.epgZoomPointsPerMinute = min(ConfigConstants.maxEPGZoomPointsPerMinute, max(ConfigConstants.minEPGZoomPointsPerMinute, safeZoom))
         self.launchAtLogin = launchAtLogin
         self.cloudKitSyncEnabled = cloudKitSyncEnabled
         self.syncAuthSessionsViaICloud = syncAuthSessionsViaICloud
+        self.resumePartiallyWatchedVideos = resumePartiallyWatchedVideos
+        self.skipEndScreenEnabled = skipEndScreenEnabled
+        self.skipEndScreenLeadSeconds = min(30, max(1, skipEndScreenLeadSeconds))
+        let safeMaxBoost = maxNormalizationBoostDb.isFinite ? maxNormalizationBoostDb : 6.0
+        self.maxNormalizationBoostDb = min(ConfigConstants.audioNormMaxMakeupGainDb, max(0.0, safeMaxBoost))
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -782,6 +796,10 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
         case launchAtLogin
         case cloudKitSyncEnabled
         case syncAuthSessionsViaICloud
+        case resumePartiallyWatchedVideos
+        case skipEndScreenEnabled
+        case skipEndScreenLeadSeconds
+        case maxNormalizationBoostDb
     }
 
     public init(from decoder: Decoder) throws {
@@ -789,7 +807,8 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
         let defaults = CurationSettings()
         self.doNotReplayWatched = try container.decodeIfPresent(Bool.self, forKey: .doNotReplayWatched) ?? defaults.doNotReplayWatched
         self.recordWatchHistory = try container.decodeIfPresent(Bool.self, forKey: .recordWatchHistory) ?? defaults.recordWatchHistory
-        self.watchedThresholdPct = try container.decodeIfPresent(Int.self, forKey: .watchedThresholdPct) ?? defaults.watchedThresholdPct
+        let rawThreshold = try container.decodeIfPresent(Int.self, forKey: .watchedThresholdPct) ?? defaults.watchedThresholdPct
+        self.watchedThresholdPct = min(100, max(5, rawThreshold))
         self.viewPriority = try container.decodeIfPresent(ViewPriorityLevel.self, forKey: .viewPriority) ?? defaults.viewPriority
         let ratio = try container.decodeIfPresent(Double.self, forKey: .preferSubscribedRatio) ?? defaults.preferSubscribedRatio
         self.preferSubscribedRatio = min(1.0, max(0.0, ratio))
@@ -804,11 +823,23 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
         self.channelTuningMode = try container.decodeIfPresent(ChannelTuningMode.self, forKey: .channelTuningMode) ?? defaults.channelTuningMode
         self.sponsorBlockEnabled = try container.decodeIfPresent(Bool.self, forKey: .sponsorBlockEnabled) ?? defaults.sponsorBlockEnabled
         self.sponsorBlockCategoryRules = try container.decodeIfPresent([SponsorCategory: SponsorCategoryBehavior].self, forKey: .sponsorBlockCategoryRules) ?? defaults.sponsorBlockCategoryRules
-        self.rssPollIntervalSec = try container.decodeIfPresent(Int.self, forKey: .rssPollIntervalSec) ?? defaults.rssPollIntervalSec
-        self.epgZoomPointsPerMinute = try container.decodeIfPresent(Double.self, forKey: .epgZoomPointsPerMinute) ?? defaults.epgZoomPointsPerMinute
+        let rawPoll = try container.decodeIfPresent(Int.self, forKey: .rssPollIntervalSec) ?? defaults.rssPollIntervalSec
+        self.rssPollIntervalSec = min(86_400, max(60, rawPoll))
+        let rawZoom = try container.decodeIfPresent(Double.self, forKey: .epgZoomPointsPerMinute) ?? defaults.epgZoomPointsPerMinute
+        self.epgZoomPointsPerMinute = rawZoom.isFinite
+            ? min(ConfigConstants.maxEPGZoomPointsPerMinute, max(ConfigConstants.minEPGZoomPointsPerMinute, rawZoom))
+            : defaults.epgZoomPointsPerMinute
         self.launchAtLogin = try container.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? defaults.launchAtLogin
         self.cloudKitSyncEnabled = try container.decodeIfPresent(Bool.self, forKey: .cloudKitSyncEnabled) ?? defaults.cloudKitSyncEnabled
         self.syncAuthSessionsViaICloud = try container.decodeIfPresent(Bool.self, forKey: .syncAuthSessionsViaICloud) ?? defaults.syncAuthSessionsViaICloud
+        self.resumePartiallyWatchedVideos = try container.decodeIfPresent(Bool.self, forKey: .resumePartiallyWatchedVideos) ?? defaults.resumePartiallyWatchedVideos
+        self.skipEndScreenEnabled = try container.decodeIfPresent(Bool.self, forKey: .skipEndScreenEnabled) ?? defaults.skipEndScreenEnabled
+        let rawLead = try container.decodeIfPresent(Int.self, forKey: .skipEndScreenLeadSeconds) ?? defaults.skipEndScreenLeadSeconds
+        self.skipEndScreenLeadSeconds = min(30, max(1, rawLead))
+        let rawMaxBoost = try container.decodeIfPresent(Double.self, forKey: .maxNormalizationBoostDb) ?? defaults.maxNormalizationBoostDb
+        self.maxNormalizationBoostDb = rawMaxBoost.isFinite
+            ? min(ConfigConstants.audioNormMaxMakeupGainDb, max(0.0, rawMaxBoost))
+            : defaults.maxNormalizationBoostDb
     }
 
     public func effectiveAudioMode(for themeId: String?) -> AudioNormalizationMode {
@@ -840,13 +871,18 @@ public enum PausedWatchHistoryRegistry {
     public static let settingKey = "paused_watch_ignored_video_ids"
     public static let maxStoredEntries = 2_000
 
-    public static func load(from store: any SettingsRepository) async -> [String] {
-        guard let row = try? await store.fetchSetting(key: settingKey),
-              let data = row.valueJSON.data(using: .utf8),
-              let ids = try? JSONDecoder().decode([String].self, from: data) else {
+    private static func loadStrict(from store: any SettingsRepository) async throws -> [String] {
+        guard let row = try await store.fetchSetting(key: settingKey) else {
             return []
         }
-        return ids
+        guard let data = row.valueJSON.data(using: .utf8) else {
+            throw DomainError.decodingError("Invalid UTF-8 in paused watch registry.")
+        }
+        return try JSONDecoder().decode([String].self, from: data)
+    }
+
+    public static func load(from store: any SettingsRepository) async -> [String] {
+        (try? await loadStrict(from: store)) ?? []
     }
 
     public static func loadSet(from store: any SettingsRepository) async -> Set<String> {
@@ -856,7 +892,10 @@ public enum PausedWatchHistoryRegistry {
     @discardableResult
     public static func add(videoId: String, in store: any SettingsRepository, now: Int) async -> Set<String> {
         let trimmed = videoId.trimmingCharacters(in: .whitespacesAndNewlines)
-        var ids = await load(from: store)
+        guard let loaded = try? await loadStrict(from: store) else {
+            return []
+        }
+        var ids = loaded
         guard !trimmed.isEmpty else { return Set(ids) }
         if !ids.contains(trimmed) {
             ids.append(trimmed)
@@ -871,7 +910,10 @@ public enum PausedWatchHistoryRegistry {
     @discardableResult
     public static func remove(videoId: String, in store: any SettingsRepository, now: Int) async -> Set<String> {
         let trimmed = videoId.trimmingCharacters(in: .whitespacesAndNewlines)
-        var ids = await load(from: store)
+        guard let loaded = try? await loadStrict(from: store) else {
+            return []
+        }
+        var ids = loaded
         let before = ids.count
         ids.removeAll { $0 == trimmed }
         if ids.count != before {
@@ -882,6 +924,126 @@ public enum PausedWatchHistoryRegistry {
 
     private static func persist(_ ids: [String], in store: any SettingsRepository, now: Int) async {
         guard let data = try? JSONEncoder().encode(ids),
+              let json = String(data: data, encoding: .utf8) else {
+            return
+        }
+        try? await store.saveSetting(key: settingKey, valueJSON: json, updatedAt: now)
+    }
+}
+
+/// Persisted snapshot of the user's last active unfinished playback position so reopening
+/// TubeGuide restores the exact TV Guide channel, video at the front of the timeline, and timestamp.
+public struct LastPlaybackSession: Sendable, Codable, Equatable {
+    public static let settingKey = "last_playback_session"
+
+    public var themeId: String
+    public var videoId: String
+    public var positionSec: Double
+    public var durationSec: Double
+    public var savedAt: Int
+
+    public init(
+        themeId: String,
+        videoId: String,
+        positionSec: Double,
+        durationSec: Double,
+        savedAt: Int
+    ) {
+        self.themeId = themeId
+        self.videoId = videoId
+        self.positionSec = positionSec.isFinite ? max(0, positionSec) : 0
+        self.durationSec = durationSec.isFinite ? max(0, durationSec) : 0
+        self.savedAt = savedAt
+    }
+
+    public static func load(from store: any SettingsRepository) async -> LastPlaybackSession? {
+        guard let row = try? await store.fetchSetting(key: settingKey),
+              !row.valueJSON.isEmpty,
+              let data = row.valueJSON.data(using: .utf8),
+              let session = try? JSONDecoder().decode(LastPlaybackSession.self, from: data),
+              !session.videoId.isEmpty,
+              !session.themeId.isEmpty else {
+            return nil
+        }
+        return session
+    }
+
+    public static func save(_ session: LastPlaybackSession, in store: any SettingsRepository) async {
+        guard let data = try? JSONEncoder().encode(session),
+              let json = String(data: data, encoding: .utf8) else {
+            return
+        }
+        try? await store.saveSetting(key: settingKey, valueJSON: json, updatedAt: session.savedAt)
+    }
+
+    public static func clear(in store: any SettingsRepository, now: Int) async {
+        try? await store.saveSetting(key: settingKey, valueJSON: "", updatedAt: now)
+    }
+}
+
+/// Bounded durable store of partial playback positions keyed by YouTube `videoId`,
+/// allowing previously started unfinished videos to resume where the user left off
+/// (even months later) without polluting `watch_history` before the watched threshold.
+public enum PlaybackResumeStore: Sendable {
+    public static let settingKey = "playback_resume_positions_v1"
+    public static let maxEntries = 2_000
+
+    public struct Entry: Sendable, Codable, Equatable {
+        public var positionSec: Int
+        public var durationSec: Int
+        public var updatedAt: Int
+
+        public init(positionSec: Int, durationSec: Int, updatedAt: Int) {
+            self.positionSec = max(0, positionSec)
+            self.durationSec = max(0, durationSec)
+            self.updatedAt = updatedAt
+        }
+    }
+
+    public static func loadAll(from store: any SettingsRepository) async -> [String: Entry] {
+        (try? await loadAllStrict(from: store)) ?? [:]
+    }
+
+    private static func loadAllStrict(from store: any SettingsRepository) async throws -> [String: Entry] {
+        guard let row = try await store.fetchSetting(key: settingKey),
+              !row.valueJSON.isEmpty,
+              let data = row.valueJSON.data(using: .utf8) else {
+            return [:]
+        }
+        return try JSONDecoder().decode([String: Entry].self, from: data)
+    }
+
+    public static func positionSeconds(for videoId: String, in store: any SettingsRepository) async -> Int? {
+        guard !videoId.isEmpty else { return nil }
+        return await loadAll(from: store)[videoId]?.positionSec
+    }
+
+    public static func save(
+        videoId: String,
+        positionSec: Int,
+        durationSec: Int,
+        now: Int,
+        in store: any SettingsRepository
+    ) async {
+        guard !videoId.isEmpty, positionSec >= 5 else { return }
+        guard var map = try? await loadAllStrict(from: store) else { return }
+        map[videoId] = Entry(positionSec: positionSec, durationSec: durationSec, updatedAt: now)
+        if map.count > maxEntries {
+            let sortedKeys = map.sorted { $0.value.updatedAt > $1.value.updatedAt }
+            map = Dictionary(uniqueKeysWithValues: sortedKeys.prefix(maxEntries).map { ($0.key, $0.value) })
+        }
+        await persist(map, in: store, now: now)
+    }
+
+    public static func remove(videoId: String, now: Int, in store: any SettingsRepository) async {
+        guard !videoId.isEmpty else { return }
+        guard var map = try? await loadAllStrict(from: store) else { return }
+        guard map.removeValue(forKey: videoId) != nil else { return }
+        await persist(map, in: store, now: now)
+    }
+
+    private static func persist(_ map: [String: Entry], in store: any SettingsRepository, now: Int) async {
+        guard let data = try? JSONEncoder().encode(map),
               let json = String(data: data, encoding: .utf8) else {
             return
         }
@@ -1122,8 +1284,9 @@ public struct PlayerTelemetry: Sendable, Codable, Equatable {
     }
 
     public var percentWatched: Int {
-        guard durationSec > 0 else { return 0 }
-        return min(100, max(0, Int((currentTimeSec / durationSec) * 100.0)))
+        guard durationSec.isFinite, durationSec > 0, currentTimeSec.isFinite else { return 0 }
+        let ratio = min(1.0, max(0.0, currentTimeSec / durationSec))
+        return min(100, max(0, Int(ratio * 100.0)))
     }
 }
 

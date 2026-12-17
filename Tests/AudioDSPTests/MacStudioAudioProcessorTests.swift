@@ -328,5 +328,23 @@ struct MacStudioAudioProcessorTests {
         }
         #expect(rms(nightOut) > rms(stdOut) * 1.15)
     }
+
+    @Test("maxBoostDb strictly caps upward normalization gain to prevent vocal over-amplification")
+    func maxBoostCapLimitsUpwardGain() {
+        let proc = MacStudioAudioProcessor(
+            sampleRate: 48_000.0,
+            initialAudioMode: .standardBroadcast,
+            initialSpeechMode: .off,
+            initialMaxBoostDb: 4.0
+        )
+        proc.setContentLoudnessDb(-32.0)
+        let veryQuiet = makeSine(frequencyHz: 440.0, amplitude: 0.02, frames: 4_800)
+        for _ in 0..<80 {
+            _ = proc.processBuffers(left: veryQuiet, right: veryQuiet)
+        }
+        let telemetry = proc.currentTelemetry().telemetry
+        #expect(telemetry.gainDb <= 4.05)
+        #expect(telemetry.gainDb >= 3.0)
+    }
 }
 #endif

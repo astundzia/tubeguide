@@ -9,6 +9,11 @@ public actor RemoteAPIServer {
     private static let maxConcurrentConnections = 32
     private static let requestTimeoutNanoseconds: UInt64 = 5_000_000_000
 
+    private struct StartWaitState: Sendable {
+        var continuation: CheckedContinuation<UInt16, Error>?
+        var result: Result<UInt16, Error>?
+    }
+
     private let listenerQueue = DispatchQueue(label: "com.tubeguide.remote-api.listener")
     private var listener: NWListener?
     private var pendingStartCancel: (@Sendable () -> Void)?
@@ -16,8 +21,19 @@ public actor RemoteAPIServer {
     private var configuration: RemoteAPIConfiguration?
     private var handler: (any RemoteAPIControlHandler)?
     private var boundPort: UInt16?
+    private var startGeneration: UInt64 = 0
 
     public init() {}
+
+    deinit {
+        pendingStartCancel?()
+        listener?.stateUpdateHandler = nil
+        listener?.newConnectionHandler = nil
+        listener?.cancel()
+        for connection in activeConnections.values {
+            connection.cancel()
+        }
+    }
 
     public var isRunning: Bool {
         listener != nil && boundPort != nil
@@ -34,13 +50,17 @@ public actor RemoteAPIServer {
         configuration: RemoteAPIConfiguration,
         handler: any RemoteAPIControlHandler
     ) async throws -> UInt16 {
-        await stop()
+        startGeneration &+= 1
+        let myGeneration = startGeneration
+        teardownCurrentListenerAndConnections(clearConfiguration: true)
 
         guard configuration.isEnabled else {
             self.configuration = configuration
             self.handler = handler
             return 0
         }
+
+        try Task.checkCancellation()
 
         let parameters = NWParameters.tcp
         parameters.allowLocalEndpointReuse = true
@@ -71,55 +91,113 @@ public actor RemoteAPIServer {
         self.handler = handler
         self.listener = listener
 
+        let waitState = OSAllocatedUnfairLock<StartWaitState>(initialState: StartWaitState())
+        let finishStart: @Sendable (Result<UInt16, Error>) -> Void = { result in
+            let continuationToResume: CheckedContinuation<UInt16, Error>? = waitState.withLock { state in
+                guard state.result == nil else { return nil }
+                state.result = result
+                let cont = state.continuation
+                state.continuation = nil
+                return cont
+            }
+            continuationToResume?.resume(with: result)
+        }
+
+        self.pendingStartCancel = {
+            finishStart(.failure(CancellationError()))
+        }
+
+        let hasBecomeReady = OSAllocatedUnfairLock<Bool>(initialState: false)
+
         let actualPort: UInt16
         do {
-            actualPort = try await withCheckedThrowingContinuation { continuation in
-                let resumed = OSAllocatedUnfairLock<Bool>(initialState: false)
-                let resumeOnce: @Sendable (Result<UInt16, Error>) -> Void = { result in
-                    let shouldResume = resumed.withLock { flag -> Bool in
-                        if flag { return false }
-                        flag = true
-                        return true
+            actualPort = try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    let immediateResult: Result<UInt16, Error>? = waitState.withLock { state in
+                        if let existing = state.result {
+                            return existing
+                        }
+                        state.continuation = continuation
+                        return nil
                     }
-                    guard shouldResume else { return }
-                    continuation.resume(with: result)
-                }
-
-                self.pendingStartCancel = {
-                    resumeOnce(.failure(CancellationError()))
-                }
-
-                listener.stateUpdateHandler = { state in
-                    switch state {
-                    case .ready:
-                        let port = listener.port?.rawValue ?? configuration.port
-                        resumeOnce(.success(port))
-                    case .failed(let error):
-                        resumeOnce(.failure(error))
-                    case .cancelled:
-                        resumeOnce(.failure(CancellationError()))
-                    default:
-                        break
+                    if let immediateResult {
+                        continuation.resume(with: immediateResult)
+                        return
                     }
-                }
 
-                listener.newConnectionHandler = { [weak self] connection in
-                    Task { await self?.acceptConnection(connection) }
-                }
+                    listener.stateUpdateHandler = { [weak self, weak listener] state in
+                        switch state {
+                        case .ready:
+                            hasBecomeReady.withLock { $0 = true }
+                            let port = listener?.port?.rawValue ?? configuration.port
+                            finishStart(.success(port))
+                        case .failed(let error):
+                            let alreadyReady = hasBecomeReady.withLock { $0 }
+                            finishStart(.failure(error))
+                            if alreadyReady {
+                                Task { [weak self] in
+                                    await self?.handleListenerFailure(generation: myGeneration)
+                                }
+                            }
+                        case .cancelled:
+                            finishStart(.failure(CancellationError()))
+                        default:
+                            break
+                        }
+                    }
 
-                listener.start(queue: self.listenerQueue)
+                    listener.newConnectionHandler = { [weak self] connection in
+                        guard let self else {
+                            connection.cancel()
+                            return
+                        }
+                        Task {
+                            await self.acceptConnection(connection, generation: myGeneration)
+                        }
+                    }
+
+                    listener.start(queue: self.listenerQueue)
+                }
+            } onCancel: {
+                finishStart(.failure(CancellationError()))
             }
-            self.pendingStartCancel = nil
+
+            if self.startGeneration == myGeneration {
+                self.pendingStartCancel = nil
+            }
         } catch {
-            self.pendingStartCancel = nil
             listener.stateUpdateHandler = nil
             listener.newConnectionHandler = nil
             listener.cancel()
-            if self.listener === listener {
-                self.listener = nil
-                self.boundPort = nil
+            if self.startGeneration == myGeneration {
+                self.pendingStartCancel = nil
+                if self.listener === listener {
+                    self.listener = nil
+                    self.boundPort = nil
+                    self.configuration = nil
+                    self.handler = nil
+                }
             }
             throw error
+        }
+
+        guard self.startGeneration == myGeneration,
+              self.listener === listener,
+              !Task.isCancelled
+        else {
+            listener.stateUpdateHandler = nil
+            listener.newConnectionHandler = nil
+            listener.cancel()
+            if self.startGeneration == myGeneration {
+                self.pendingStartCancel = nil
+                if self.listener === listener {
+                    self.listener = nil
+                    self.boundPort = nil
+                    self.configuration = nil
+                    self.handler = nil
+                }
+            }
+            throw CancellationError()
         }
 
         self.boundPort = actualPort
@@ -131,6 +209,17 @@ public actor RemoteAPIServer {
     }
 
     public func stop() async {
+        startGeneration &+= 1
+        teardownCurrentListenerAndConnections(clearConfiguration: true)
+    }
+
+    private func handleListenerFailure(generation: UInt64) {
+        guard startGeneration == generation else { return }
+        startGeneration &+= 1
+        teardownCurrentListenerAndConnections(clearConfiguration: true)
+    }
+
+    private func teardownCurrentListenerAndConnections(clearConfiguration: Bool) {
         let cancelPending = pendingStartCancel
         pendingStartCancel = nil
         cancelPending?()
@@ -140,6 +229,10 @@ public actor RemoteAPIServer {
         listener?.cancel()
         listener = nil
         boundPort = nil
+        if clearConfiguration {
+            configuration = nil
+            handler = nil
+        }
 
         let openConnections = Array(activeConnections.values)
         activeConnections.removeAll()
@@ -150,7 +243,11 @@ public actor RemoteAPIServer {
 
     // MARK: - Connection Lifecycle
 
-    private func acceptConnection(_ connection: NWConnection) {
+    private func acceptConnection(_ connection: NWConnection, generation: UInt64) {
+        guard listener != nil, startGeneration == generation else {
+            connection.cancel()
+            return
+        }
         if activeConnections.count >= Self.maxConcurrentConnections {
             connection.cancel()
             return
@@ -161,7 +258,11 @@ public actor RemoteAPIServer {
         connection.start(queue: listenerQueue)
 
         Task { [weak self] in
-            await self?.serveConnection(connection, key: key)
+            guard let self else {
+                connection.cancel()
+                return
+            }
+            await self.serveConnection(connection, key: key, generation: generation)
         }
     }
 
@@ -169,7 +270,11 @@ public actor RemoteAPIServer {
         activeConnections.removeValue(forKey: key)
     }
 
-    private func serveConnection(_ connection: NWConnection, key: ObjectIdentifier) async {
+    private func serveConnection(
+        _ connection: NWConnection,
+        key: ObjectIdentifier,
+        generation: UInt64
+    ) async {
         defer {
             removeConnection(key: key)
             connection.cancel()
@@ -214,7 +319,9 @@ public actor RemoteAPIServer {
             }
         }
 
-        guard let request = parsedRequest,
+        guard listener != nil,
+              startGeneration == generation,
+              let request = parsedRequest,
               let token = configuration?.bearerToken,
               let handler else {
             return
@@ -243,9 +350,14 @@ public actor RemoteAPIServer {
     private func sendResponse(_ response: RemoteHTTPResponse, on connection: NWConnection) async {
         let wireData = response.serializedHTTPData()
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            connection.send(content: wireData, completion: .contentProcessed { _ in
-                continuation.resume()
-            })
+            connection.send(
+                content: wireData,
+                contentContext: .finalMessage,
+                isComplete: true,
+                completion: .contentProcessed { _ in
+                    continuation.resume()
+                }
+            )
         }
     }
 }

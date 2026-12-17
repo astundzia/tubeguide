@@ -57,11 +57,12 @@ public struct GoogleTakeoutImporter: HistoryImporting, Sendable {
 
         while true {
             try Task.checkCancellation()
-            let chunk: Data?
-            do {
-                chunk = try handle.read(upToCount: chunkSize)
-            } catch {
-                throw DomainError.invalidInput("Unable to read Takeout file at \(url.path): \(error.localizedDescription)")
+            let chunk: Data? = try autoreleasepool {
+                do {
+                    return try handle.read(upToCount: chunkSize)
+                } catch {
+                    throw DomainError.invalidInput("Unable to read Takeout file at \(url.path): \(error.localizedDescription)")
+                }
             }
             guard let chunk, !chunk.isEmpty else {
                 break
@@ -145,9 +146,24 @@ private struct ImportSession {
     }
 
     mutating func processChunk(_ chunk: Data) async throws {
-        let elements = try scanner.feed(chunk)
-        for element in elements {
-            try await handleElement(element)
+        let elements: [StreamingJSONArrayScanner.ScannedElement] = try autoreleasepool {
+            try scanner.feed(chunk)
+        }
+        var index = 0
+        while index < elements.count {
+            let needsFlush: Bool = try autoreleasepool {
+                while index < elements.count {
+                    let element = elements[index]
+                    index += 1
+                    if try handleElementSynchronously(element) {
+                        return true
+                    }
+                }
+                return false
+            }
+            if needsFlush {
+                try await flushPendingBatch()
+            }
         }
     }
 
@@ -162,7 +178,7 @@ private struct ImportSession {
         )
     }
 
-    private mutating func handleElement(_ element: StreamingJSONArrayScanner.ScannedElement) async throws {
+    private mutating func handleElementSynchronously(_ element: StreamingJSONArrayScanner.ScannedElement) throws -> Bool {
         totalEntries += 1
 
         switch element.kind {
@@ -174,7 +190,7 @@ private struct ImportSession {
                 throw DomainError.decodingError("Invalid JSON element in Takeout array: \(error.localizedDescription)")
             }
             malformedCount += 1
-            return
+            return false
 
         case .object:
             let rawEntry: RawTakeoutEntry
@@ -185,13 +201,13 @@ private struct ImportSession {
                 case .typeMismatch, .valueNotFound, .keyNotFound:
                     // Syntactically valid JSON object with incompatible Takeout field types.
                     malformedCount += 1
-                    return
+                    return false
                 case .dataCorrupted(let context):
                     if !context.codingPath.isEmpty || Self.isStringEncodingOrSurrogateError(context) {
                         // Tolerate field-level Unicode/surrogate errors in a single entry title
                         // rather than aborting a multi-batch import mid-commit.
                         malformedCount += 1
-                        return
+                        return false
                     }
                     throw DomainError.decodingError("Invalid JSON object in Takeout array: \(context.debugDescription)")
                 @unknown default:
@@ -207,7 +223,7 @@ private struct ImportSession {
                   let watchedAt = ISO8601TimestampParser.parseUnixSeconds(rawTime)
             else {
                 malformedCount += 1
-                return
+                return false
             }
 
             if !cachedMetadataVideoIds.contains(videoId),
@@ -237,9 +253,7 @@ private struct ImportSession {
                 pendingBatch[videoId] = watchedAt
             }
 
-            if pendingOrder.count >= batchSize || pendingMetadata.count >= batchSize {
-                try await flushPendingBatch()
-            }
+            return pendingOrder.count >= batchSize || pendingMetadata.count >= batchSize
         }
     }
 
@@ -417,8 +431,14 @@ private struct ImportSession {
         }
 
         let subtitle = raw.subtitles?.first
-        let channelTitle = subtitle?.name?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedChannelTitle = (channelTitle?.isEmpty == false) ? channelTitle! : "YouTube Creator"
+        let resolvedChannelTitle: String
+        if let channelTitle = subtitle?.name?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !channelTitle.isEmpty
+        {
+            resolvedChannelTitle = channelTitle
+        } else {
+            resolvedChannelTitle = "YouTube Creator"
+        }
         let channelId = extractChannelID(from: subtitle?.url)
             ?? "takeout-ch-\(slugify(resolvedChannelTitle))"
 

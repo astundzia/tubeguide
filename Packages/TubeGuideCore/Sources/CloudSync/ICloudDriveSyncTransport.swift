@@ -240,6 +240,14 @@ public actor ICloudDriveSyncTransport: CloudSyncTransport, GuideSnapshotTranspor
         var seenRevisionsByDevice: [String: UInt64]
     }
 
+    private struct MediaCatalogSidecarMetadata: Sendable, Codable, Equatable {
+        var schemaVersion: Int
+        var deviceId: String
+        var revision: UInt64
+        var updatedAt: Int
+        var contentHash: String
+    }
+
     private let syncDirectoryURL: URL
     private let availabilityProbeURL: URL
     private let usesDefaultICloudDriveRoot: Bool
@@ -583,6 +591,13 @@ public actor ICloudDriveSyncTransport: CloudSyncTransport, GuideSnapshotTranspor
         highestKnownSnapshotRevision = max(highestKnownSnapshotRevision, stamped.revision)
     }
 
+    /// Scans all per-device Guide Snapshot files in `guide-snapshots/` once and returns every
+    /// valid supported snapshot.
+    public func loadAllGuideSnapshots() async -> [CloudGuideSnapshot] {
+        guard await checkAccountAvailability() else { return [] }
+        return (try? await readAllGuideSnapshots()) ?? []
+    }
+
     /// Scans all per-device Guide Snapshot files in `guide-snapshots/` and returns the
     /// deterministically newest non-empty supported snapshot by `(generatedAt, revision, deviceId)`.
     public func loadLatestGuideSnapshot(excludingOwnDevice: Bool) async -> CloudGuideSnapshot? {
@@ -634,7 +649,9 @@ public actor ICloudDriveSyncTransport: CloudSyncTransport, GuideSnapshotTranspor
     // MARK: - Compressed Per-Device Media Catalog Sync (Videos & Channels)
 
     /// Writes this device's full cached channels & videos catalog (including Takeout metadata)
-    /// as a zlib-compressed file (`video-catalogs/<deviceId>.json.zlib`) with monotonic revisions.
+    /// as a zlib-compressed file (`video-catalogs/<deviceId>.json.zlib`) alongside a tiny
+    /// `<deviceId>.meta.json` sidecar with monotonic revisions. Never silently resets revision
+    /// to `1` on a transient decode failure of the existing catalog.
     public func saveMediaCatalog(_ catalog: CloudMediaCatalog) async throws {
         guard await checkAccountAvailability() else {
             throw DomainError.syncError("iCloud Drive is unavailable on this Mac.")
@@ -643,20 +660,61 @@ public actor ICloudDriveSyncTransport: CloudSyncTransport, GuideSnapshotTranspor
 
         let dir = try await ensureVideoCatalogsDirectory()
         let ownFileURL = dir.appendingPathComponent("\(deviceId).json.zlib", isDirectory: false)
+        let ownMetaURL = dir.appendingPathComponent("\(deviceId).meta.json", isDirectory: false)
         try await ensureNotEvictedPlaceholder(at: ownFileURL)
+        try await ensureNotEvictedPlaceholder(at: ownMetaURL)
 
         var stamped = catalog
         stamped.deviceId = deviceId
-        if let existingCompressed = try await readCoordinatedData(at: ownFileURL),
-           let existingRaw = Self.decompressZlib(existingCompressed),
-           let existing = try? decoder.decode(CloudMediaCatalog.self, from: existingRaw) {
-            guard existing.schemaVersion <= CloudMediaCatalog.currentSchemaVersion else {
+
+        // Prefer the tiny sidecar metadata to determine our prior revision without decompressing
+        // our own multi-megabyte `.json.zlib` file on every publish.
+        var resolvedPriorRevision: UInt64?
+        if let metaData = try await readCoordinatedData(at: ownMetaURL) {
+            if let existingMeta = try? decoder.decode(MediaCatalogSidecarMetadata.self, from: metaData) {
+                guard existingMeta.schemaVersion <= CloudMediaCatalog.currentSchemaVersion else {
+                    throw DomainError.syncError(
+                        "Own iCloud Drive video catalog metadata '\(ownMetaURL.lastPathComponent)' uses newer schemaVersion \(existingMeta.schemaVersion); refusing to downgrade."
+                    )
+                }
+                highestKnownCatalogRevision = max(highestKnownCatalogRevision, existingMeta.revision)
+                resolvedPriorRevision = existingMeta.revision
+            }
+        }
+
+        if let priorRevision = resolvedPriorRevision {
+            stamped.revision = max(catalog.revision, priorRevision + 1, highestKnownCatalogRevision + 1)
+        } else if let existingCompressed = try await readCoordinatedData(at: ownFileURL) {
+            do {
+                guard let existingRaw = Self.decompressZlib(existingCompressed) else {
+                    throw DomainError.decodingError("Failed to decompress existing zlib media catalog.")
+                }
+                let existing = try decoder.decode(CloudMediaCatalog.self, from: existingRaw)
+                guard existing.schemaVersion <= CloudMediaCatalog.currentSchemaVersion else {
+                    throw DomainError.syncError(
+                        "Own iCloud Drive video catalog '\(ownFileURL.lastPathComponent)' uses newer schemaVersion \(existing.schemaVersion); refusing to downgrade."
+                    )
+                }
+                highestKnownCatalogRevision = max(highestKnownCatalogRevision, existing.revision)
+                stamped.revision = max(catalog.revision, existing.revision + 1, highestKnownCatalogRevision + 1)
+            } catch let domainError as DomainError {
+                if case .syncError = domainError {
+                    throw domainError
+                }
+                if !existingCompressed.isEmpty {
+                    await preserveCorruptBackup(of: ownFileURL, data: existingCompressed)
+                }
                 throw DomainError.syncError(
-                    "Own iCloud Drive video catalog '\(ownFileURL.lastPathComponent)' uses newer schemaVersion \(existing.schemaVersion); refusing to downgrade."
+                    "Own iCloud Drive video catalog '\(ownFileURL.lastPathComponent)' failed to decode (\(domainError.localizedDescription)); preserved corrupt backup instead of resetting revision."
+                )
+            } catch {
+                if !existingCompressed.isEmpty {
+                    await preserveCorruptBackup(of: ownFileURL, data: existingCompressed)
+                }
+                throw DomainError.syncError(
+                    "Own iCloud Drive video catalog '\(ownFileURL.lastPathComponent)' failed to decode (\(error.localizedDescription)); preserved corrupt backup instead of resetting revision."
                 )
             }
-            highestKnownCatalogRevision = max(highestKnownCatalogRevision, existing.revision)
-            stamped.revision = max(catalog.revision, existing.revision + 1, highestKnownCatalogRevision + 1)
         } else {
             stamped.revision = max(catalog.revision, highestKnownCatalogRevision + 1, 1)
         }
@@ -670,14 +728,46 @@ public actor ICloudDriveSyncTransport: CloudSyncTransport, GuideSnapshotTranspor
         guard let compressed = Self.compressZlib(jsonData) else {
             throw DomainError.syncError("Failed to compress Media Catalog.")
         }
+
+        let sidecar = MediaCatalogSidecarMetadata(
+            schemaVersion: stamped.schemaVersion,
+            deviceId: deviceId,
+            revision: stamped.revision,
+            updatedAt: stamped.updatedAt,
+            contentHash: Self.sha256Hex(jsonData)
+        )
+        let sidecarData: Data
+        do {
+            sidecarData = try encoder.encode(sidecar)
+        } catch {
+            throw DomainError.syncError("Failed to encode Media Catalog sidecar metadata: \(error.localizedDescription)")
+        }
+
+        // Write payload first so peers never observe a newer sidecar revision before the
+        // corresponding compressed catalog is atomically in place.
         try await writeCoordinatedData(compressed, to: ownFileURL)
+        try await writeCoordinatedData(sidecarData, to: ownMetaURL)
         highestKnownCatalogRevision = max(highestKnownCatalogRevision, stamped.revision)
     }
 
     /// Reads all peer Macs' compressed video & channel catalogs from `video-catalogs/*.json.zlib`.
     public func loadPeerMediaCatalogs(excludingOwnDevice: Bool) async -> [CloudMediaCatalog] {
+        await loadPeerMediaCatalogs(excludingOwnDevice: excludingOwnDevice, seenRevisionsByDevice: [:])
+    }
+
+    /// Reads peer Macs' compressed video & channel catalogs from `video-catalogs/*.json.zlib`,
+    /// skipping this device's own file by filename before reading/decompressing and consulting
+    /// optional `<deviceId>.meta.json` sidecars to skip unchanged peer catalogs without
+    /// decompressing them. Fully backward-compatible with legacy `.json.zlib` files lacking sidecars.
+    public func loadPeerMediaCatalogs(
+        excludingOwnDevice: Bool,
+        seenRevisionsByDevice: [String: UInt64]
+    ) async -> [CloudMediaCatalog] {
         guard await checkAccountAvailability() else { return [] }
         let dir = videoCatalogsDirectoryURL
+        let ownFilename = "\(deviceId).json.zlib"
+        let ownPlaceholderFilename = ".\(ownFilename).icloud"
+        let ownMetaPlaceholderFilename = ".\(deviceId).meta.json.icloud"
         let urls: [URL] = await Self.runOffCooperativePool { () -> [URL] in
             let fm = FileManager.default
             guard fm.fileExists(atPath: dir.path) else { return [] }
@@ -688,11 +778,18 @@ public actor ICloudDriveSyncTransport: CloudSyncTransport, GuideSnapshotTranspor
             )) ?? []
             var files: [URL] = []
             for url in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                let filename = url.lastPathComponent
                 if url.pathExtension == "icloud" {
+                    if excludingOwnDevice && (filename == ownPlaceholderFilename || filename == ownMetaPlaceholderFilename) {
+                        continue
+                    }
                     try? fm.startDownloadingUbiquitousItem(at: url)
                     continue
                 }
-                if url.lastPathComponent.hasSuffix(".json.zlib") {
+                if filename.hasSuffix(".json.zlib") {
+                    if excludingOwnDevice && filename == ownFilename {
+                        continue
+                    }
                     files.append(url)
                 }
             }
@@ -701,6 +798,30 @@ public actor ICloudDriveSyncTransport: CloudSyncTransport, GuideSnapshotTranspor
 
         var catalogs: [CloudMediaCatalog] = []
         for url in urls {
+            let filename = url.lastPathComponent
+            if excludingOwnDevice && filename == ownFilename {
+                continue
+            }
+
+            // Check tiny sibling `<deviceId>.meta.json` sidecar before reading/decompressing
+            // a potentially multi-megabyte `.json.zlib` peer catalog.
+            let stem = String(filename.dropLast(".json.zlib".count))
+            let sidecarURL = dir.appendingPathComponent("\(stem).meta.json", isDirectory: false)
+            if let metaData = try? await readCoordinatedData(at: sidecarURL),
+               let meta = try? decoder.decode(MediaCatalogSidecarMetadata.self, from: metaData) {
+                guard meta.schemaVersion >= 1,
+                      meta.schemaVersion <= CloudMediaCatalog.currentSchemaVersion else {
+                    continue
+                }
+                if excludingOwnDevice && meta.deviceId == deviceId {
+                    continue
+                }
+                if let seenRevision = seenRevisionsByDevice[meta.deviceId],
+                   meta.revision <= seenRevision {
+                    continue
+                }
+            }
+
             if let compressed = try? await readCoordinatedData(at: url),
                let raw = Self.decompressZlib(compressed),
                let catalog = try? decoder.decode(CloudMediaCatalog.self, from: raw),
@@ -715,6 +836,11 @@ public actor ICloudDriveSyncTransport: CloudSyncTransport, GuideSnapshotTranspor
         return catalogs
     }
 
+    private static func sha256Hex(_ data: Data) -> String {
+        let digest = SHA256.hash(data: data)
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
     private static func compressZlib(_ data: Data) -> Data? {
         (try? (data as NSData).compressed(using: .zlib)) as Data?
     }
@@ -725,11 +851,17 @@ public actor ICloudDriveSyncTransport: CloudSyncTransport, GuideSnapshotTranspor
 
     /// Saves Google Desktop ("installed app") OAuth client ID/secret metadata to private iCloud Drive
     /// (`oauth-client-v1.json`) with `0600` owner-only POSIX permissions. User OAuth access and refresh
-    /// tokens remain strictly local and are never written here.
+    /// tokens remain strictly local and are never written here. Skips rewriting if credentials are unchanged.
     public func saveOAuthClientConfiguration(_ config: CloudSyncedOAuthClient) async throws {
         guard await checkAccountAvailability() else { return }
         try await ensureSyncDirectory()
         let fileURL = oauthConfigFileURL()
+        if let existingData = try? await readCoordinatedData(at: fileURL),
+           let existing = try? decoder.decode(CloudSyncedOAuthClient.self, from: existingData),
+           existing.clientId == config.clientId,
+           existing.clientSecret == config.clientSecret {
+            return
+        }
         let data = try encoder.encode(config)
         try await writeCoordinatedData(data, to: fileURL, posixPermissions: 0o600)
     }
@@ -800,8 +932,10 @@ public actor ICloudDriveSyncTransport: CloudSyncTransport, GuideSnapshotTranspor
         // only refreshed one plane (e.g., refreshed OAuth tokens before WebKit hydrated).
         var mergedTokens = oauthTokens
         var mergedCookies = filteredCookies
+        var existingSession: CloudSyncedAuthSession?
         if let existingData = try? await readCoordinatedData(at: ownFileURL),
            let existing = try? decoder.decode(CloudSyncedAuthSession.self, from: existingData) {
+            existingSession = existing
             if mergedTokens == nil {
                 mergedTokens = existing.oauthTokens
             }
@@ -812,15 +946,34 @@ public actor ICloudDriveSyncTransport: CloudSyncTransport, GuideSnapshotTranspor
             }
         }
 
+        let sortedMergedCookies = Self.canonicalSortedCookies(mergedCookies)
+        if let existing = existingSession,
+           existing.schemaVersion == CloudSyncedAuthSession.currentSchemaVersion,
+           existing.sourceDeviceId == deviceId,
+           existing.oauthTokens == mergedTokens,
+           Self.canonicalSortedCookies(existing.mediaCookies) == sortedMergedCookies {
+            return
+        }
+
         let payload = CloudSyncedAuthSession(
             schemaVersion: CloudSyncedAuthSession.currentSchemaVersion,
             sourceDeviceId: deviceId,
             updatedAt: updatedAt,
             oauthTokens: mergedTokens,
-            mediaCookies: mergedCookies
+            mediaCookies: sortedMergedCookies
         )
         let data = try encoder.encode(payload)
         try await writeCoordinatedData(data, to: ownFileURL, posixPermissions: 0o600)
+    }
+
+    private static func canonicalSortedCookies(_ cookies: [SyncedHTTPCookie]) -> [SyncedHTTPCookie] {
+        cookies.sorted { lhs, rhs in
+            if lhs.domain != rhs.domain { return lhs.domain < rhs.domain }
+            if lhs.path != rhs.path { return lhs.path < rhs.path }
+            if lhs.name != rhs.name { return lhs.name < rhs.name }
+            if lhs.value != rhs.value { return lhs.value < rhs.value }
+            return (lhs.expiresAt ?? -1) < (rhs.expiresAt ?? -1)
+        }
     }
 
     /// Reads all per-device `auth-sessions/*.json` files in private iCloud Drive and merges
@@ -1300,10 +1453,11 @@ public actor ICloudDriveSyncTransport: CloudSyncTransport, GuideSnapshotTranspor
                         baseAddress.advanced(by: totalWritten),
                         count - totalWritten
                     )
-                    if written < 0 {
-                        if errno == EINTR { continue }
+                    if written <= 0 {
+                        if written < 0 && errno == EINTR { continue }
+                        let errCode = written < 0 ? errno : EIO
                         throw DomainError.syncError(
-                            "Failed to write secure sync file (errno \(errno))."
+                            "Failed to write secure sync file (errno \(errCode), written \(written))."
                         )
                     }
                     totalWritten += written
@@ -1482,17 +1636,29 @@ public actor AdaptiveCloudSyncTransport: CloudSyncTransport, GuideSnapshotTransp
         var seenRevisionsByDevice: [String: UInt64]
     }
 
+    private static let defaultBackendProbeCacheTTL: TimeInterval = 20.0
+
     private let cloudKitTransport: any CloudSyncTransport
     private let iCloudDriveTransport: ICloudDriveSyncTransport
+    private let backendProbeCacheTTL: TimeInterval
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
+    private var cachedBackendProbe: (backend: ActiveBackend, probedAt: TimeInterval)?
 
     public init(
         cloudKitTransport: any CloudSyncTransport = CloudKitSyncTransport(),
-        iCloudDriveTransport: ICloudDriveSyncTransport = ICloudDriveSyncTransport()
+        iCloudDriveTransport: ICloudDriveSyncTransport = ICloudDriveSyncTransport(),
+        backendProbeCacheTTL: TimeInterval? = nil
     ) {
         self.cloudKitTransport = cloudKitTransport
         self.iCloudDriveTransport = iCloudDriveTransport
+        if let backendProbeCacheTTL {
+            self.backendProbeCacheTTL = max(0, backendProbeCacheTTL)
+        } else {
+            self.backendProbeCacheTTL = (cloudKitTransport is CloudKitSyncTransport)
+                ? Self.defaultBackendProbeCacheTTL
+                : 0
+        }
         let enc = JSONEncoder()
         enc.outputFormatting = [.sortedKeys]
         self.encoder = enc
@@ -1500,6 +1666,19 @@ public actor AdaptiveCloudSyncTransport: CloudSyncTransport, GuideSnapshotTransp
     }
 
     public func activeBackend() async -> ActiveBackend {
+        if backendProbeCacheTTL > 0,
+           let cached = cachedBackendProbe,
+           ProcessInfo.processInfo.systemUptime - cached.probedAt < backendProbeCacheTTL {
+            return cached.backend
+        }
+        let resolved = await probeActiveBackend()
+        if backendProbeCacheTTL > 0 {
+            cachedBackendProbe = (backend: resolved, probedAt: ProcessInfo.processInfo.systemUptime)
+        }
+        return resolved
+    }
+
+    private func probeActiveBackend() async -> ActiveBackend {
         if let realCloudKit = cloudKitTransport as? CloudKitSyncTransport {
             switch await realCloudKit.accountAvailabilityState() {
             case .available:
@@ -1603,6 +1782,10 @@ public actor AdaptiveCloudSyncTransport: CloudSyncTransport, GuideSnapshotTransp
         try await iCloudDriveTransport.saveGuideSnapshot(snapshot)
     }
 
+    public func loadAllGuideSnapshots() async -> [CloudGuideSnapshot] {
+        await iCloudDriveTransport.loadAllGuideSnapshots()
+    }
+
     public func loadLatestGuideSnapshot(excludingOwnDevice: Bool) async -> CloudGuideSnapshot? {
         await iCloudDriveTransport.loadLatestGuideSnapshot(excludingOwnDevice: excludingOwnDevice)
     }
@@ -1617,6 +1800,16 @@ public actor AdaptiveCloudSyncTransport: CloudSyncTransport, GuideSnapshotTransp
 
     public func loadPeerMediaCatalogs(excludingOwnDevice: Bool) async -> [CloudMediaCatalog] {
         await iCloudDriveTransport.loadPeerMediaCatalogs(excludingOwnDevice: excludingOwnDevice)
+    }
+
+    public func loadPeerMediaCatalogs(
+        excludingOwnDevice: Bool,
+        seenRevisionsByDevice: [String: UInt64]
+    ) async -> [CloudMediaCatalog] {
+        await iCloudDriveTransport.loadPeerMediaCatalogs(
+            excludingOwnDevice: excludingOwnDevice,
+            seenRevisionsByDevice: seenRevisionsByDevice
+        )
     }
 
     // MARK: - Namespaced Token Helpers

@@ -118,6 +118,8 @@ public final class SettingsViewModel {
         let task = Task { @MainActor [weak self] in
             _ = await previous?.value
             guard let self else { return }
+            // Coalesce rapid slider drags: skip superseded writes before touching SQLite or reloading Live Guide.
+            guard self.localSettingsEditGeneration == editGeneration else { return }
             do {
                 let latestPersisted = try await self.store.fetchCurationSettings()
                 var merged = snapshot

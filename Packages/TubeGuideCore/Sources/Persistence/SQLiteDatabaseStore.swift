@@ -204,6 +204,10 @@ public actor SQLiteDatabaseStore: DatabaseStore {
 
         do {
             try connection.execute("PRAGMA journal_mode = WAL;")
+            try connection.execute("PRAGMA synchronous = NORMAL;")
+            try connection.execute("PRAGMA journal_size_limit = 33554432;")
+            try connection.execute("PRAGMA temp_store = MEMORY;")
+            try connection.execute("PRAGMA cache_size = -8000;")
             try connection.execute("PRAGMA foreign_keys = ON;")
             try DatabaseMigrator.migrate(connection)
         } catch let error as DomainError {
@@ -371,53 +375,58 @@ public actor SQLiteDatabaseStore: DatabaseStore {
 
         do {
             let destinationConnection = try SQLiteConnection(path: tempURL.path)
-
-            guard let backup = sqlite3_backup_init(destinationConnection.pointer, "main", connection.pointer, "main") else {
-                throw DomainError.persistenceError("sqlite3_backup_init failed: \(destinationConnection.lastErrorMessage)")
-            }
-
-            let effectiveMaxRetries = max(1, maxBusyRetries)
-            let deadline = ProcessInfo.processInfo.systemUptime + max(0.01, busyTimeoutSec)
-            var stepResult: Int32 = SQLITE_OK
-            var busyRetries = 0
-            var timedOut = false
-            var cancelled = false
-
-            repeat {
-                if Task.isCancelled {
-                    cancelled = true
-                    break
+            try withExtendedLifetime(destinationConnection) {
+                guard let backup = sqlite3_backup_init(destinationConnection.pointer, "main", connection.pointer, "main") else {
+                    throw DomainError.persistenceError("sqlite3_backup_init failed: \(destinationConnection.lastErrorMessage)")
                 }
-                stepResult = sqlite3_backup_step(backup, -1)
-                if stepResult == SQLITE_BUSY || stepResult == SQLITE_LOCKED {
-                    busyRetries += 1
-                    if busyRetries >= effectiveMaxRetries || ProcessInfo.processInfo.systemUptime >= deadline {
-                        timedOut = true
+
+                let effectiveMaxRetries = max(1, maxBusyRetries)
+                let deadline = ProcessInfo.processInfo.systemUptime + max(0.01, busyTimeoutSec)
+                var stepResult: Int32 = SQLITE_OK
+                var busyRetries = 0
+                var timedOut = false
+                var cancelled = false
+
+                repeat {
+                    if Task.isCancelled {
+                        cancelled = true
                         break
                     }
-                    sqlite3_sleep(5)
+                    stepResult = sqlite3_backup_step(backup, -1)
+                    if stepResult == SQLITE_BUSY || stepResult == SQLITE_LOCKED {
+                        busyRetries += 1
+                        if busyRetries >= effectiveMaxRetries || ProcessInfo.processInfo.systemUptime >= deadline {
+                            timedOut = true
+                            break
+                        }
+                        sqlite3_sleep(5)
+                    }
+                } while stepResult == SQLITE_OK || stepResult == SQLITE_BUSY || stepResult == SQLITE_LOCKED
+
+                let finishResult = sqlite3_backup_finish(backup)
+
+                if cancelled {
+                    throw CancellationError()
                 }
-            } while stepResult == SQLITE_OK || stepResult == SQLITE_BUSY || stepResult == SQLITE_LOCKED
+                if timedOut {
+                    throw DomainError.persistenceError(
+                        "SQLite backup timed out after \(busyRetries) retries due to lock contention (code \(stepResult))."
+                    )
+                }
+                if stepResult != SQLITE_DONE {
+                    throw DomainError.persistenceError(
+                        "sqlite3_backup_step failed (code \(stepResult)): \(destinationConnection.lastErrorMessage)"
+                    )
+                }
+                if finishResult != SQLITE_OK {
+                    throw DomainError.persistenceError(
+                        "sqlite3_backup_finish failed (code \(finishResult)): \(destinationConnection.lastErrorMessage)"
+                    )
+                }
 
-            let finishResult = sqlite3_backup_finish(backup)
-
-            if cancelled {
-                throw CancellationError()
-            }
-            if timedOut {
-                throw DomainError.persistenceError(
-                    "SQLite backup timed out after \(busyRetries) retries due to lock contention (code \(stepResult))."
-                )
-            }
-            if stepResult != SQLITE_DONE {
-                throw DomainError.persistenceError(
-                    "sqlite3_backup_step failed (code \(stepResult)): \(destinationConnection.lastErrorMessage)"
-                )
-            }
-            if finishResult != SQLITE_OK {
-                throw DomainError.persistenceError(
-                    "sqlite3_backup_finish failed (code \(finishResult)): \(destinationConnection.lastErrorMessage)"
-                )
+                // Switch destination out of WAL mode before closing so the backup file is
+                // self-contained without lingering WAL header flags or sidecars.
+                try destinationConnection.execute("PRAGMA journal_mode = DELETE;")
             }
         }
 
@@ -803,8 +812,7 @@ extension SQLiteDatabaseStore {
     }
 
     private func readTheme(from stmt: SQLiteStatement) throws -> Theme {
-        let queriesJSON = stmt.columnString(9)
-        let queries = try PersistenceJSONCodec.decodeStringArray(queriesJSON, using: jsonDecoder)
+        let queries = try stmt.columnStringArray(9, using: jsonDecoder)
         return Theme(
             themeId: stmt.columnString(0),
             channelNumber: stmt.columnInt(1),
@@ -886,21 +894,25 @@ extension SQLiteDatabaseStore {
     public func fetchVideos(ids: [String]) async throws -> [Video] {
         guard !ids.isEmpty else { return [] }
         let uniqueIds = Array(Set(ids))
-        var results: [Video] = []
+        var results = try connection.inReadTransaction { () throws -> [Video] in
+            var rows: [Video] = []
+            rows.reserveCapacity(uniqueIds.count)
 
-        var offset = 0
-        while offset < uniqueIds.count {
-            let end = min(offset + Self.sqlInClauseBatchSize, uniqueIds.count)
-            let batch = Array(uniqueIds[offset..<end])
-            let placeholders = Array(repeating: "?", count: batch.count).joined(separator: ", ")
-            let stmt = try connection.prepare("SELECT \(Self.videoSelectColumns) FROM videos WHERE video_id IN (\(placeholders));")
-            for (index, videoId) in batch.enumerated() {
-                try stmt.bindText(videoId, at: Int32(index + 1))
+            var offset = 0
+            while offset < uniqueIds.count {
+                let end = min(offset + Self.sqlInClauseBatchSize, uniqueIds.count)
+                let batchCount = end - offset
+                let placeholders = Array(repeating: "?", count: batchCount).joined(separator: ", ")
+                let stmt = try connection.prepare("SELECT \(Self.videoSelectColumns) FROM videos WHERE video_id IN (\(placeholders));")
+                for index in 0..<batchCount {
+                    try stmt.bindText(uniqueIds[offset + index], at: Int32(index + 1))
+                }
+                while try stmt.step() {
+                    rows.append(try readVideo(from: stmt))
+                }
+                offset = end
             }
-            while try stmt.step() {
-                results.append(try readVideo(from: stmt))
-            }
-            offset = end
+            return rows
         }
 
         results.sort { lhs, rhs in
@@ -985,7 +997,7 @@ extension SQLiteDatabaseStore {
     }
 
     private func readVideo(from stmt: SQLiteStatement) throws -> Video {
-        let tags = try PersistenceJSONCodec.decodeStringArray(stmt.columnString(10), using: jsonDecoder)
+        let tags = try stmt.columnStringArray(10, using: jsonDecoder)
         return Video(
             videoId: stmt.columnString(0),
             channelId: stmt.columnString(1),
@@ -1052,7 +1064,7 @@ extension SQLiteDatabaseStore {
             SELECT segment_uuid, video_id, category, action_type, start_sec, end_sec, votes
             FROM sponsor_segments
             WHERE video_id = ?
-            ORDER BY start_sec ASC, end_sec ASC, segment_uuid ASC;
+            ORDER BY start_sec ASC, end_sec DESC, segment_uuid ASC;
             """)
         try stmt.bindText(videoId, at: 1)
         var segments: [SponsorSegment] = []
@@ -1065,29 +1077,32 @@ extension SQLiteDatabaseStore {
     public func fetchSegments(forVideos videoIds: [String]) async throws -> [String: [SponsorSegment]] {
         guard !videoIds.isEmpty else { return [:] }
         let uniqueIds = Array(Set(videoIds))
-        var grouped: [String: [SponsorSegment]] = [:]
+        return try connection.inReadTransaction {
+            var grouped: [String: [SponsorSegment]] = [:]
+            grouped.reserveCapacity(uniqueIds.count)
 
-        var offset = 0
-        while offset < uniqueIds.count {
-            let end = min(offset + Self.sqlInClauseBatchSize, uniqueIds.count)
-            let batch = Array(uniqueIds[offset..<end])
-            let placeholders = Array(repeating: "?", count: batch.count).joined(separator: ", ")
-            let stmt = try connection.prepare("""
-                SELECT segment_uuid, video_id, category, action_type, start_sec, end_sec, votes
-                FROM sponsor_segments
-                WHERE video_id IN (\(placeholders))
-                ORDER BY video_id ASC, start_sec ASC, end_sec ASC, segment_uuid ASC;
-                """)
-            for (index, videoId) in batch.enumerated() {
-                try stmt.bindText(videoId, at: Int32(index + 1))
+            var offset = 0
+            while offset < uniqueIds.count {
+                let end = min(offset + Self.sqlInClauseBatchSize, uniqueIds.count)
+                let batchCount = end - offset
+                let placeholders = Array(repeating: "?", count: batchCount).joined(separator: ", ")
+                let stmt = try connection.prepare("""
+                    SELECT segment_uuid, video_id, category, action_type, start_sec, end_sec, votes
+                    FROM sponsor_segments
+                    WHERE video_id IN (\(placeholders))
+                    ORDER BY video_id ASC, start_sec ASC, end_sec DESC, segment_uuid ASC;
+                    """)
+                for index in 0..<batchCount {
+                    try stmt.bindText(uniqueIds[offset + index], at: Int32(index + 1))
+                }
+                while try stmt.step() {
+                    let segment = try readSponsorSegment(from: stmt)
+                    grouped[segment.videoId, default: []].append(segment)
+                }
+                offset = end
             }
-            while try stmt.step() {
-                let segment = try readSponsorSegment(from: stmt)
-                grouped[segment.videoId, default: []].append(segment)
-            }
-            offset = end
+            return grouped
         }
-        return grouped
     }
 
     public func recordSponsorStat(_ stat: SponsorBlockStat) async throws {
@@ -1218,6 +1233,53 @@ extension SQLiteDatabaseStore {
         try stmt.bindText(videoId, at: 1)
         guard try stmt.step() else { return nil }
         return try readWatchHistory(from: stmt)
+    }
+
+    public func fetchWatchHistory(videoIds: [String]) async throws -> [String: WatchHistoryEntry] {
+        guard !videoIds.isEmpty else { return [:] }
+        let uniqueIds = Array(Set(videoIds))
+        return try connection.inReadTransaction {
+            var results: [String: WatchHistoryEntry] = [:]
+            results.reserveCapacity(uniqueIds.count)
+
+            var offset = 0
+            while offset < uniqueIds.count {
+                let end = min(offset + Self.sqlInClauseBatchSize, uniqueIds.count)
+                let batchCount = end - offset
+                let placeholders = Array(repeating: "?", count: batchCount).joined(separator: ", ")
+                let stmt = try connection.prepare("""
+                    SELECT video_id, watched_at, progress_sec, percent_watched, allow_replay, source
+                    FROM watch_history
+                    WHERE video_id IN (\(placeholders));
+                    """)
+                for index in 0..<batchCount {
+                    try stmt.bindText(uniqueIds[offset + index], at: Int32(index + 1))
+                }
+                while try stmt.step() {
+                    let entry = try readWatchHistory(from: stmt)
+                    results[entry.videoId] = entry
+                }
+                offset = end
+            }
+            return results
+        }
+    }
+
+    public func fetchRecentWatchHistory(limit: Int) async throws -> [WatchHistoryEntry] {
+        guard limit > 0 else { return [] }
+        let stmt = try connection.prepare("""
+            SELECT video_id, watched_at, progress_sec, percent_watched, allow_replay, source
+            FROM watch_history
+            ORDER BY watched_at DESC, video_id ASC
+            LIMIT ?;
+            """)
+        try stmt.bindInt(limit, at: 1)
+        var results: [WatchHistoryEntry] = []
+        results.reserveCapacity(min(limit, 1024))
+        while try stmt.step() {
+            results.append(try readWatchHistory(from: stmt))
+        }
+        return results
     }
 
     public func fetchAllWatchHistory() async throws -> [WatchHistoryEntry] {
@@ -1501,7 +1563,7 @@ extension SQLiteDatabaseStore {
             """)
         try stmt.bindText(queryKey, at: 1)
         guard try stmt.step() else { return nil }
-        let videoIds = try PersistenceJSONCodec.decodeStringArray(stmt.columnString(2), using: jsonDecoder)
+        let videoIds = try stmt.columnStringArray(2, using: jsonDecoder)
         return DiscoveryCacheEntry(
             queryKey: stmt.columnString(0),
             themeId: stmt.columnString(1),

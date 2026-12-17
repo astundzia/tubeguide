@@ -60,7 +60,10 @@ public struct RemoteHTTPRequest: Sendable, Equatable {
     ) {
         self.method = method
         self.path = path
-        self.headers = Dictionary(uniqueKeysWithValues: headers.map { ($0.key.lowercased(), $0.value) })
+        self.headers = Dictionary(
+            headers.map { ($0.key.lowercased(), $0.value) },
+            uniquingKeysWith: { _, new in new }
+        )
         self.body = body
     }
 }
@@ -137,6 +140,7 @@ public struct RemoteHTTPResponse: Sendable, Equatable {
         case 409: return "Conflict"
         case 413: return "Payload Too Large"
         case 500: return "Internal Server Error"
+        case 501: return "Not Implemented"
         default: return "OK"
         }
     }
@@ -176,12 +180,20 @@ public enum RemoteHTTPParser {
         }
 
         let lines = headerText.components(separatedBy: "\r\n")
-        guard let requestLine = lines.first, !requestLine.isEmpty else {
+        guard let requestLine = lines.first,
+              !requestLine.isEmpty,
+              !requestLine.utf8.contains(0x0D),
+              !requestLine.utf8.contains(0x0A)
+        else {
             return .invalid(statusCode: 400, message: "Missing HTTP request line.")
         }
 
-        let parts = requestLine.split(separator: " ", omittingEmptySubsequences: true)
-        guard parts.count >= 2 else {
+        let parts = requestLine.split(separator: " ", omittingEmptySubsequences: false)
+        guard parts.count == 3,
+              !parts[0].isEmpty,
+              !parts[1].isEmpty,
+              parts[2] == "HTTP/1.1" || parts[2] == "HTTP/1.0"
+        else {
             return .invalid(statusCode: 400, message: "Malformed HTTP request line.")
         }
 
@@ -192,26 +204,44 @@ public enum RemoteHTTPParser {
             return .invalid(statusCode: 400, message: "Request target must start with '/'.")
         }
 
+        let singleValueHeaders: Set<String> = ["content-length", "host", "authorization"]
         var headers: [String: String] = [:]
         for line in lines.dropFirst() {
             if line.isEmpty { continue }
+            guard !line.utf8.contains(0x0D), !line.utf8.contains(0x0A) else {
+                return .invalid(statusCode: 400, message: "Malformed HTTP header line.")
+            }
             guard let colonIdx = line.firstIndex(of: ":") else {
                 return .invalid(statusCode: 400, message: "Malformed HTTP header line.")
             }
-            let name = line[..<colonIdx].trimmingCharacters(in: .whitespaces).lowercased()
+            let rawName = line[..<colonIdx]
+            guard !rawName.isEmpty,
+                  !rawName.contains(where: { $0 == " " || $0 == "\t" })
+            else {
+                return .invalid(statusCode: 400, message: "Invalid HTTP header name.")
+            }
+            let name = rawName.lowercased()
             let value = line[line.index(after: colonIdx)...].trimmingCharacters(in: .whitespaces)
-            guard !name.isEmpty else {
-                return .invalid(statusCode: 400, message: "Empty HTTP header name.")
+            if name == "transfer-encoding" {
+                return .invalid(statusCode: 501, message: "Transfer-Encoding is not supported.")
+            }
+            if singleValueHeaders.contains(name), headers[name] != nil {
+                return .invalid(statusCode: 400, message: "Duplicate '\(name)' header is not allowed.")
             }
             headers[name] = value
         }
 
+        let headerTotalBytes = delimiterRange.upperBound - buffer.startIndex
         let contentLength: Int
         if let rawLen = headers["content-length"] {
-            guard let parsedLen = Int(rawLen), parsedLen >= 0 else {
+            guard !rawLen.isEmpty,
+                  rawLen.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 })
+            else {
                 return .invalid(statusCode: 400, message: "Invalid Content-Length header.")
             }
-            if delimiterRange.upperBound + parsedLen > maxRequestBytes {
+            guard let parsedLen = Int(rawLen),
+                  parsedLen <= maxRequestBytes - headerTotalBytes
+            else {
                 return .invalid(statusCode: 413, message: "Request body exceeds \(maxRequestBytes) byte limit.")
             }
             contentLength = parsedLen

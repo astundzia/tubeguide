@@ -329,6 +329,7 @@ public final class MacStudioAudioProcessor: @unchecked Sendable {
         var audioMode: AudioNormalizationMode = .standardBroadcast
         var speechMode: SpeechEnhancementMode = .off
         var contentLoudnessDb: Double? = nil
+        var maxBoostDb: Double = 6.0
         var volume: Float = 1.0
         var isMuted: Bool = false
         var outputEnabled: Bool = true
@@ -359,6 +360,8 @@ public final class MacStudioAudioProcessor: @unchecked Sendable {
     private let configLock: OSAllocatedUnfairLock<DesiredConfig>
     private let telemetryLock = OSAllocatedUnfairLock(initialState: MeasuredTelemetry())
     private let tapInputBufferOffset: Int
+    private let smoothGainAlpha: Float
+    private let smoothVolumeAlpha: Float
 
     // AudioUnits owned strictly by the render thread (except init/deinit)
     private var soundIsolationUnit: AudioUnit?
@@ -381,8 +384,10 @@ public final class MacStudioAudioProcessor: @unchecked Sendable {
     private var cachedConfig: DesiredConfig
     private var appliedAudioMode: AudioNormalizationMode
     private var appliedSpeechMode: SpeechEnhancementMode
+    private var appliedMaxBoostDb: Double
     private var appliedResetGeneration: UInt64 = 0
     private var appliedContentLoudnessDb: Double? = nil
+    private var hasAppliedInitialVideoPreGain: Bool = false
     private var wasSpeechActive: Bool
     private var wasDynamicsActive: Bool
     private var wasLimiterActive: Bool
@@ -392,6 +397,7 @@ public final class MacStudioAudioProcessor: @unchecked Sendable {
     private var smoothedLinearGain: Float = 1.0
     private var smoothedMasterVolume: Float = 1.0
     private var hasInitializedMasterVolume: Bool = false
+    private var consecutiveSilentChunks: UInt32 = 0
     private var momentaryRing: MacEnergyRing
     private var shortTermRing: MacEnergyRing
     private var hasReceivedSignalRender: Bool = false
@@ -403,6 +409,7 @@ public final class MacStudioAudioProcessor: @unchecked Sendable {
         tapInputBufferOffset: Int = 0,
         initialAudioMode: AudioNormalizationMode = .standardBroadcast,
         initialSpeechMode: SpeechEnhancementMode = .off,
+        initialMaxBoostDb: Double = 6.0,
         initialVolume: Double = 1.0,
         initialMuted: Bool = false,
         initialOutputEnabled: Bool = true
@@ -410,12 +417,18 @@ public final class MacStudioAudioProcessor: @unchecked Sendable {
         let safeRate = (sampleRate.isFinite && sampleRate >= 8_000.0) ? sampleRate : 48_000.0
         self.sampleRate = safeRate
         self.tapInputBufferOffset = max(0, tapInputBufferOffset)
+        self.smoothGainAlpha = Float(1.0 - exp(-1.0 / max(1.0, safeRate * 0.015)))
+        self.smoothVolumeAlpha = Float(1.0 - exp(-1.0 / max(1.0, safeRate * 0.012)))
 
         let clampedVol = initialVolume.isFinite ? Float(min(1.0, max(0.0, initialVolume))) : 1.0
+        let clampedMaxBoost = initialMaxBoostDb.isFinite
+            ? min(ConfigConstants.audioNormMaxMakeupGainDb, max(0.0, initialMaxBoostDb))
+            : 6.0
         let initCfg = DesiredConfig(
             audioMode: initialAudioMode,
             speechMode: initialSpeechMode,
             contentLoudnessDb: nil,
+            maxBoostDb: clampedMaxBoost,
             volume: clampedVol,
             isMuted: initialMuted,
             outputEnabled: initialOutputEnabled,
@@ -425,6 +438,7 @@ public final class MacStudioAudioProcessor: @unchecked Sendable {
         self.cachedConfig = initCfg
         self.appliedAudioMode = initialAudioMode
         self.appliedSpeechMode = initialSpeechMode
+        self.appliedMaxBoostDb = clampedMaxBoost
         let initProfile = AudioDSPProfile.profile(for: initialAudioMode)
         self.wasSpeechActive = initialSpeechMode != .off
         self.wasDynamicsActive = initProfile.levelingCompressor.enabled || initialSpeechMode == .dialogueClarity
@@ -518,7 +532,8 @@ public final class MacStudioAudioProcessor: @unchecked Sendable {
 
         // Apply initial AU parameters once on init so frame 0 needs zero RT reconfiguration.
         configureSoundIsolation(for: initialSpeechMode)
-        configureSpeechEQ(for: initialSpeechMode)
+        initializeSpeechEQFilterTypes()
+        configureSpeechEQ(for: initialSpeechMode, audioMode: initialAudioMode)
         configureDynamics(audioMode: initialAudioMode, speechMode: initialSpeechMode)
         configurePeakLimiter()
     }
@@ -546,6 +561,7 @@ public final class MacStudioAudioProcessor: @unchecked Sendable {
     public func updateConfig(
         audioMode: AudioNormalizationMode,
         speechMode: SpeechEnhancementMode,
+        maxBoostDb: Double? = nil,
         volume: Double,
         isMuted: Bool,
         outputEnabled: Bool? = nil
@@ -554,12 +570,22 @@ public final class MacStudioAudioProcessor: @unchecked Sendable {
         configLock.withLock { state in
             state.audioMode = audioMode
             state.speechMode = speechMode
+            if let maxBoostDb, maxBoostDb.isFinite {
+                state.maxBoostDb = min(ConfigConstants.audioNormMaxMakeupGainDb, max(0.0, maxBoostDb))
+            }
             state.volume = clamped
             state.isMuted = isMuted
             if let outputEnabled {
                 state.outputEnabled = outputEnabled
             }
         }
+    }
+
+    public func setMaxBoostDb(_ maxBoostDb: Double) {
+        let clamped = maxBoostDb.isFinite
+            ? min(ConfigConstants.audioNormMaxMakeupGainDb, max(0.0, maxBoostDb))
+            : 6.0
+        configLock.withLock { $0.maxBoostDb = clamped }
     }
 
     public func setAudioMode(_ mode: AudioNormalizationMode) {
@@ -880,6 +906,7 @@ public final class MacStudioAudioProcessor: @unchecked Sendable {
         if cfg.resetGeneration != appliedResetGeneration {
             appliedResetGeneration = cfg.resetGeneration
             appliedContentLoudnessDb = nil
+            hasAppliedInitialVideoPreGain = false
             preGainDb = 0.0
             agcGainDb = 0.0
             momentaryRing.reset()
@@ -888,32 +915,23 @@ public final class MacStudioAudioProcessor: @unchecked Sendable {
 
         let audioModeChanged = cfg.audioMode != appliedAudioMode
         let speechModeChanged = cfg.speechMode != appliedSpeechMode
+        let maxBoostChanged = abs(cfg.maxBoostDb - appliedMaxBoostDb) > 0.01
         let profile = AudioDSPProfile.profile(for: cfg.audioMode)
         let speechActive = cfg.speechMode != .off
         let needsDynamics = profile.levelingCompressor.enabled || cfg.speechMode == .dialogueClarity
         let needsLimiter = profile.brickwallLimiter.enabled || speechActive
+        let effectiveMaxBoost = profile.allowBoost ? min(profile.maxMakeupGainDb, cfg.maxBoostDb) : 0.0
 
-        if speechModeChanged {
-            appliedSpeechMode = cfg.speechMode
-            configureSoundIsolation(for: cfg.speechMode)
-            configureSpeechEQ(for: cfg.speechMode)
-            if speechActive && !wasSpeechActive {
-                if let unit = soundIsolationUnit { AudioUnitReset(unit, kAudioUnitScope_Global, 0) }
-                if let unit = speechEQUnit { AudioUnitReset(unit, kAudioUnitScope_Global, 0) }
+        if speechModeChanged || audioModeChanged {
+            if speechModeChanged {
+                appliedSpeechMode = cfg.speechMode
+                configureSoundIsolation(for: cfg.speechMode)
+                wasSpeechActive = speechActive
             }
-            wasSpeechActive = speechActive
-        }
-
-        if audioModeChanged || speechModeChanged {
+            configureSpeechEQ(for: cfg.speechMode, audioMode: cfg.audioMode)
             appliedAudioMode = cfg.audioMode
             configureDynamics(audioMode: cfg.audioMode, speechMode: cfg.speechMode)
-            if needsDynamics && !wasDynamicsActive {
-                if let unit = dynamicsUnit { AudioUnitReset(unit, kAudioUnitScope_Global, 0) }
-            }
             wasDynamicsActive = needsDynamics
-            if needsLimiter && !wasLimiterActive {
-                if let unit = peakLimiterUnit { AudioUnitReset(unit, kAudioUnitScope_Global, 0) }
-            }
             wasLimiterActive = needsLimiter
 
             if !profile.enabled {
@@ -921,21 +939,28 @@ public final class MacStudioAudioProcessor: @unchecked Sendable {
                 agcGainDb = 0.0
             }
         }
+        if maxBoostChanged {
+            appliedMaxBoostDb = cfg.maxBoostDb
+        }
 
-        // Recompute Stage 1 pre-gain whenever EITHER contentLoudnessDb OR audioMode changed.
-        if audioModeChanged || cfg.contentLoudnessDb != appliedContentLoudnessDb {
+        // Recompute Stage 1 pre-gain whenever contentLoudnessDb, audioMode, or maxBoostDb changed.
+        if audioModeChanged || maxBoostChanged || cfg.contentLoudnessDb != appliedContentLoudnessDb {
             appliedContentLoudnessDb = cfg.contentLoudnessDb
             let nextPreGain = LoudnessEnvelopeProcessor.initialPreGainDb(
                 contentLoudnessDb: cfg.contentLoudnessDb,
-                mode: cfg.audioMode
+                mode: cfg.audioMode,
+                maxBoostDb: cfg.maxBoostDb
             )
-            if abs(nextPreGain - preGainDb) > 0.05 {
-                // Preserve smooth continuity by shifting AGC offset inversely within allowed bounds
-                // instead of snapping gain instantaneously or leaving stale pre-gain rings behind.
-                let totalBefore = preGainDb + agcGainDb
+            if !hasAppliedInitialVideoPreGain && cfg.contentLoudnessDb != nil {
+                // First loudness telemetry for a newly loaded video: apply Stage 1 pre-gain cleanly
+                // (smoothed over 15ms by `smoothedLinearGain`) rather than cancelling it out with AGC.
+                hasAppliedInitialVideoPreGain = true
                 preGainDb = nextPreGain
-                let totalUpper = profile.allowBoost ? profile.maxMakeupGainDb : 0.0
-                let agcUpper = profile.allowBoost ? (totalUpper - preGainDb) : min(0.0, totalUpper - preGainDb)
+                agcGainDb = 0.0
+            } else if abs(nextPreGain - preGainDb) > 0.05 {
+                let totalBefore = min(effectiveMaxBoost, max(profile.minGainDb, preGainDb + agcGainDb))
+                preGainDb = nextPreGain
+                let agcUpper = profile.allowBoost ? (effectiveMaxBoost - preGainDb) : min(0.0, effectiveMaxBoost - preGainDb)
                 let agcLower = profile.minGainDb - preGainDb
                 agcGainDb = min(max(agcLower, agcUpper), max(min(agcLower, agcUpper), totalBefore - preGainDb))
             } else {
@@ -970,12 +995,41 @@ public final class MacStudioAudioProcessor: @unchecked Sendable {
         }
 
         if rawPeak > Self.audibleSignalPeakThreshold {
+            consecutiveSilentChunks = 0
             consecutiveAudibleInputBlocksRender = min(UInt32.max - 1, consecutiveAudibleInputBlocksRender + 1)
             if consecutiveAudibleInputBlocksRender >= Self.requiredAudibleBlocksForLock {
                 hasReceivedSignalRender = true
             }
         } else {
             consecutiveAudibleInputBlocksRender = 0
+            consecutiveSilentChunks = min(UInt32.max - 1, consecutiveSilentChunks + 1)
+        }
+
+        // Silence fast-path: once input has been digital zero for ~250ms and output is already muted/zero,
+        // skip all 4 AudioUnits (including neural AUSoundIsolation) so paused/muted playback burns ~0% CPU.
+        if rawPeak == 0.0 && consecutiveSilentChunks >= 20 {
+            let targetVolume: Float = (!cfg.outputEnabled || cfg.isMuted) ? 0.0 : cfg.volume
+            if !hasInitializedMasterVolume {
+                smoothedMasterVolume = targetVolume
+                hasInitializedMasterVolume = true
+            } else {
+                smoothedMasterVolume = targetVolume
+            }
+            memset(outputLeft, 0, frameCount * MemoryLayout<Float>.size)
+            memset(outputRight, 0, frameCount * MemoryLayout<Float>.size)
+            sampleTimeCursor += Float64(frameCount)
+            let finalReceived = hasReceivedSignalRender
+            let finalCallbacks = ioProcCallbackCountRender
+            telemetryLock.withLockIfAvailable { state in
+                state.audioMode = cfg.audioMode
+                state.speechMode = cfg.speechMode
+                state.hasReceivedSignal = finalReceived
+                state.consecutiveAudibleInputBlocks = 0
+                state.lastInputPeak = 0.0
+                state.lastOutputPeak = 0.0
+                state.ioProcCallbackCount = finalCallbacks
+            }
+            return
         }
 
         // 2. Stage A: Apple On-Device Neural AUSoundIsolation (when speech enhancement active)
@@ -1010,61 +1064,55 @@ public final class MacStudioAudioProcessor: @unchecked Sendable {
             }
         }
 
-        // 4. Stage C1: Leveling Dynamics Compressor (`AUDynamicsProcessor`) BEFORE RMS AGC
-        // Running compression before RMS metering lets AGC converge the TRUE post-compressor output
-        // to target LUFS (-16 Standard / -14 Late Night Boost) instead of crushing speech below target.
-        if needsDynamics, let dynUnit = dynamicsUnit {
-            if renderAudioUnit(
-                dynUnit,
-                inL: curL,
-                inR: curR,
-                outL: altL,
-                outR: altR,
-                frameCount: frameCount
-            ) {
-                sanitizeStageOutput(left: altL, right: altR, frameCount: frameCount)
-                swap(&curL, &altL)
-                swap(&curR, &altR)
-            }
-        }
-
-        // 5. Stage C2: Pre-Gain + 400ms/3000ms RMS Follower AGC (unified smooth linear gain)
+        // 4. Stage C1: Pre-Gain + ITU-R BS.1770 Stereo-Summed RMS AGC (capped by user's `maxBoostDb`)
+        // Running AGC BEFORE gentle dynamics leveling prevents AUDynamicsProcessor from squashing
+        // normal -14 LUFS dialogue and tricking AGC into over-amplifying room noise.
         var reportedGainDb = 0.0
         var reportedLUFS = profile.targetLUFS
 
         if profile.enabled {
-            // Measure pre-gain RMS in Double precision (never Float*Float) so noise gate stays calibrated
-            // and Float32 squaring can never overflow into +Inf.
-            var sumSq: Double = 0.0
+            // Measure stereo energy sum in Double precision (BS.1770: -0.691 + 10*log10(meanSqL + meanSqR)).
+            // Avoids the -2.32 dB stereo channel-averaging under-read that caused over-amplification.
+            var sumSqL: Double = 0.0
+            var sumSqR: Double = 0.0
             for i in 0..<frameCount {
                 let dL = Double(curL[i])
                 let dR = Double(curR[i])
-                sumSq += (dL * dL) + (dR * dR)
+                sumSqL += dL * dL
+                sumSqR += dR * dR
             }
 
-            let meanSq = sumSq / Double(frameCount * 2)
+            let invFrames = 1.0 / Double(frameCount)
+            // BS.1770 scale factor: 10^(-0.691 / 10) ≈ 0.8529 applied to stereo energy sum (zL + zR)
+            let bs1770Energy = 0.8529037 * ((sumSqL + sumSqR) * invFrames)
+            let frameDbfs = bs1770Energy > 1e-12
+                ? max(LoudnessEnvelopeProcessor.silenceFloorDbfs, 10.0 * log10(bs1770Energy))
+                : LoudnessEnvelopeProcessor.silenceFloorDbfs
             let dt = Double(frameCount) / sampleRate
             let momentaryLimit = Double(profile.momentaryWindowMs) / 1000.0
             let shortTermLimit = Double(profile.shortTermWindowMs) / 1000.0
 
-            momentaryRing.push(meanSquare: meanSq, durationSec: dt, windowLimitSec: momentaryLimit)
-            shortTermRing.push(meanSquare: meanSq, durationSec: dt, windowLimitSec: shortTermLimit)
+            momentaryRing.push(meanSquare: bs1770Energy, durationSec: dt, windowLimitSec: momentaryLimit)
+            // Gate out deep silence (< -46 dBFS) from the 3s short-term window so natural speech pauses
+            // never pull short-term loudness artificially downward and cause over-boosting.
+            if frameDbfs >= -46.0 {
+                shortTermRing.push(meanSquare: bs1770Energy, durationSec: dt, windowLimitSec: shortTermLimit)
+            }
 
-            // Feed post-preGain virtual RMS into stepAGC with exact residual bounds so total gain
-            // spans the full [profile.minGainDb, maxMakeupGainDb] range regardless of preGainDb.
             let rawMomentaryDbfs = momentaryRing.rmsDbfs()
             let rawShortTermDbfs = shortTermRing.rmsDbfs()
 
-            let totalUpper = profile.allowBoost ? profile.maxMakeupGainDb : 0.0
-            let agcUpper = profile.allowBoost ? (totalUpper - preGainDb) : min(0.0, totalUpper - preGainDb)
+            let agcUpper = profile.allowBoost ? (effectiveMaxBoost - preGainDb) : min(0.0, effectiveMaxBoost - preGainDb)
             let agcLower = profile.minGainDb - preGainDb
 
-            // Noise gate checks raw pre-gain level so +preGainDb doesn't lift room hiss above -50 dBFS.
-            if rawMomentaryDbfs < profile.noiseGateDbfs && rawShortTermDbfs < profile.noiseGateDbfs {
+            // Noise gate checks raw pre-gain momentary level so +preGainDb never lifts room hiss above gate.
+            if rawMomentaryDbfs < profile.noiseGateDbfs {
                 agcGainDb = min(max(agcLower, agcUpper), max(min(agcLower, agcUpper), agcGainDb))
             } else {
                 let virtualMomentary = rawMomentaryDbfs + preGainDb
-                let virtualShortTerm = rawShortTermDbfs + preGainDb
+                let virtualShortTerm = (rawShortTermDbfs >= profile.noiseGateDbfs)
+                    ? (rawShortTermDbfs + preGainDb)
+                    : virtualMomentary
                 agcGainDb = LoudnessEnvelopeProcessor.stepAGC(
                     currentGainDb: agcGainDb,
                     momentaryRmsDbfs: virtualMomentary,
@@ -1072,13 +1120,16 @@ public final class MacStudioAudioProcessor: @unchecked Sendable {
                     deltaTimeSec: dt,
                     mode: cfg.audioMode,
                     minGainDb: agcLower,
-                    maxGainDb: agcUpper
+                    maxGainDb: agcUpper,
+                    upwardSlewDbPerSec: 1.0,
+                    downwardSlewDbPerSec: 6.0,
+                    deadbandDb: 0.6
                 )
             }
 
-            let totalGainDb = min(totalUpper, max(profile.minGainDb, preGainDb + agcGainDb))
+            let totalGainDb = min(effectiveMaxBoost, max(profile.minGainDb, preGainDb + agcGainDb))
             let targetLinear = Float(LoudnessEnvelopeProcessor.dbToLinear(totalGainDb))
-            let smoothAlpha = Float(1.0 - exp(-1.0 / max(1.0, sampleRate * 0.015)))
+            let smoothAlpha = smoothGainAlpha
 
             for i in 0..<frameCount {
                 smoothedLinearGain += (targetLinear - smoothedLinearGain) * smoothAlpha
@@ -1094,7 +1145,30 @@ public final class MacStudioAudioProcessor: @unchecked Sendable {
                 fallbackLUFS: profile.targetLUFS
             )
         } else {
-            smoothedLinearGain = 1.0
+            let smoothAlpha = smoothGainAlpha
+            for i in 0..<frameCount {
+                smoothedLinearGain += (1.0 - smoothedLinearGain) * smoothAlpha
+                curL[i] *= smoothedLinearGain
+                curR[i] *= smoothedLinearGain
+            }
+        }
+
+        // 5. Stage C2: Gentle Post-AGC Leveling Dynamics (`AUDynamicsProcessor`)
+        // Transparent threshold (-14 dB Standard / -18 dB Night) with 14 dB headroom preserves
+        // natural vocal dynamics while gently catching loud peaks above dialogue level.
+        if needsDynamics, let dynUnit = dynamicsUnit {
+            if renderAudioUnit(
+                dynUnit,
+                inL: curL,
+                inR: curR,
+                outL: altL,
+                outR: altR,
+                frameCount: frameCount
+            ) {
+                sanitizeStageOutput(left: altL, right: altR, frameCount: frameCount)
+                swap(&curL, &altL)
+                swap(&curR, &altR)
+            }
         }
 
         // 6. Stage C3: Brickwall Safety Limiter (`AUPeakLimiter` at +1 dB pre-gain, then scaled by -1 dB)
@@ -1125,7 +1199,7 @@ public final class MacStudioAudioProcessor: @unchecked Sendable {
             smoothedMasterVolume = targetVolume
             hasInitializedMasterVolume = true
         }
-        let volAlpha = Float(1.0 - exp(-1.0 / max(1.0, sampleRate * 0.012)))
+        let volAlpha = smoothVolumeAlpha
         let ceiling = Self.brickwallCeilingLinear
         var outputPeak: Float = 0.0
 
@@ -1266,43 +1340,56 @@ public final class MacStudioAudioProcessor: @unchecked Sendable {
     private func configureSoundIsolation(for mode: SpeechEnhancementMode) {
         guard let unit = soundIsolationUnit else { return }
         AudioUnitSetParameter(unit, Self.soundIsolationWetDryParam, kAudioUnitScope_Global, 0, mode.soundIsolationWetDryPercent, 0)
+        // Parameter 1 ("Sound to Isolate"): 1.0 = Apple's default real-time "Voice" model.
+        // Avoid 0.0 ("High Quality Voice") in live playback because its async CoreML warmup drops
+        // output to ~0 for hundreds of milliseconds on cold start and lacks ANE support on Intel Macs.
         AudioUnitSetParameter(unit, Self.soundIsolationSoundTypeParam, kAudioUnitScope_Global, 0, 1.0, 0)
     }
 
-    /// Zero-allocation 5-band speech restoration EQ configuration (safe on real-time HAL thread).
-    private func configureSpeechEQ(for mode: SpeechEnhancementMode) {
+    /// Sets AUNBandEQ filter types ONCE at init (off the RT thread; `FilterType` is a meta-parameter).
+    private func initializeSpeechEQFilterTypes() {
         guard let unit = speechEQUnit else { return }
         let hpf = Float(kAUNBandEQFilterType_2ndOrderButterworthHighPass)
         let para = Float(kAUNBandEQFilterType_Parametric)
         let lpf = Float(kAUNBandEQFilterType_2ndOrderButterworthLowPass)
+        AudioUnitSetParameter(unit, kAUNBandEQParam_FilterType + 0, kAudioUnitScope_Global, 0, hpf, 0)
+        AudioUnitSetParameter(unit, kAUNBandEQParam_FilterType + 1, kAudioUnitScope_Global, 0, para, 0)
+        AudioUnitSetParameter(unit, kAUNBandEQParam_FilterType + 2, kAudioUnitScope_Global, 0, para, 0)
+        AudioUnitSetParameter(unit, kAUNBandEQParam_FilterType + 3, kAudioUnitScope_Global, 0, para, 0)
+        AudioUnitSetParameter(unit, kAUNBandEQParam_FilterType + 4, kAudioUnitScope_Global, 0, lpf, 0)
+    }
+
+    /// Zero-allocation 5-band speech restoration EQ configuration (safe on real-time HAL thread).
+    private func configureSpeechEQ(for mode: SpeechEnhancementMode, audioMode: AudioNormalizationMode) {
+        guard let unit = speechEQUnit else { return }
+        let maxLPF = Float(min(15_000.0, sampleRate * 0.44))
 
         switch mode {
         case .off:
             AudioUnitSetParameter(unit, kAUNBandEQParam_GlobalGain, kAudioUnitScope_Global, 0, 0.0, 0)
-            applyEQBand(unit, index: 0, type: hpf, freq: 80, gain: 0, bw: 0.7, bypassed: 1)
-            applyEQBand(unit, index: 1, type: para, freq: 280, gain: 0, bw: 1.2, bypassed: 1)
-            applyEQBand(unit, index: 2, type: para, freq: 2600, gain: 0, bw: 1.1, bypassed: 1)
-            applyEQBand(unit, index: 3, type: para, freq: 5800, gain: 0, bw: 0.9, bypassed: 1)
-            applyEQBand(unit, index: 4, type: lpf, freq: 14000, gain: 0, bw: 0.7, bypassed: 1)
+            applyEQBand(unit, index: 0, freq: 80, gain: 0, bw: 0.7, bypassed: 1)
+            applyEQBand(unit, index: 1, freq: 280, gain: 0, bw: 0.8, bypassed: 1)
+            applyEQBand(unit, index: 2, freq: 2600, gain: 0, bw: 1.1, bypassed: 1)
+            applyEQBand(unit, index: 3, freq: 5800, gain: 0, bw: 0.9, bypassed: 1)
+            applyEQBand(unit, index: 4, freq: min(14_000, maxLPF), gain: 0, bw: 0.7, bypassed: 1)
 
         case .voiceIsolation:
-            AudioUnitSetParameter(unit, kAUNBandEQParam_GlobalGain, kAudioUnitScope_Global, 0, 0.5, 0)
-            applyEQBand(unit, index: 0, type: hpf, freq: 75, gain: 0, bw: 0.7, bypassed: 0)
-            applyEQBand(unit, index: 1, type: para, freq: 260, gain: -1.5, bw: 1.2, bypassed: 0)
-            applyEQBand(unit, index: 2, type: para, freq: 2500, gain: 2.0, bw: 1.2, bypassed: 0)
-            applyEQBand(unit, index: 3, type: para, freq: 5500, gain: 1.0, bw: 1.0, bypassed: 0)
-            applyEQBand(unit, index: 4, type: lpf, freq: 15000, gain: 0, bw: 0.7, bypassed: 0)
+            AudioUnitSetParameter(unit, kAUNBandEQParam_GlobalGain, kAudioUnitScope_Global, 0, 0.0, 0)
+            applyEQBand(unit, index: 0, freq: 75, gain: 0, bw: 0.7, bypassed: 0)
+            applyEQBand(unit, index: 1, freq: 250, gain: -1.0, bw: 0.9, bypassed: 0)
+            applyEQBand(unit, index: 2, freq: 2500, gain: 1.5, bw: 1.2, bypassed: 0)
+            applyEQBand(unit, index: 3, freq: 5500, gain: 0.6, bw: 1.0, bypassed: 0)
+            applyEQBand(unit, index: 4, freq: maxLPF, gain: 0, bw: 0.7, bypassed: 0)
 
         case .dialogueClarity:
-            // Tuned specifically for distant ceiling/room microphones (police interrogations,
-            // bodycams, lectures): kills HVAC rumble & barrel resonance, restores vocal formants
-            // and consonant clarity, and rolls off preamp hiss.
-            AudioUnitSetParameter(unit, kAUNBandEQParam_GlobalGain, kAudioUnitScope_Global, 0, 1.5, 0)
-            applyEQBand(unit, index: 0, type: hpf, freq: 90, gain: 0, bw: 0.7, bypassed: 0)
-            applyEQBand(unit, index: 1, type: para, freq: 280, gain: -3.5, bw: 1.2, bypassed: 0)
-            applyEQBand(unit, index: 2, type: para, freq: 2600, gain: 4.5, bw: 1.1, bypassed: 0)
-            applyEQBand(unit, index: 3, type: para, freq: 5800, gain: 2.8, bw: 0.9, bypassed: 0)
-            applyEQBand(unit, index: 4, type: lpf, freq: 11000, gain: 0, bw: 0.7, bypassed: 0)
+            // Tuned for distant/noisy room microphones without scooping vocal warmth or harsh sibilance.
+            let eqGlobal: Float = (audioMode == .off) ? 0.8 : 0.0
+            AudioUnitSetParameter(unit, kAUNBandEQParam_GlobalGain, kAudioUnitScope_Global, 0, eqGlobal, 0)
+            applyEQBand(unit, index: 0, freq: 85, gain: 0, bw: 0.7, bypassed: 0)
+            applyEQBand(unit, index: 1, freq: 270, gain: -1.8, bw: 0.8, bypassed: 0)
+            applyEQBand(unit, index: 2, freq: 2600, gain: 2.2, bw: 1.1, bypassed: 0)
+            applyEQBand(unit, index: 3, freq: 5800, gain: 1.0, bw: 0.9, bypassed: 0)
+            applyEQBand(unit, index: 4, freq: min(11_500, maxLPF), gain: 0, bw: 0.7, bypassed: 0)
         }
     }
 
@@ -1310,13 +1397,11 @@ public final class MacStudioAudioProcessor: @unchecked Sendable {
     private func applyEQBand(
         _ unit: AudioUnit,
         index: AudioUnitParameterID,
-        type: Float,
         freq: Float,
         gain: Float,
         bw: Float,
         bypassed: Float
     ) {
-        AudioUnitSetParameter(unit, kAUNBandEQParam_FilterType + index, kAudioUnitScope_Global, 0, type, 0)
         AudioUnitSetParameter(unit, kAUNBandEQParam_Frequency + index, kAudioUnitScope_Global, 0, freq, 0)
         AudioUnitSetParameter(unit, kAUNBandEQParam_Gain + index, kAudioUnitScope_Global, 0, gain, 0)
         AudioUnitSetParameter(unit, kAUNBandEQParam_Bandwidth + index, kAudioUnitScope_Global, 0, bw, 0)
@@ -1333,25 +1418,24 @@ public final class MacStudioAudioProcessor: @unchecked Sendable {
         let releaseSec: Float
         let masterGainDb: Float
 
-        // Because Stage C1 runs BEFORE Stage C2 RMS AGC, keep wider headroom (12-14 dB)
-        // and OverallGain = 0 when normalization is active so peaks aren't crushed while AGC
-        // converges true post-compressor loudness to -16 LUFS (Standard) / -14 LUFS (Late Night).
+        // Stage C2 runs AFTER RMS AGC: keep transparent thresholds & wide 14 dB headroom so normal
+        // speech is never squashed or pumped while loud peaks get gentle broadcast control.
         if speechMode == .dialogueClarity {
-            thresholdDb = (audioMode == .lateNightBoost) ? -26.0 : -24.0
-            headRoomDb = 12.0
-            attackSec = 0.005
+            thresholdDb = (audioMode == .lateNightBoost) ? -20.0 : -18.0
+            headRoomDb = 14.0
+            attackSec = 0.014
             releaseSec = 0.180
-            masterGainDb = (audioMode == .off) ? 5.0 : 0.0
+            masterGainDb = (audioMode == .off) ? 2.5 : 0.0
         } else if profile.levelingCompressor.enabled {
-            thresholdDb = Float(profile.levelingCompressor.threshold)
-            headRoomDb = (audioMode == .lateNightBoost) ? 12.0 : 14.0
-            attackSec = Float(max(0.001, profile.levelingCompressor.attack))
-            releaseSec = Float(max(0.020, profile.levelingCompressor.release))
+            thresholdDb = (audioMode == .lateNightBoost) ? -18.0 : -14.0
+            headRoomDb = 14.0
+            attackSec = (audioMode == .lateNightBoost) ? 0.015 : 0.025
+            releaseSec = (audioMode == .lateNightBoost) ? 0.180 : 0.220
             masterGainDb = 0.0
         } else {
             thresholdDb = 0.0
             headRoomDb = 40.0
-            attackSec = 0.010
+            attackSec = 0.020
             releaseSec = 0.250
             masterGainDb = 0.0
         }
@@ -1367,7 +1451,9 @@ public final class MacStudioAudioProcessor: @unchecked Sendable {
 
     private func configurePeakLimiter() {
         guard let unit = peakLimiterUnit else { return }
-        AudioUnitSetParameter(unit, kLimiterParam_AttackTime, kAudioUnitScope_Global, 0, 0.001, 0)
+        // 5ms smooth lookahead avoids low-frequency voice intermodulation distortion while still
+        // catching true peaks cleanly ahead of the -1.0 dBFS ceiling.
+        AudioUnitSetParameter(unit, kLimiterParam_AttackTime, kAudioUnitScope_Global, 0, 0.005, 0)
         // Runtime AU maximum for AUPeakLimiter decay is 0.040 s (verified via auval).
         AudioUnitSetParameter(unit, kLimiterParam_DecayTime, kAudioUnitScope_Global, 0, 0.040, 0)
         // +1.0 dB pre-gain maps -1.0 dBFS onto AUPeakLimiter's 0.0 dBFS lookahead ceiling;
@@ -1675,6 +1761,7 @@ public final class MacAudioProcessTapEngine {
     private var desiredVideoPlaying: Bool = false
     private var desiredAudioMode: AudioNormalizationMode = .standardBroadcast
     private var desiredSpeechMode: SpeechEnhancementMode = .off
+    private var desiredMaxBoostDb: Double = 6.0
     private var desiredVolume: Double = 1.0
     private var desiredMuted: Bool = false
     private var isSponsorMuted: Bool = false
@@ -1683,6 +1770,7 @@ public final class MacAudioProcessTapEngine {
 
     private let resources = CoreAudioTapResourceHolder()
     private var processor: MacStudioAudioProcessor?
+    private var tapUUID: UUID?
     private var tappedProcessIDs: Set<AudioObjectID> = []
     private var tappedProcessPIDs: [pid_t] = []
     private var tappedOutputDeviceID: AudioObjectID = AudioObjectID(kAudioObjectUnknown)
@@ -1722,6 +1810,7 @@ public final class MacAudioProcessTapEngine {
         isVideoPlaying: Bool? = nil,
         audioMode: AudioNormalizationMode,
         speechEnhancementMode: SpeechEnhancementMode,
+        maxNormalizationBoostDb: Double? = nil,
         volume: Double,
         isMuted: Bool
     ) {
@@ -1732,6 +1821,9 @@ public final class MacAudioProcessTapEngine {
         let modeChanged = (audioMode != desiredAudioMode || speechEnhancementMode != desiredSpeechMode)
         self.desiredAudioMode = audioMode
         self.desiredSpeechMode = speechEnhancementMode
+        if let maxNormalizationBoostDb, maxNormalizationBoostDb.isFinite {
+            self.desiredMaxBoostDb = min(ConfigConstants.audioNormMaxMakeupGainDb, max(0.0, maxNormalizationBoostDb))
+        }
         self.desiredVolume = volume.isFinite ? min(1.0, max(0.0, volume)) : 1.0
         self.desiredMuted = isMuted
 
@@ -1745,6 +1837,7 @@ public final class MacAudioProcessTapEngine {
         processor?.updateConfig(
             audioMode: audioMode,
             speechMode: speechEnhancementMode,
+            maxBoostDb: self.desiredMaxBoostDb,
             volume: self.desiredVolume,
             isMuted: effectiveMuted
         )
@@ -1896,10 +1989,17 @@ public final class MacAudioProcessTapEngine {
         guard monitorTask == nil else { return }
         monitorTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                let locked = (self?.isTapPromotedToMutedWhenTapped == true && self?.snapshot.hasReceivedSignal == true)
-                let intervalNs: UInt64 = locked
-                    ? 1_000_000_000 // 1 Hz lightweight monitor once promoted & locked on
-                    : 250_000_000   // 4 Hz fast probe lock-on during initial verification
+                let intervalNs: UInt64 = {
+                    guard let self else { return 1_000_000_000 }
+                    if let retryAt = self.nextRetryAllowedAt, Date() < retryAt {
+                        return 2_000_000_000 // Backoff idle
+                    }
+                    if case .unavailable = self.snapshot.status {
+                        return 2_000_000_000 // AirPlay or non-PCM route: slow poll until route changes
+                    }
+                    let locked = (self.isTapPromotedToMutedWhenTapped && self.snapshot.hasReceivedSignal)
+                    return locked ? 1_000_000_000 : 250_000_000
+                }()
                 try? await Task.sleep(nanoseconds: intervalNs)
                 guard let self, !Task.isCancelled else { break }
                 self.pollMonitorTick()
@@ -1932,8 +2032,10 @@ public final class MacAudioProcessTapEngine {
                     publishSnapshot(status: .active, measured: measured)
                     return
                 } else {
-                    // Could not promote tap cleanly -> release without leaving broken state.
+                    // Could not promote tap cleanly -> back off cleanly without thrash loop.
+                    let failKey = tappedOutputDeviceUID ?? "promote-fail"
                     teardownTap()
+                    recordSetupFailure(deviceKey: failKey)
                     publishSnapshot(
                         status: .unavailable("Could not switch CoreAudio tap into exclusive DSP mode (OSStatus \(lastOSStatus))."),
                         measured: nil
@@ -1945,7 +2047,7 @@ public final class MacAudioProcessTapEngine {
             if isAudiblyPlaying {
                 let started = audibleSilenceStartedAt ?? Date()
                 audibleSilenceStartedAt = started
-                if Date().timeIntervalSince(started) > 4.0 {
+                if Date().timeIntervalSince(started) > 6.0 {
                     isPermissionBlocked = true
                     monitorTask?.cancel()
                     monitorTask = nil
@@ -1964,30 +2066,24 @@ public final class MacAudioProcessTapEngine {
             return
         }
 
-        // Phase 2: Promoted & active -> continuously verify IOProc liveness AND real post-Stage-D output!
-        // If playback is audibly playing yet output stalls at digital silence for > 4s, tear down cleanly
-        // so the user is NEVER trapped with 0 audio output.
+        // Phase 2: Promoted & active -> verify IOProc liveness!
+        // Never flag TCC permission error on quiet intros/pauses/buffering when IOProc is alive;
+        // only rebuild the aggregate device if CoreAudio IOProc callbacks completely stall for >4s.
         let ioProgressed = measured.ioProcCallbackCount != lastObservedIOProcCallbacks
         lastObservedIOProcCallbacks = measured.ioProcCallbackCount
 
-        if isAudiblyPlaying {
-            let outputIsSilent = !ioProgressed || measured.lastOutputPeak <= MacStudioAudioProcessor.audibleSignalPeakThreshold
-            if outputIsSilent {
-                let started = audibleSilenceStartedAt ?? Date()
-                audibleSilenceStartedAt = started
-                if Date().timeIntervalSince(started) > 4.0 {
-                    teardownTap()
-                    isPermissionBlocked = true
-                    monitorTask?.cancel()
-                    monitorTask = nil
-                    publishSnapshot(
-                        status: .permissionRequired(permissionGuidanceMessage()),
-                        measured: nil
-                    )
-                    return
-                }
-            } else {
-                audibleSilenceStartedAt = nil
+        if isAudiblyPlaying && !ioProgressed {
+            let started = audibleSilenceStartedAt ?? Date()
+            audibleSilenceStartedAt = started
+            if Date().timeIntervalSince(started) > 4.0 {
+                let failKey = tappedOutputDeviceUID ?? "ioproc-stall"
+                teardownTap()
+                recordSetupFailure(deviceKey: failKey)
+                publishSnapshot(
+                    status: .unavailable("CoreAudio stream stalled; falling back to native audio."),
+                    measured: nil
+                )
+                return
             }
         } else {
             audibleSilenceStartedAt = nil
@@ -2004,6 +2100,9 @@ public final class MacAudioProcessTapEngine {
         }
 
         let updatedDesc = CATapDescription(stereoMixdownOfProcesses: Array(tappedProcessIDs))
+        if let existingUUID = tapUUID {
+            updatedDesc.uuid = existingUUID
+        }
         updatedDesc.name = "TubeGuide Studio Audio Tap"
         updatedDesc.isPrivate = true
         updatedDesc.muteBehavior = .mutedWhenTapped
@@ -2108,6 +2207,9 @@ public final class MacAudioProcessTapEngine {
             // in place without tearing down the aggregate device or AudioUnits!
             if resources.tapID != AudioObjectID(kAudioObjectUnknown) {
                 let updatedDesc = CATapDescription(stereoMixdownOfProcesses: currentProcesses)
+                if let existingUUID = tapUUID {
+                    updatedDesc.uuid = existingUUID
+                }
                 updatedDesc.name = "TubeGuide Studio Audio Tap"
                 updatedDesc.isPrivate = true
                 updatedDesc.muteBehavior = isTapPromotedToMutedWhenTapped ? .mutedWhenTapped : .unmuted
@@ -2244,7 +2346,17 @@ public final class MacAudioProcessTapEngine {
             }
             return 1
         }()
-        let resolvedTapOffset = max(0, aggInputBufCount - tapBufCount)
+        guard aggInputBufCount >= tapBufCount else {
+            AudioHardwareDestroyAggregateDevice(newAggID)
+            AudioHardwareDestroyProcessTap(newTapID)
+            recordSetupFailure(deviceKey: currentDeviceKey)
+            publishSnapshot(
+                status: .unavailable("Aggregate tap device reported insufficient input buffers; using native audio."),
+                measured: nil
+            )
+            return
+        }
+        let resolvedTapOffset = aggInputBufCount - tapBufCount
 
         let resolvedRate = Self.nominalSampleRate(deviceID: newAggID)
             ?? currentOutputRate
@@ -2254,6 +2366,7 @@ public final class MacAudioProcessTapEngine {
             tapInputBufferOffset: resolvedTapOffset,
             initialAudioMode: desiredAudioMode,
             initialSpeechMode: desiredSpeechMode,
+            initialMaxBoostDb: desiredMaxBoostDb,
             initialVolume: desiredVolume,
             initialMuted: effectiveMuted,
             initialOutputEnabled: false // Muted during unmuted probe until real audio is confirmed!
@@ -2285,12 +2398,16 @@ public final class MacAudioProcessTapEngine {
         // On duplex devices (AirPods, headsets, Wave XLR, Studio Display), disable hardware mic
         // input streams on our IOProc so we never open the user's mic or trigger Bluetooth HFP.
         if resolvedTapOffset > 0 {
-            Self.configureInputStreamUsage(
-                deviceID: newAggID,
-                ioProcID: validIOProc,
-                totalInputStreams: aggInputBufCount,
-                enabledFromIndex: resolvedTapOffset
-            )
+            let inputStreamCount = Self.deviceStreamCount(deviceID: newAggID, scope: kAudioDevicePropertyScopeInput)
+            let enabledFromStream = max(0, inputStreamCount - tapBufCount)
+            if inputStreamCount > 0 && enabledFromStream > 0 {
+                Self.configureInputStreamUsage(
+                    deviceID: newAggID,
+                    ioProcID: validIOProc,
+                    totalInputStreams: inputStreamCount,
+                    enabledFromIndex: enabledFromStream
+                )
+            }
         }
 
         let startStatus = AudioDeviceStart(newAggID, validIOProc)
@@ -2313,6 +2430,7 @@ public final class MacAudioProcessTapEngine {
         resources.ioProcID = validIOProc
         resources.ioProcControlRef = retainedRef
         self.processor = newProcessor
+        self.tapUUID = tapDesc.uuid
         self.tappedProcessIDs = processSet
         self.tappedProcessPIDs = currentPIDs
         self.tappedOutputDeviceID = outputDeviceID
@@ -2356,10 +2474,12 @@ public final class MacAudioProcessTapEngine {
         resources.teardownTapResources()
 
         processor = nil
+        tapUUID = nil
         tappedProcessIDs.removeAll()
         tappedProcessPIDs.removeAll()
         tappedOutputDeviceID = AudioObjectID(kAudioObjectUnknown)
         tappedOutputDeviceUID = nil
+        tappedOutputDeviceName = nil
         tappedSampleRate = 0.0
         tappedInputBufferOffset = 0
         isTapPromotedToMutedWhenTapped = false
@@ -2711,6 +2831,22 @@ public final class MacAudioProcessTapEngine {
             && asbd.mBitsPerChannel == 32
     }
 
+    private nonisolated static func deviceStreamCount(
+        deviceID: AudioObjectID,
+        scope: AudioObjectPropertyScope
+    ) -> Int {
+        var streamsAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreams,
+            mScope: scope,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var byteSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(deviceID, &streamsAddr, 0, nil, &byteSize) == noErr else {
+            return 0
+        }
+        return Int(byteSize) / MemoryLayout<AudioObjectID>.size
+    }
+
     /// Disables subdevice hardware microphone input streams (`0..<enabledFromIndex`) on the
     /// aggregate device IOProc so duplex devices (headsets, AirPods, Studio Display, Wave XLR)
     /// do not activate their microphone or drop Bluetooth headphones into HFP voice mode.
@@ -2734,7 +2870,7 @@ public final class MacAudioProcessTapEngine {
         usagePtr.pointee.mIOProc = unsafeBitCast(ioProcID, to: UnsafeMutableRawPointer.self)
         usagePtr.pointee.mNumberStreams = UInt32(totalInputStreams)
 
-        let streamFlagsOffset = MemoryLayout<AudioHardwareIOProcStreamUsage>.offset(of: \.mStreamIsOn) ?? 16
+        let streamFlagsOffset = MemoryLayout<AudioHardwareIOProcStreamUsage>.offset(of: \.mStreamIsOn) ?? 12
         let flagsPtr = raw.advanced(by: streamFlagsOffset).assumingMemoryBound(to: UInt32.self)
         for i in 0..<totalInputStreams {
             flagsPtr[i] = (i >= enabledFromIndex) ? 1 : 0

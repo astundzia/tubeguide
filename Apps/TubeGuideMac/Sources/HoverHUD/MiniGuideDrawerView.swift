@@ -33,18 +33,19 @@ public struct MiniGuideDrawerView: View {
     }
 
     public var body: some View {
-        VStack(spacing: 0) {
-            headerBar
+        let currentRows = rows
+        return VStack(spacing: 0) {
+            headerBar(visibleRowCount: currentRows.count)
             Divider()
                 .overlay(BroadcastTheme.hairlineBorder)
 
-            if rows.isEmpty {
+            if currentRows.isEmpty {
                 emptyStateView
             } else {
                 VStack(spacing: 0) {
-                    ForEach(Array(rows.enumerated()), id: \.element.id) { index, summary in
+                    ForEach(Array(currentRows.enumerated()), id: \.element.id) { index, summary in
                         miniGuideRow(summary)
-                        if index < rows.count - 1 {
+                        if index < currentRows.count - 1 {
                             Divider()
                                 .overlay(BroadcastTheme.hairlineBorder.opacity(0.75))
                         }
@@ -52,25 +53,20 @@ public struct MiniGuideDrawerView: View {
                 }
             }
         }
-        .background(
-            ZStack {
-                Rectangle().fill(.ultraThinMaterial)
-                BroadcastTheme.panelBackground.opacity(0.92)
-            }
-        )
+        .background(BroadcastTheme.panelBackground.opacity(0.95))
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(BroadcastTheme.hairlineBorder, lineWidth: 1)
         )
-        .shadow(color: Color.black.opacity(0.65), radius: 22, y: -4)
+        .shadow(color: Color.black.opacity(0.65), radius: 18, y: -4)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Live Mini-Guide")
     }
 
     // MARK: - Header Bar
 
-    private var headerBar: some View {
+    private func headerBar(visibleRowCount: Int) -> some View {
         HStack(spacing: 10) {
             HStack(spacing: 6) {
                 Circle()
@@ -83,7 +79,7 @@ public struct MiniGuideDrawerView: View {
             }
 
             if !guideViewModel.themes.isEmpty {
-                Text("\(rows.count) of \(guideViewModel.themes.count) channels • ↑/↓ Surf")
+                Text("\(visibleRowCount) of \(guideViewModel.themes.count) channels • ↑/↓ Surf")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(BroadcastTheme.textSecondary)
             }

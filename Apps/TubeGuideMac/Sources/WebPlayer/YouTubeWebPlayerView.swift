@@ -39,7 +39,22 @@ public final class WebPlayerCommandDispatcher {
             // Do not queue stale state-mirroring or transient commands while unmounted;
             // Coordinator initializes and replays fresh props automatically on mount / `.ready`.
             switch command {
-            case .loadVideo, .setChannelSubscribed, .setVideoRating:
+            case .loadVideo:
+                pendingCommands.removeAll { if case .loadVideo = $0 { return true }; return false }
+                pendingCommands.append(command)
+            case .setChannelSubscribed(let cid, _):
+                pendingCommands.removeAll {
+                    if case .setChannelSubscribed(let existing, _) = $0 { return existing == cid }
+                    return false
+                }
+                if pendingCommands.count >= 32 { pendingCommands.removeFirst() }
+                pendingCommands.append(command)
+            case .setVideoRating(let vid, _):
+                pendingCommands.removeAll {
+                    if case .setVideoRating(let existing, _) = $0 { return existing == vid }
+                    return false
+                }
+                if pendingCommands.count >= 32 { pendingCommands.removeFirst() }
                 pendingCommands.append(command)
             default:
                 break
@@ -68,9 +83,116 @@ public final class WebPlayerCommandDispatcher {
     }
 
     internal func detach(from coordinator: YouTubeWebPlayerView.Coordinator) {
-        if self.coordinator === coordinator {
+        if self.coordinator == nil || self.coordinator === coordinator {
             self.coordinator = nil
             self.pendingCommands.removeAll()
+        }
+    }
+}
+
+/// Owns a single long-lived `WKWebView` + `Coordinator` across SwiftUI structural transitions
+/// (such as toggling between Split-Deck and macOS Full Screen) so video playback never reloads,
+/// resets position, drops audio, or loses SponsorBlock skip history.
+@MainActor
+public final class PersistentWebPlayerHost {
+    public private(set) var webView: WKWebView?
+    public private(set) var coordinator: YouTubeWebPlayerView.Coordinator?
+
+    public init() {}
+
+    fileprivate func ensureAttached(for view: YouTubeWebPlayerView, into container: NSView) {
+        let activeWebView: WKWebView
+        let activeCoordinator: YouTubeWebPlayerView.Coordinator
+
+        if let existingWebView = self.webView, let existingCoordinator = self.coordinator {
+            activeWebView = existingWebView
+            activeCoordinator = existingCoordinator
+            activeCoordinator.update(parent: view)
+        } else {
+            let newCoordinator = YouTubeWebPlayerView.Coordinator(parent: view)
+            let configuration = YouTubeWebPlayerView.makeWebViewConfiguration(
+                sessionStore: view.sessionStore,
+                quality: view.quality,
+                audioMode: view.useNativeCoreAudioDSP ? .off : view.audioMode,
+                audioDSPProvider: view.audioDSPProvider,
+                messageHandler: WeakScriptMessageHandlerProxy(delegate: newCoordinator)
+            )
+            let newWebView = WKWebView(frame: container.bounds, configuration: configuration)
+            newWebView.navigationDelegate = newCoordinator
+            newWebView.allowsBackForwardNavigationGestures = false
+            newWebView.underPageBackgroundColor = .black
+            newWebView.wantsLayer = true
+            newWebView.layer?.backgroundColor = NSColor.black.cgColor
+            newWebView.autoresizingMask = [.width, .height]
+
+            newCoordinator.attach(webView: newWebView, parent: view)
+            view.dispatcher?.attach(to: newCoordinator)
+
+            if !view.videoId.isEmpty {
+                newCoordinator.loadVideo(
+                    videoId: view.videoId,
+                    startSeconds: view.startSeconds,
+                    segments: view.sponsorSegments
+                )
+            }
+            if let command = view.command {
+                newCoordinator.handleCommandRequest(command)
+            }
+
+            self.webView = newWebView
+            self.coordinator = newCoordinator
+            activeWebView = newWebView
+            activeCoordinator = newCoordinator
+        }
+
+        if activeWebView.superview !== container {
+            activeWebView.removeFromSuperview()
+            activeWebView.frame = container.bounds
+            activeWebView.autoresizingMask = [.width, .height]
+            container.addSubview(activeWebView)
+        } else if activeWebView.frame != container.bounds {
+            activeWebView.frame = container.bounds
+        }
+
+        _ = activeCoordinator
+    }
+
+    fileprivate func detachFromContainerIfCurrent(_ container: NSView) {
+        guard let webView, webView.superview === container else { return }
+        webView.removeFromSuperview()
+    }
+
+    /// Destroys the underlying `WKWebView` completely (called on untune, tab exit, or app shutdown).
+    public func teardown() {
+        guard let webView else { return }
+        let coord = coordinator
+        self.webView = nil
+        self.coordinator = nil
+        YouTubeWebPlayerView.teardownWebView(webView, coordinator: coord)
+        webView.removeFromSuperview()
+    }
+}
+
+/// Lightweight container `NSView` that either hosts a shared `PersistentWebPlayerHost` `WKWebView`
+/// or directly owns a standalone `WKWebView` (for previews/tests without a host).
+public final class WebPlayerContainerNSView: NSView {
+    fileprivate var ownedWebView: WKWebView?
+
+    public override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.black.cgColor
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    public override func layout() {
+        super.layout()
+        for subview in subviews where subview.frame != bounds {
+            subview.frame = bounds
         }
     }
 }
@@ -92,6 +214,7 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
     public let curationSettings: CurationSettings
     public let command: WebPlayerCommandRequest?
     public let dispatcher: WebPlayerCommandDispatcher?
+    public let persistentHost: PersistentWebPlayerHost?
     public let sessionStore: WebPlayerSessionStore
     public let audioDSPProvider: any AudioDSPProviding
     public let clock: any ClockProviding
@@ -118,6 +241,7 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
         curationSettings: CurationSettings = CurationSettings(),
         command: WebPlayerCommandRequest? = nil,
         dispatcher: WebPlayerCommandDispatcher? = nil,
+        persistentHost: PersistentWebPlayerHost? = nil,
         sessionStore: WebPlayerSessionStore = .shared,
         audioDSPProvider: any AudioDSPProviding = WebAudioDSPProvider(),
         clock: any ClockProviding = SystemClock(),
@@ -143,6 +267,7 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
         self.curationSettings = curationSettings
         self.command = command
         self.dispatcher = dispatcher
+        self.persistentHost = persistentHost
         self.sessionStore = sessionStore
         self.audioDSPProvider = audioDSPProvider
         self.clock = clock
@@ -159,7 +284,13 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
         Coordinator(parent: self)
     }
 
-    public func makeNSView(context: Context) -> WKWebView {
+    public func makeNSView(context: Context) -> WebPlayerContainerNSView {
+        let container = WebPlayerContainerNSView(frame: .zero)
+        if let persistentHost {
+            persistentHost.ensureAttached(for: self, into: container)
+            return container
+        }
+
         let configuration = Self.makeWebViewConfiguration(
             sessionStore: sessionStore,
             quality: quality,
@@ -174,6 +305,10 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
         webView.underPageBackgroundColor = .black
         webView.wantsLayer = true
         webView.layer?.backgroundColor = NSColor.black.cgColor
+        webView.autoresizingMask = [.width, .height]
+
+        container.ownedWebView = webView
+        container.addSubview(webView)
 
         context.coordinator.attach(webView: webView, parent: self)
         dispatcher?.attach(to: context.coordinator)
@@ -185,27 +320,39 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
             context.coordinator.handleCommandRequest(command)
         }
 
-        return webView
+        return container
     }
 
-    public func updateNSView(_ nsView: WKWebView, context: Context) {
-        context.coordinator.update(parent: self)
+    public func updateNSView(_ nsView: WebPlayerContainerNSView, context: Context) {
+        if let persistentHost {
+            persistentHost.ensureAttached(for: self, into: nsView)
+        } else {
+            context.coordinator.update(parent: self)
+        }
     }
 
-    public static func dismantleNSView(_ nsView: WKWebView, coordinator: Coordinator) {
-        coordinator.restoreTemporaryMuteIfNeeded(on: nsView)
-        nsView.evaluateJavaScript(
-            "if (window.__tubeguideBridgeTimer) { clearInterval(window.__tubeguideBridgeTimer); window.__tubeguideBridgeTimer = null; }",
-            completionHandler: nil
-        )
-        nsView.configuration.userContentController.removeScriptMessageHandler(
+    public static func dismantleNSView(_ nsView: WebPlayerContainerNSView, coordinator: Coordinator) {
+        if let ownedWebView = nsView.ownedWebView {
+            Self.teardownWebView(ownedWebView, coordinator: coordinator)
+            ownedWebView.removeFromSuperview()
+            nsView.ownedWebView = nil
+        } else {
+            coordinator.parent.persistentHost?.detachFromContainerIfCurrent(nsView)
+        }
+    }
+
+    fileprivate static func teardownWebView(_ webView: WKWebView, coordinator: Coordinator?) {
+        coordinator?.restoreTemporaryMuteIfNeeded(on: webView)
+        webView.pauseAllMediaPlayback(completionHandler: nil)
+        webView.evaluateJavaScript("window.__tubeguideTeardown?.();", completionHandler: nil)
+        webView.configuration.userContentController.removeScriptMessageHandler(
             forName: WebPlayerScripts.bridgeHandlerName
         )
-        nsView.configuration.userContentController.removeAllUserScripts()
-        nsView.navigationDelegate = nil
-        nsView.stopLoading()
-        nsView.loadHTMLString("", baseURL: nil)
-        coordinator.detach()
+        webView.configuration.userContentController.removeAllUserScripts()
+        webView.navigationDelegate = nil
+        webView.stopLoading()
+        webView.loadHTMLString("", baseURL: nil)
+        coordinator?.detach()
     }
 
     /// Builds a configured `WKWebViewConfiguration` with the persistent data store, AirPlay 2,
@@ -272,7 +419,7 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
         public private(set) weak var webView: WKWebView?
         public var skipController: SponsorBlockSkipController
 
-        private var parent: YouTubeWebPlayerView
+        fileprivate var parent: YouTubeWebPlayerView
         private var loadedVideoId: String = ""
         private var lastHandledPlaybackRequestID: UUID?
         private var lastAppliedQuality: VideoQualityPreference
@@ -282,6 +429,9 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
         private var lastAppliedMuted: Bool
         private var lastHandledCommandID: UUID?
         private var didAttemptLiveEdgeJump: Bool = false
+        private var isPageReady: Bool = false
+        private var queuedReadyCommands: [WebPlayerCommand] = []
+        private var processTerminationTimestamps: [TimeInterval] = []
         private var didReloadAfterProcessTerminationForCurrentVideo: Bool = false
 
         /// Returns `true` when `host` is a YouTube origin (`youtube.com` or `youtube-nocookie.com`).
@@ -334,6 +484,7 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
                 segments: parent.sponsorSegments,
                 settings: parent.curationSettings
             )
+            self.skipController.recordManualMute(isMuted: parent.isMuted)
             super.init()
         }
 
@@ -418,9 +569,12 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
                 restoreTemporaryMuteIfNeeded(on: webView)
             }
             loadedVideoId = videoId
+            isPageReady = false
+            queuedReadyCommands.removeAll()
             didAttemptLiveEdgeJump = false
             didReloadAfterProcessTerminationForCurrentVideo = false
-            skipController.reset(for: videoId, segments: segments ?? parent.sponsorSegments)
+            processTerminationTimestamps.removeAll()
+            skipController.reset(for: videoId, segments: segments ?? parent.sponsorSegments, expectedStartSeconds: startSeconds)
             webView?.load(URLRequest(url: url))
         }
 
@@ -473,6 +627,18 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
                 }
             case .setNativeAudioEngineActive(let active):
                 lastAppliedNativeAudioActive = active
+                if let script = WebPlayerScripts.makeCommandJavaScript(
+                    for: command,
+                    audioDSPProvider: parent.audioDSPProvider
+                ) {
+                    evaluateJavaScript(script)
+                }
+            case .setChannelSubscribed, .setVideoRating:
+                if !isPageReady {
+                    if queuedReadyCommands.count >= 16 { queuedReadyCommands.removeFirst() }
+                    queuedReadyCommands.append(command)
+                    return
+                }
                 if let script = WebPlayerScripts.makeCommandJavaScript(
                     for: command,
                     audioDSPProvider: parent.audioDSPProvider
@@ -557,22 +723,30 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
 
             case .ready(let videoId):
                 guard matchesCurrentVideo(videoId) else { return }
-                didReloadAfterProcessTerminationForCurrentVideo = false
+                isPageReady = true
                 execute(.setQuality(lastAppliedQuality))
                 execute(.setAudioMode(lastAppliedAudioMode))
-                execute(.setVolume(lastAppliedVolume))
-                execute(.setNativeAudioEngineActive(lastAppliedNativeAudioActive))
+                // Apply mute BEFORE volume so YouTube's `player.setVolume(>0)` never causes an audible blip when muted.
                 if !skipController.didInitiateMute {
                     execute(.setMuted(lastAppliedMuted))
                 }
+                execute(.setVolume(lastAppliedVolume))
+                execute(.setNativeAudioEngineActive(lastAppliedNativeAudioActive))
                 if parent.jumpToLiveEdgeIfLive && !didAttemptLiveEdgeJump {
                     didAttemptLiveEdgeJump = true
                     execute(.jumpToLiveEdge)
                 }
+                if !queuedReadyCommands.isEmpty {
+                    let pending = queuedReadyCommands
+                    queuedReadyCommands.removeAll()
+                    for cmd in pending {
+                        execute(cmd)
+                    }
+                }
                 parent.onReady?(videoId)
 
             case .error(let message, let videoId):
-                guard matchesCurrentVideo(videoId) else { return }
+                guard videoId.isEmpty || matchesCurrentVideo(videoId) else { return }
                 parent.onError?(message)
 
             case .subscriptionResult(let channelId, let subscribed, let ok, let message):
@@ -595,14 +769,33 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
                 return
             }
             guard targetFrame.isMainFrame else {
-                decisionHandler(.allow)
+                if let url = navigationAction.request.url {
+                    let scheme = url.scheme?.lowercased() ?? ""
+                    decisionHandler((scheme == "https" || url.absoluteString.lowercased() == "about:blank") ? .allow : .cancel)
+                } else {
+                    decisionHandler(.cancel)
+                }
                 return
             }
             guard let url = navigationAction.request.url else {
                 decisionHandler(.cancel)
                 return
             }
-            decisionHandler(Self.isAllowedMainFrameNavigationURL(url) ? .allow : .cancel)
+            guard Self.isAllowedMainFrameNavigationURL(url) else {
+                decisionHandler(.cancel)
+                return
+            }
+            // Prevent YouTube's built-in endscreen autoplay from silently hijacking to a different /watch?v= video.
+            if !loadedVideoId.isEmpty,
+               url.path == "/watch",
+               let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+               let targetVid = comps.queryItems?.first(where: { $0.name == "v" })?.value,
+               !targetVid.isEmpty,
+               targetVid != loadedVideoId {
+                decisionHandler(.cancel)
+                return
+            }
+            decisionHandler(.allow)
         }
 
         public func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -623,11 +816,19 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
 
         public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
             parent.onError?("Web player process terminated unexpectedly.")
-            guard !loadedVideoId.isEmpty, !didReloadAfterProcessTerminationForCurrentVideo else {
+            guard !loadedVideoId.isEmpty else { return }
+            let now = parent.clock.nowDate.timeIntervalSince1970
+            processTerminationTimestamps = processTerminationTimestamps.filter { (now - $0) < 60.0 }
+            guard processTerminationTimestamps.count < 2 else {
+                didReloadAfterProcessTerminationForCurrentVideo = true
                 return
             }
+            processTerminationTimestamps.append(now)
             didReloadAfterProcessTerminationForCurrentVideo = true
-            let resumeSeconds = max(parent.startSeconds, skipController.lastObservedTimeSec ?? 0)
+            isPageReady = false
+            didAttemptLiveEdgeJump = false
+            let resumeSeconds = skipController.lastObservedTimeSec ?? parent.startSeconds
+            skipController.resetTransientPlaybackStateForReload(expectedStartSeconds: resumeSeconds)
             if let url = WebPlayerScripts.makeWatchURL(videoId: loadedVideoId, startSeconds: resumeSeconds) {
                 webView.load(URLRequest(url: url))
             }
@@ -641,7 +842,8 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
 
         private func matchesCurrentVideo(_ incomingVideoId: String) -> Bool {
             let expected = expectedVideoId
-            guard !expected.isEmpty, !incomingVideoId.isEmpty else { return true }
+            if expected.isEmpty { return true }
+            guard !incomingVideoId.isEmpty else { return false }
             return incomingVideoId == expected
         }
 

@@ -305,18 +305,40 @@ struct TubeGuideRootView: View {
             }
             container.ensureActiveOnAppear()
         }
+        .onDisappear {
+            container.handleMainWindowDisappear()
+        }
         .task {
             await container.bootstrap()
         }
         .onChange(of: container.guideViewModel.isFullScreen) { _, isFullScreen in
-            container.hoverHUDController.setVolumeDragging(false)
+            container.hoverHUDController.dismissAllMenus()
+            container.hoverHUDController.hideChannelSurfBanner()
+            if !isFullScreen {
+                container.guideViewModel.isMiniGuideVisible = false
+            }
             container.syncNativeWindowFullScreen(to: isFullScreen)
             container.syncNativeAudioEngineState()
         }
-        .onChange(of: container.selectedDestination) { _, _ in
+        .onChange(of: container.selectedDestination) { oldDest, newDest in
+            if oldDest == .liveGuide && newDest != .liveGuide {
+                container.preserveLivePlaybackTimestampIfActive()
+                Task { await container.guideViewModel.persistCurrentPlaybackCheckpoint(force: true) }
+            }
+            if newDest == .settings && container.settingsViewModel.selectedTab == .playbackAudio {
+                container.macAudioEngineSnapshot = container.macAudioEngine.snapshot
+            }
             container.syncNativeAudioEngineState()
         }
-        .onChange(of: container.startupAuthStep) { _, _ in
+        .onChange(of: container.settingsViewModel.selectedTab) { _, newTab in
+            if container.selectedDestination == .settings && newTab == .playbackAudio {
+                container.macAudioEngineSnapshot = container.macAudioEngine.snapshot
+            }
+        }
+        .onChange(of: container.startupAuthStep) { _, newStep in
+            if newStep == .ready {
+                Task { _ = await container.guideViewModel.restoreLastPlaybackSessionIfNeeded() }
+            }
             container.syncNativeAudioEngineState()
         }
         .onChange(of: container.guideViewModel.activeSlot?.video.videoId) { _, _ in
@@ -496,13 +518,22 @@ struct TubeGuideRootView: View {
 
     private func effectiveStartSeconds(for activeSlot: EnrichedEPGSlot) -> Double {
         let videoId = activeSlot.video.videoId
+        let live = container.guideViewModel.livePlaybackTimeSec
+        if container.guideViewModel.telemetry.videoId == videoId,
+           live.isFinite,
+           live > 0 {
+            return live
+        }
+        let requested = container.guideViewModel.requestedStartSeconds
+        if requested.isFinite && requested > 0 {
+            return requested
+        }
         if let saved = container.guideViewModel.startedProgressByVideoId[videoId],
            saved.isFinite,
            saved > 0 {
             return saved
         }
-        let requested = container.guideViewModel.requestedStartSeconds
-        return (requested.isFinite && requested > 0) ? requested : 0
+        return 0
     }
 
     @ViewBuilder
@@ -516,12 +547,13 @@ struct TubeGuideRootView: View {
                 quality: container.guideViewModel.settings.defaultQuality,
                 audioMode: container.guideViewModel.activeAudioMode,
                 useNativeCoreAudioDSP: true,
-                isNativeAudioEngineActive: container.macAudioEngineSnapshot.status.isActive && container.macAudioEngineSnapshot.hasReceivedSignal,
+                isNativeAudioEngineActive: container.isNativeAudioEngineActive,
                 volume: container.guideViewModel.playerVolume,
                 isMuted: container.guideViewModel.isPlayerMuted,
                 sponsorSegments: activeSlot.segments,
                 curationSettings: container.guideViewModel.settings,
                 dispatcher: container.playerDispatcher,
+                persistentHost: container.persistentWebPlayerHost,
                 sessionStore: container.sessionStore,
                 audioDSPProvider: container.audioDSPProvider,
                 onTelemetry: { telemetry in

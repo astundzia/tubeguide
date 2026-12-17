@@ -129,9 +129,27 @@ public enum BroadcastTheme: Sendable {
         }
     }
 
-    /// Returns the exact Section 7.2 SwiftUI `Color` for a SponsorBlock category.
+    private static let sponsorColorSponsor = Color(hex: "#00D400")
+    private static let sponsorColorSelfPromo = Color(hex: "#FFFF00")
+    private static let sponsorColorIntro = Color(hex: "#00FFFF")
+    private static let sponsorColorPreview = Color(hex: "#00CEC9")
+    private static let sponsorColorOutro = Color(hex: "#9B59B6")
+    private static let sponsorColorInteraction = Color(hex: "#E84393")
+    private static let sponsorColorMusicOfftopic = Color(hex: "#E67E22")
+    private static let sponsorColorFiller = Color(hex: "#74B9FF")
+
+    /// Returns the exact Section 7.2 SwiftUI `Color` for a SponsorBlock category (pre-cached).
     public static func sponsorColor(for category: SponsorCategory) -> Color {
-        Color(hex: sponsorColorHex(for: category))
+        switch category {
+        case .sponsor: return sponsorColorSponsor
+        case .selfpromo: return sponsorColorSelfPromo
+        case .intro: return sponsorColorIntro
+        case .preview: return sponsorColorPreview
+        case .outro: return sponsorColorOutro
+        case .interaction: return sponsorColorInteraction
+        case .musicOfftopic: return sponsorColorMusicOfftopic
+        case .filler: return sponsorColorFiller
+        }
     }
 }
 

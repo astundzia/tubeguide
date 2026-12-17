@@ -19,16 +19,18 @@ public struct YouTubeAtomParser: Sendable {
         }
 
         let delegate = AtomXMLParserDelegate(fallbackChannelId: fallbackChannelId)
-        let parser = XMLParser(data: data)
-        parser.shouldProcessNamespaces = false
-        parser.shouldReportNamespacePrefixes = false
-        parser.shouldResolveExternalEntities = false
-        parser.delegate = delegate
-
-        let succeeded = parser.parse()
+        let (succeeded, xmlParserError): (Bool, Error?) = autoreleasepool {
+            let parser = XMLParser(data: data)
+            parser.shouldProcessNamespaces = false
+            parser.shouldReportNamespacePrefixes = false
+            parser.shouldResolveExternalEntities = false
+            parser.delegate = delegate
+            let ok = parser.parse()
+            return (ok, parser.parserError)
+        }
         if !succeeded {
             let reason = delegate.parseError?.localizedDescription
-                ?? parser.parserError?.localizedDescription
+                ?? xmlParserError?.localizedDescription
                 ?? "Unknown XML parsing failure."
             throw DomainError.decodingError("Invalid Atom XML: \(reason)")
         }
@@ -79,6 +81,7 @@ private final class AtomXMLParserDelegate: NSObject, XMLParserDelegate {
     private var elementStack: [String] = []
     private var currentEntry: EntryBuilder?
     private var currentText: String = ""
+    private var isCapturingText: Bool = false
 
     init(fallbackChannelId: String?) {
         self.fallbackChannelId = Self.nonEmptyTrimmed(fallbackChannelId)
@@ -107,7 +110,8 @@ private final class AtomXMLParserDelegate: NSObject, XMLParserDelegate {
 
         let parent = elementStack.last
         elementStack.append(elementName)
-        currentText = ""
+        currentText.removeAll(keepingCapacity: true)
+        isCapturingText = false
 
         if Self.isEntryElement(elementName), currentEntry == nil, let parent, Self.isFeedElement(parent) {
             currentEntry = EntryBuilder()
@@ -120,14 +124,19 @@ private final class AtomXMLParserDelegate: NSObject, XMLParserDelegate {
             {
                 currentEntry?.thumbnailURL = url
             }
+            return
         }
+
+        isCapturingText = shouldCaptureText(elementName: elementName, parent: parent)
     }
 
     func parser(_ parser: XMLParser, foundCharacters string: String) {
+        guard isCapturingText else { return }
         currentText.append(string)
     }
 
     func parser(_ parser: XMLParser, foundCDATA CDATABlock: Data) {
+        guard isCapturingText else { return }
         if let string = String(data: CDATABlock, encoding: .utf8) {
             currentText.append(string)
         }
@@ -143,7 +152,8 @@ private final class AtomXMLParserDelegate: NSObject, XMLParserDelegate {
             if !elementStack.isEmpty {
                 elementStack.removeLast()
             }
-            currentText = ""
+            currentText.removeAll(keepingCapacity: true)
+            isCapturingText = false
         }
 
         let parent = elementStack.count >= 2 ? elementStack[elementStack.count - 2] : nil
@@ -203,6 +213,20 @@ private final class AtomXMLParserDelegate: NSObject, XMLParserDelegate {
 
     func parser(_ parser: XMLParser, validationErrorOccurred validationError: Error) {
         self.parseError = validationError
+    }
+
+    private func shouldCaptureText(elementName: String, parent: String?) -> Bool {
+        if currentEntry == nil {
+            return elementName == "yt:channelId" && parent.map(Self.isFeedElement) == true
+        }
+        switch elementName {
+        case "yt:videoId", "yt:channelId", "media:title", "media:description":
+            return true
+        case "id", "atom:id", "title", "atom:title", "published", "atom:published":
+            return parent.map(Self.isEntryElement) == true
+        default:
+            return false
+        }
     }
 
     private func finalizeEntry(_ builder: EntryBuilder) -> RSSVideoStub? {

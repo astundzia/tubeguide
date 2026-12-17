@@ -180,6 +180,16 @@ internal enum DatabaseMigrator {
                 "CREATE INDEX IF NOT EXISTS idx_epg_schedule_start_end ON epg_schedule(start_time, end_time);",
                 "CREATE INDEX IF NOT EXISTS idx_sponsorblock_stats_skipped_at ON sponsorblock_stats(skipped_at DESC, stat_id DESC);"
             ]
+        ),
+        DatabaseMigration(
+            version: 3,
+            name: "partial_channel_indexes_and_prune_redundant_v3",
+            statements: [
+                "CREATE INDEX IF NOT EXISTS idx_channels_blocked ON channels(title COLLATE NOCASE, channel_id) WHERE is_blocked = 1;",
+                "CREATE INDEX IF NOT EXISTS idx_channels_subscribed ON channels(title COLLATE NOCASE, channel_id) WHERE is_subscribed = 1;",
+                "DROP INDEX IF EXISTS idx_epg_schedule_theme_start;",
+                "DROP INDEX IF EXISTS idx_videos_published_at;"
+            ]
         )
     ]
 

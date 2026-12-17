@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import TubeGuideDomain
 
@@ -174,13 +175,22 @@ public protocol GuideSnapshotTransporting: Sendable {
     func currentDeviceId() async -> String
     func checkAccountAvailability() async -> Bool
     func saveGuideSnapshot(_ snapshot: CloudGuideSnapshot) async throws
+    func loadAllGuideSnapshots() async -> [CloudGuideSnapshot]
     func loadLatestGuideSnapshot(excludingOwnDevice: Bool) async -> CloudGuideSnapshot?
     func loadMergedChannelCatalog() async -> [Channel]
     func saveMediaCatalog(_ catalog: CloudMediaCatalog) async throws
     func loadPeerMediaCatalogs(excludingOwnDevice: Bool) async -> [CloudMediaCatalog]
+    func loadPeerMediaCatalogs(excludingOwnDevice: Bool, seenRevisionsByDevice: [String: UInt64]) async -> [CloudMediaCatalog]
 }
 
 public extension GuideSnapshotTransporting {
+    func loadAllGuideSnapshots() async -> [CloudGuideSnapshot] {
+        if let latest = await loadLatestGuideSnapshot(excludingOwnDevice: false) {
+            return [latest]
+        }
+        return []
+    }
+
     func loadMergedChannelCatalog() async -> [Channel] {
         guard let latest = await loadLatestGuideSnapshot(excludingOwnDevice: false) else {
             return []
@@ -192,6 +202,13 @@ public extension GuideSnapshotTransporting {
 
     func loadPeerMediaCatalogs(excludingOwnDevice: Bool) async -> [CloudMediaCatalog] {
         []
+    }
+
+    func loadPeerMediaCatalogs(
+        excludingOwnDevice: Bool,
+        seenRevisionsByDevice: [String: UInt64]
+    ) async -> [CloudMediaCatalog] {
+        await loadPeerMediaCatalogs(excludingOwnDevice: excludingOwnDevice)
     }
 }
 
@@ -240,6 +257,7 @@ public enum GuideSnapshotMetadataKey {
     public static let lastAppliedAt = "cloud_guide_snapshot_last_applied_at"
     public static let lastLocalMutationAt = "cloud_guide_snapshot_last_local_mutation_at"
     public static let lastAppliedRevisionsByDevice = "cloud_guide_snapshot_last_applied_revisions_by_device"
+    public static let lastPublishedSnapshotHash = "cloud_guide_snapshot_last_published_hash"
     public static let lastPublishedCatalogFingerprint = "cloud_media_catalog_last_published_fingerprint"
     public static let seenCatalogRevisionsByDevice = "cloud_media_catalog_seen_revisions_by_device"
 }
@@ -259,6 +277,8 @@ public actor GuideSnapshotCoordinator {
     private let store: any DatabaseStore
     private let transport: any GuideSnapshotTransporting
     private let clock: any ClockProviding
+    private let sortedJSONEncoder: JSONEncoder
+    private let jsonDecoder = JSONDecoder()
 
     private var localPublishRevision: UInt64 = 0
     private var localCatalogPublishRevision: UInt64 = 0
@@ -273,6 +293,9 @@ public actor GuideSnapshotCoordinator {
         self.store = store
         self.transport = transport
         self.clock = clock
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.sortedKeys]
+        self.sortedJSONEncoder = enc
     }
 
     // MARK: - Internal FIFO Reentrancy Guard
@@ -330,14 +353,16 @@ public actor GuideSnapshotCoordinator {
     /// iCloud Drive snapshot file.
     ///
     /// Never publishes an empty snapshot so a newly installed Mac cannot clobber a populated Mac.
+    /// Skips writing/uploading when the deterministic content hash of guide slots and metadata
+    /// matches `lastPublishedSnapshotHash` (eliminating cross-Mac snapshot ping-pong).
     @discardableResult
-    public func publishCurrentGuideSnapshot(now: Int? = nil) async throws -> CloudGuideSnapshot? {
+    public func publishCurrentGuideSnapshot(now: Int? = nil, force: Bool = false) async throws -> CloudGuideSnapshot? {
         try await runSerialized {
-            try await self.performPublishCurrentGuideSnapshot(now: now)
+            try await self.performPublishCurrentGuideSnapshot(now: now, force: force)
         }
     }
 
-    private func performPublishCurrentGuideSnapshot(now: Int?) async throws -> CloudGuideSnapshot? {
+    private func performPublishCurrentGuideSnapshot(now: Int?, force: Bool) async throws -> CloudGuideSnapshot? {
         let settings = (try? await store.fetchCurationSettings()) ?? CurationSettings()
         guard settings.cloudKitSyncEnabled else { return nil }
         guard await transport.checkAccountAvailability() else { return nil }
@@ -397,6 +422,30 @@ public actor GuideSnapshotCoordinator {
         let flatSegments = referencedVideoIds.flatMap { segmentsByVideo[$0] ?? [] }
 
         let maxEndTime = validSlots.map(\.endTime).max() ?? currentNow
+        let activeThemeIds = activeThemes.map(\.themeId)
+        let sortedVideos = referencedVideos.sorted { $0.videoId < $1.videoId }
+        let sortedSlots = validSlots.sorted { lhs, rhs in
+            if lhs.themeId != rhs.themeId { return lhs.themeId < rhs.themeId }
+            if lhs.startTime != rhs.startTime { return lhs.startTime < rhs.startTime }
+            return lhs.videoId < rhs.videoId
+        }
+
+        let snapshotHash = computeSnapshotContentHash(
+            schemaVersion: CloudGuideSnapshot.currentSchemaVersion,
+            horizonEnd: maxEndTime,
+            activeThemeIds: activeThemeIds,
+            channels: referencedChannels,
+            videos: sortedVideos,
+            slots: sortedSlots,
+            sponsorSegments: flatSegments
+        )
+        if !force {
+            let lastPublishedHash = await loadStringSetting(key: GuideSnapshotMetadataKey.lastPublishedSnapshotHash)
+            if lastPublishedHash == snapshotHash {
+                return nil
+            }
+        }
+
         let deviceId = await transport.currentDeviceId()
         localPublishRevision += 1
 
@@ -406,18 +455,19 @@ public actor GuideSnapshotCoordinator {
             revision: localPublishRevision,
             generatedAt: currentNow,
             horizonEnd: maxEndTime,
-            activeThemeIds: activeThemes.map(\.themeId),
+            activeThemeIds: activeThemeIds,
             channels: referencedChannels,
-            videos: referencedVideos.sorted { $0.videoId < $1.videoId },
-            slots: validSlots.sorted { lhs, rhs in
-                if lhs.themeId != rhs.themeId { return lhs.themeId < rhs.themeId }
-                if lhs.startTime != rhs.startTime { return lhs.startTime < rhs.startTime }
-                return lhs.videoId < rhs.videoId
-            },
+            videos: sortedVideos,
+            slots: sortedSlots,
             sponsorSegments: flatSegments
         )
 
         try await transport.saveGuideSnapshot(snapshot)
+        try await store.saveSetting(
+            key: GuideSnapshotMetadataKey.lastPublishedSnapshotHash,
+            valueJSON: snapshotHash,
+            updatedAt: currentNow
+        )
         return snapshot
     }
 
@@ -620,12 +670,15 @@ public actor GuideSnapshotCoordinator {
             return CloudMediaCatalogMergeOutcome()
         }
 
-        let catalogs = await transport.loadPeerMediaCatalogs(excludingOwnDevice: !preferRemote)
+        var seenRevisions = await loadCatalogSeenRevisionsByDevice()
+        let catalogs = await transport.loadPeerMediaCatalogs(
+            excludingOwnDevice: !preferRemote,
+            seenRevisionsByDevice: preferRemote ? [:] : seenRevisions
+        )
         guard !catalogs.isEmpty else {
             return CloudMediaCatalogMergeOutcome()
         }
 
-        var seenRevisions = await loadCatalogSeenRevisionsByDevice()
         let eligibleCatalogs = catalogs.filter { catalog in
             guard catalog.schemaVersion >= 1,
                   catalog.schemaVersion <= CloudMediaCatalog.currentSchemaVersion,
@@ -648,7 +701,13 @@ public actor GuideSnapshotCoordinator {
         let localChannels = try await store.fetchAllChannels()
         var mergedChannelById = Dictionary(uniqueKeysWithValues: localChannels.map { ($0.channelId, $0) })
 
-        let localVideos = try await store.fetchAllVideos()
+        var incomingVideoIds: Set<String> = []
+        for catalog in eligibleCatalogs {
+            for video in catalog.videos {
+                incomingVideoIds.insert(video.videoId)
+            }
+        }
+        let localVideos = try await store.fetchVideos(ids: Array(incomingVideoIds))
         var mergedVideoById = Dictionary(uniqueKeysWithValues: localVideos.map { ($0.videoId, $0) })
 
         var dirtyChannelIds: Set<String> = []
@@ -747,9 +806,163 @@ public actor GuideSnapshotCoordinator {
         return hash
     }
 
+    private struct SnapshotContentHashPayload: Encodable {
+        struct ChannelEntry: Encodable {
+            let channelId: String
+            let title: String
+            let handle: String?
+            let thumbnailURL: String?
+            let isSubscribed: Bool
+            let isBlocked: Bool
+            let medianViews: Int
+        }
+
+        struct VideoEntry: Encodable {
+            let videoId: String
+            let channelId: String
+            let title: String
+            let description: String?
+            let publishedAt: Int
+            let rawDurationSec: Int
+            let effectiveDurationSec: Int
+            let viewCount: Int
+            let likeCount: Int
+            let thumbnailURL: String?
+            let tags: [String]
+            let categoryId: String?
+            let isShort: Bool
+            let isLiveOrUpcoming: Bool
+            let isUnavailable: Bool
+            let isDismissed: Bool
+            let discoveryThemeId: String?
+        }
+
+        struct SlotEntry: Encodable {
+            let themeId: String
+            let videoId: String
+            let startTime: Int
+            let endTime: Int
+            let curationScoreBits: UInt64
+        }
+
+        let schemaVersion: Int
+        let horizonEnd: Int
+        let activeThemeIds: [String]
+        let channels: [ChannelEntry]
+        let videos: [VideoEntry]
+        let slots: [SlotEntry]
+        let sponsorSegments: [SponsorSegment]
+    }
+
+    private func computeSnapshotContentHash(
+        schemaVersion: Int,
+        horizonEnd: Int,
+        activeThemeIds: [String],
+        channels: [Channel],
+        videos: [Video],
+        slots: [EPGSlot],
+        sponsorSegments: [SponsorSegment]
+    ) -> String {
+        let payload = SnapshotContentHashPayload(
+            schemaVersion: schemaVersion,
+            horizonEnd: horizonEnd,
+            activeThemeIds: activeThemeIds,
+            channels: channels.map {
+                SnapshotContentHashPayload.ChannelEntry(
+                    channelId: $0.channelId,
+                    title: $0.title,
+                    handle: $0.handle,
+                    thumbnailURL: $0.thumbnailURL,
+                    isSubscribed: $0.isSubscribed,
+                    isBlocked: $0.isBlocked,
+                    medianViews: $0.medianViews
+                )
+            },
+            videos: videos.map {
+                SnapshotContentHashPayload.VideoEntry(
+                    videoId: $0.videoId,
+                    channelId: $0.channelId,
+                    title: $0.title,
+                    description: $0.description,
+                    publishedAt: $0.publishedAt,
+                    rawDurationSec: $0.rawDurationSec,
+                    effectiveDurationSec: $0.effectiveDurationSec,
+                    viewCount: $0.viewCount,
+                    likeCount: $0.likeCount,
+                    thumbnailURL: $0.thumbnailURL,
+                    tags: $0.tags,
+                    categoryId: $0.categoryId,
+                    isShort: $0.isShort,
+                    isLiveOrUpcoming: $0.isLiveOrUpcoming,
+                    isUnavailable: $0.isUnavailable,
+                    isDismissed: $0.isDismissed,
+                    discoveryThemeId: $0.discoveryThemeId
+                )
+            },
+            slots: slots.map {
+                SnapshotContentHashPayload.SlotEntry(
+                    themeId: $0.themeId,
+                    videoId: $0.videoId,
+                    startTime: $0.startTime,
+                    endTime: $0.endTime,
+                    curationScoreBits: $0.curationScore.bitPattern
+                )
+            },
+            sponsorSegments: sponsorSegments
+        )
+        let data = (try? sortedJSONEncoder.encode(payload)) ?? Data()
+        let digest = SHA256.hash(data: data)
+        return "v1:" + digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func selectNewestSnapshot(
+        from snapshots: [CloudGuideSnapshot],
+        excludingDeviceId: String?
+    ) -> CloudGuideSnapshot? {
+        var winner: CloudGuideSnapshot?
+        for candidate in snapshots {
+            guard candidate.schemaVersion >= 1,
+                  candidate.schemaVersion <= CloudGuideSnapshot.currentSchemaVersion,
+                  !candidate.slots.isEmpty else { continue }
+            if let excludingDeviceId, candidate.deviceId == excludingDeviceId {
+                continue
+            }
+            if let current = winner {
+                if candidate.isNewer(than: current) {
+                    winner = candidate
+                }
+            } else {
+                winner = candidate
+            }
+        }
+        return winner
+    }
+
+    private static func mergeChannelsFromSnapshots(_ snapshots: [CloudGuideSnapshot]) -> [Channel] {
+        let ordered = snapshots
+            .filter { $0.schemaVersion >= 1 && $0.schemaVersion <= CloudGuideSnapshot.currentSchemaVersion }
+            .sorted { lhs, rhs in lhs.isNewer(than: rhs) }
+
+        var byId: [String: Channel] = [:]
+        for snapshot in ordered {
+            for channel in snapshot.channels {
+                if let existing = byId[channel.channelId] {
+                    byId[channel.channelId] = mergeChannel(existing: existing, remote: channel)
+                } else {
+                    byId[channel.channelId] = channel
+                }
+            }
+        }
+        return byId.values.sorted { $0.channelId < $1.channelId }
+    }
+
     private func performRepairPlaceholderChannelsFromCloud() async throws -> Int {
         guard await transport.checkAccountAvailability() else { return 0 }
         let cloudChannels = await transport.loadMergedChannelCatalog()
+        return try await performRepairPlaceholderChannels(using: cloudChannels)
+    }
+
+    private func performRepairPlaceholderChannels(using cloudChannels: [Channel]) async throws -> Int {
         guard !cloudChannels.isEmpty else { return 0 }
 
         let localChannels = try await store.fetchAllChannels()
@@ -783,24 +996,23 @@ public actor GuideSnapshotCoordinator {
             return .skipped(.cloudUnavailable)
         }
 
-        // Always heal any local `UC...` placeholder channel rows from peer cloud catalogs first,
-        // even if the schedule slots themselves are already applied or superseded.
-        _ = try? await performRepairPlaceholderChannelsFromCloud()
+        // Read `guide-snapshots/` ONCE and reuse the loaded snapshots for both placeholder-channel
+        // repair and newest-snapshot selection (eliminating duplicate directory scans & JSON decodes).
+        let allSnapshots = await transport.loadAllGuideSnapshots()
+        let mergedCloudChannels = Self.mergeChannelsFromSnapshots(allSnapshots)
+        _ = try? await performRepairPlaceholderChannels(using: mergedCloudChannels)
 
         let currentNow = now ?? clock.nowUnix
         let ownDeviceId = await transport.currentDeviceId()
 
-        let peerSnapshot = await transport.loadLatestGuideSnapshot(excludingOwnDevice: true)
+        let peerSnapshot = Self.selectNewestSnapshot(from: allSnapshots, excludingDeviceId: ownDeviceId)
         let candidateSnapshot: CloudGuideSnapshot?
         if let peerSnapshot,
-           peerSnapshot.schemaVersion >= 1,
-           peerSnapshot.schemaVersion <= CloudGuideSnapshot.currentSchemaVersion,
-           peerSnapshot.horizonEnd > currentNow,
-           !peerSnapshot.slots.isEmpty
+           peerSnapshot.horizonEnd > currentNow
         {
             candidateSnapshot = peerSnapshot
         } else if preferRemote {
-            candidateSnapshot = await transport.loadLatestGuideSnapshot(excludingOwnDevice: false)
+            candidateSnapshot = Self.selectNewestSnapshot(from: allSnapshots, excludingDeviceId: nil)
         } else {
             candidateSnapshot = peerSnapshot
         }
@@ -864,8 +1076,8 @@ public actor GuideSnapshotCoordinator {
         )
         let localVideos = try await store.fetchVideos(ids: referencedVideoIds)
         let localVideoById = Dictionary(uniqueKeysWithValues: localVideos.map { ($0.videoId, $0) })
-        let watchHistoryEntries = try await store.fetchAllWatchHistory()
-        let watchHistoryByVideoId = Dictionary(uniqueKeysWithValues: watchHistoryEntries.map { ($0.videoId, $0) })
+        let slotVideoIds = Array(Set(snapshot.slots.map(\.videoId)))
+        let watchHistoryByVideoId = try await store.fetchWatchHistory(videoIds: slotVideoIds)
         let settings = try await store.fetchCurationSettings()
 
         var excludedByTheme: [String: Set<String>] = [:]
@@ -893,39 +1105,19 @@ public actor GuideSnapshotCoordinator {
             try await store.upsertChannels(channelsToUpsert)
         }
 
-        // 3. Non-destructive, FK-safe video merge (never resurrect locally dismissed/unavailable
-        // videos, and sanitize `discoveryThemeId` against `localThemesById` so SQLite's
-        // `videos(discovery_theme_id) REFERENCES themes(theme_id)` FK constraint never fails).
+        // 3. Non-destructive, FK-safe video merge using canonical `mergeVideo` (upgrades stubs,
+        // preserves rich metadata, never resurrects locally dismissed/unavailable videos, and
+        // sanitizes `discoveryThemeId` against `validThemeIds`).
+        let validThemeIds = Set(localThemesById.keys)
         var videosToUpsert: [Video] = []
         var mergedVideoById = localVideoById
         for remoteVid in snapshot.videos {
             guard mergedChannelById[remoteVid.channelId] != nil else { continue }
-            let sanitizedRemoteDiscoveryThemeId: String? = remoteVid.discoveryThemeId.flatMap { themeId in
-                localThemesById[themeId] != nil ? themeId : nil
-            }
             if let existing = localVideoById[remoteVid.videoId] {
-                let sanitizedExistingDiscoveryThemeId: String? = existing.discoveryThemeId.flatMap { themeId in
-                    localThemesById[themeId] != nil ? themeId : nil
-                }
-                let merged = Video(
-                    videoId: existing.videoId,
-                    channelId: existing.channelId,
-                    title: existing.title.isEmpty ? remoteVid.title : existing.title,
-                    description: existing.description ?? remoteVid.description,
-                    publishedAt: existing.publishedAt > 0 ? existing.publishedAt : remoteVid.publishedAt,
-                    rawDurationSec: existing.rawDurationSec > 0 ? existing.rawDurationSec : remoteVid.rawDurationSec,
-                    effectiveDurationSec: existing.effectiveDurationSec > 0 ? existing.effectiveDurationSec : remoteVid.effectiveDurationSec,
-                    viewCount: max(existing.viewCount, remoteVid.viewCount),
-                    likeCount: max(existing.likeCount, remoteVid.likeCount),
-                    thumbnailURL: existing.thumbnailURL ?? remoteVid.thumbnailURL,
-                    tags: existing.tags.isEmpty ? remoteVid.tags : existing.tags,
-                    categoryId: existing.categoryId ?? remoteVid.categoryId,
-                    isShort: existing.isShort || remoteVid.isShort,
-                    isLiveOrUpcoming: existing.isLiveOrUpcoming,
-                    isUnavailable: existing.isUnavailable || remoteVid.isUnavailable,
-                    isDismissed: existing.isDismissed || remoteVid.isDismissed,
-                    discoveryThemeId: sanitizedExistingDiscoveryThemeId ?? sanitizedRemoteDiscoveryThemeId,
-                    fetchedAt: max(existing.fetchedAt, remoteVid.fetchedAt)
+                let merged = Self.mergeVideo(
+                    existing: existing,
+                    remote: remoteVid,
+                    validThemeIds: validThemeIds
                 )
                 if merged != existing {
                     videosToUpsert.append(merged)
@@ -933,7 +1125,9 @@ public actor GuideSnapshotCoordinator {
                 mergedVideoById[merged.videoId] = merged
             } else {
                 var sanitizedRemote = remoteVid
-                sanitizedRemote.discoveryThemeId = sanitizedRemoteDiscoveryThemeId
+                sanitizedRemote.discoveryThemeId = remoteVid.discoveryThemeId.flatMap { themeId in
+                    validThemeIds.contains(themeId) ? themeId : nil
+                }
                 videosToUpsert.append(sanitizedRemote)
                 mergedVideoById[sanitizedRemote.videoId] = sanitizedRemote
             }
@@ -1069,16 +1263,14 @@ public actor GuideSnapshotCoordinator {
     private func loadSeenRevisionsByDevice() async -> [String: UInt64] {
         guard let raw = try? await store.fetchSetting(key: GuideSnapshotMetadataKey.lastAppliedRevisionsByDevice)?.valueJSON,
               let data = raw.data(using: .utf8),
-              let decoded = try? JSONDecoder().decode([String: UInt64].self, from: data) else {
+              let decoded = try? jsonDecoder.decode([String: UInt64].self, from: data) else {
             return [:]
         }
         return decoded
     }
 
     private func saveSeenRevisionsByDevice(_ map: [String: UInt64], updatedAt: Int) async throws {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        let data = try encoder.encode(map)
+        let data = try sortedJSONEncoder.encode(map)
         guard let json = String(data: data, encoding: .utf8) else {
             throw DomainError.syncError("Failed to encode cloud_guide_snapshot_last_applied_revisions_by_device.")
         }
@@ -1092,16 +1284,14 @@ public actor GuideSnapshotCoordinator {
     private func loadCatalogSeenRevisionsByDevice() async -> [String: UInt64] {
         guard let raw = try? await store.fetchSetting(key: GuideSnapshotMetadataKey.seenCatalogRevisionsByDevice)?.valueJSON,
               let data = raw.data(using: .utf8),
-              let decoded = try? JSONDecoder().decode([String: UInt64].self, from: data) else {
+              let decoded = try? jsonDecoder.decode([String: UInt64].self, from: data) else {
             return [:]
         }
         return decoded
     }
 
     private func saveCatalogSeenRevisionsByDevice(_ map: [String: UInt64], updatedAt: Int) async throws {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        let data = try encoder.encode(map)
+        let data = try sortedJSONEncoder.encode(map)
         guard let json = String(data: data, encoding: .utf8) else {
             throw DomainError.syncError("Failed to encode cloud_media_catalog_seen_revisions_by_device.")
         }

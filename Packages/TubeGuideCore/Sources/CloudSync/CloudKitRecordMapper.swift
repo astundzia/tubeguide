@@ -8,6 +8,28 @@ public struct CloudKitRecordMapper: Sendable {
     public static let defaultContainerIdentifier: String = ConfigConstants.cloudKitContainerId
     public static let defaultZoneName: String = "TubeGuideSyncZone"
 
+    private final class SharedJSONCodec: @unchecked Sendable {
+        static let shared = SharedJSONCodec()
+
+        private let sortedEncoder: JSONEncoder
+        private let decoder: JSONDecoder
+
+        private init() {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            self.sortedEncoder = encoder
+            self.decoder = JSONDecoder()
+        }
+
+        func encode<T: Encodable>(_ value: T) throws -> Data {
+            try sortedEncoder.encode(value)
+        }
+
+        func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+            try decoder.decode(type, from: data)
+        }
+    }
+
     public enum FieldKey {
         public static let payloadJSON = "payloadJSON"
         public static let updatedAt = "updatedAt"
@@ -65,11 +87,9 @@ public struct CloudKitRecordMapper: Sendable {
             )
         }
 
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
         let payloadData: Data
         do {
-            payloadData = try encoder.encode(envelope.payload)
+            payloadData = try SharedJSONCodec.shared.encode(envelope.payload)
         } catch {
             throw DomainError.decodingError(
                 "Failed to encode CloudSyncRecordEnvelope payload (\(envelope.recordName)): \(error.localizedDescription)"
@@ -125,7 +145,7 @@ public struct CloudKitRecordMapper: Sendable {
 
         let payload: CloudSyncRecordEnvelope.Payload
         do {
-            payload = try JSONDecoder().decode(CloudSyncRecordEnvelope.Payload.self, from: payloadData)
+            payload = try SharedJSONCodec.shared.decode(CloudSyncRecordEnvelope.Payload.self, from: payloadData)
         } catch {
             throw DomainError.decodingError(
                 "Failed to decode payload JSON for CKRecord '\(record.recordID.recordName)': \(error.localizedDescription)"
@@ -176,7 +196,7 @@ public struct CloudKitRecordMapper: Sendable {
     public static func decodeEnvelopeArrayResiliently(from data: Data) throws -> [CloudSyncRecordEnvelope] {
         let boxes: [LossyCloudSyncEnvelopeBox]
         do {
-            boxes = try JSONDecoder().decode([LossyCloudSyncEnvelopeBox].self, from: data)
+            boxes = try SharedJSONCodec.shared.decode([LossyCloudSyncEnvelopeBox].self, from: data)
         } catch {
             throw DomainError.decodingError(
                 "Failed to decode envelope array JSON: \(error.localizedDescription)"
@@ -193,7 +213,7 @@ public struct CloudKitRecordMapper: Sendable {
     ) throws -> [String: CloudSyncRecordEnvelope] {
         let boxes: [String: LossyCloudSyncEnvelopeBox]
         do {
-            boxes = try JSONDecoder().decode([String: LossyCloudSyncEnvelopeBox].self, from: data)
+            boxes = try SharedJSONCodec.shared.decode([String: LossyCloudSyncEnvelopeBox].self, from: data)
         } catch {
             throw DomainError.decodingError(
                 "Failed to decode envelope dictionary JSON: \(error.localizedDescription)"

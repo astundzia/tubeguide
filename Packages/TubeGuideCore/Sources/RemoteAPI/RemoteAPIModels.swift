@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Security
 import TubeGuideDomain
@@ -58,6 +59,8 @@ public struct RemoteAPIConfiguration: Sendable, Codable, Equatable {
 
 /// Persists `RemoteAPIConfiguration` to a local `0600` JSON file inside Application Support.
 public struct RemoteAPIConfigurationStore: Sendable {
+    public static let maxConfigFileBytes: Int = 64 * 1024
+
     public let fileURL: URL
 
     public init(fileURL: URL = RemoteAPIConfigurationStore.defaultFileURL()) {
@@ -73,8 +76,41 @@ public struct RemoteAPIConfigurationStore: Sendable {
     }
 
     public func load() -> RemoteAPIConfiguration? {
-        guard let data = try? Data(contentsOf: fileURL),
-              let config = try? JSONDecoder().decode(RemoteAPIConfiguration.self, from: data),
+        let fd = Darwin.open(fileURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else {
+            return nil
+        }
+        defer { _ = Darwin.close(fd) }
+
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size > 0,
+              st.st_size <= Int64(Self.maxConfigFileBytes)
+        else {
+            return nil
+        }
+
+        var data = Data()
+        data.reserveCapacity(Int(st.st_size))
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let n = Darwin.read(fd, &buffer, buffer.count)
+            if n > 0 {
+                if data.count + n > Self.maxConfigFileBytes {
+                    return nil
+                }
+                data.append(contentsOf: buffer[0..<n])
+            } else if n == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                return nil
+            }
+        }
+
+        guard let config = try? JSONDecoder().decode(RemoteAPIConfiguration.self, from: data),
               !config.bearerToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return nil
         }
@@ -101,19 +137,24 @@ public struct RemoteAPIConfigurationStore: Sendable {
         let payload = try encoder.encode(configuration)
 
         let tempURL = directory.appendingPathComponent(".\(fileURL.lastPathComponent).\(UUID().uuidString).tmp")
-        let fd = open(tempURL.path, O_WRONLY | O_CREAT | O_TRUNC, mode_t(0o600))
+        let fd = Darwin.open(
+            tempURL.path,
+            O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC,
+            mode_t(0o600)
+        )
         guard fd >= 0 else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
-        defer { close(fd) }
 
+        var writeErrorCode: Int32 = 0
         let written = payload.withUnsafeBytes { rawBuffer -> Int in
             guard let base = rawBuffer.baseAddress, rawBuffer.count > 0 else { return 0 }
             var total = 0
             while total < rawBuffer.count {
                 let n = Darwin.write(fd, base.advanced(by: total), rawBuffer.count - total)
-                if n < 0 {
-                    if errno == EINTR { continue }
+                if n <= 0 {
+                    if n < 0 && errno == EINTR { continue }
+                    writeErrorCode = n < 0 ? errno : EIO
                     return -1
                 }
                 total += n
@@ -121,18 +162,42 @@ public struct RemoteAPIConfigurationStore: Sendable {
             return total
         }
         guard written == payload.count else {
-            let err = Int(errno)
-            unlink(tempURL.path)
+            let err = Int(writeErrorCode != 0 ? writeErrorCode : EIO)
+            _ = Darwin.close(fd)
+            _ = Darwin.unlink(tempURL.path)
             throw NSError(domain: NSPOSIXErrorDomain, code: err)
         }
-        _ = fchmod(fd, mode_t(0o600))
-        _ = fsync(fd)
+        if Darwin.fchmod(fd, mode_t(0o600)) != 0 {
+            let err = Int(errno)
+            _ = Darwin.close(fd)
+            _ = Darwin.unlink(tempURL.path)
+            throw NSError(domain: NSPOSIXErrorDomain, code: err)
+        }
+        if Darwin.fsync(fd) != 0 {
+            let err = Int(errno)
+            _ = Darwin.close(fd)
+            _ = Darwin.unlink(tempURL.path)
+            throw NSError(domain: NSPOSIXErrorDomain, code: err)
+        }
+        if Darwin.close(fd) != 0 {
+            let err = Int(errno)
+            _ = Darwin.unlink(tempURL.path)
+            throw NSError(domain: NSPOSIXErrorDomain, code: err)
+        }
+
+        var backupExclusion = URLResourceValues()
+        backupExclusion.isExcludedFromBackup = true
+        var mutableTempURL = tempURL
+        try? mutableTempURL.setResourceValues(backupExclusion)
 
         if Darwin.rename(tempURL.path, fileURL.path) != 0 {
             let err = Int(errno)
-            unlink(tempURL.path)
+            _ = Darwin.unlink(tempURL.path)
             throw NSError(domain: NSPOSIXErrorDomain, code: err)
         }
+
+        var mutableFileURL = fileURL
+        try? mutableFileURL.setResourceValues(backupExclusion)
     }
 
     public func regenerateToken() throws -> RemoteAPIConfiguration {

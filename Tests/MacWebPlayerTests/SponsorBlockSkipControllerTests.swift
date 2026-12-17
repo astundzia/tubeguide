@@ -548,4 +548,51 @@ struct SponsorBlockSkipControllerTests {
         #expect(manualOverrideController.didInitiateMute == false)
         #expect(manualOverrideController.evaluate(telemetry: makeTelemetry(time: 61.0, isMuted: true), now: 309.0).isEmpty)
     }
+
+    @Test("Resuming mid-video on a video with a 0:00 sponsor segment never yanks playback back to the intro end")
+    func midVideoResumeProtectedFromZeroSecondSponsorSegment() {
+        let introSponsor = SponsorSegment(
+            segmentUUID: "seg-zero-intro",
+            videoId: "vid_resume_01",
+            category: .sponsor,
+            actionType: .skip,
+            startSec: 0.0,
+            endSec: 45.0
+        )
+        let midSponsor = SponsorSegment(
+            segmentUUID: "seg-mid-350",
+            videoId: "vid_resume_01",
+            category: .sponsor,
+            actionType: .skip,
+            startSec: 350.0,
+            endSec: 390.0
+        )
+
+        var controller = SponsorBlockSkipController()
+        controller.reset(for: "vid_resume_01", segments: [introSponsor, midSponsor], expectedStartSeconds: 300.0)
+
+        // Early t=0.2s telemetry before YouTube applies &t=300s MUST NOT skip to 45s!
+        let earlyDecisions = controller.evaluate(
+            telemetry: PlayerTelemetry(videoId: "vid_resume_01", currentTimeSec: 0.2, durationSec: 900.0, isPlaying: false),
+            now: 1000.0
+        )
+        #expect(earlyDecisions.isEmpty)
+
+        // Once YouTube settles at 300s, subsequent mid-video sponsors work normally.
+        let settledDecisions = controller.evaluate(
+            telemetry: PlayerTelemetry(videoId: "vid_resume_01", currentTimeSec: 300.0, durationSec: 900.0, isPlaying: true),
+            now: 1001.0
+        )
+        #expect(settledDecisions.isEmpty)
+
+        let midDecisions = controller.evaluate(
+            telemetry: PlayerTelemetry(videoId: "vid_resume_01", currentTimeSec: 351.0, durationSec: 900.0, isPlaying: true),
+            now: 1052.0
+        )
+        guard case .seekTo(let target, _) = midDecisions.first else {
+            Issue.record("Expected mid-video sponsor skip to 390s")
+            return
+        }
+        #expect(target == 390.0)
+    }
 }

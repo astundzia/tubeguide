@@ -11,12 +11,17 @@ public enum ISO8601DurationParser {
     /// Parses an ISO-8601 duration string into total seconds, returning `nil` if the input is
     /// malformed, contains unsupported or out-of-order components, or overflows `Int`.
     public static func parse(_ duration: String) -> Int? {
-        let bytes = Array(duration.utf8)
-        guard bytes.count >= 2, bytes[0] == UInt8(ascii: "P") else {
+        let utf8 = duration.utf8
+        var index = utf8.startIndex
+        let endIndex = utf8.endIndex
+        guard index < endIndex, utf8[index] == UInt8(ascii: "P") else {
+            return nil
+        }
+        utf8.formIndex(after: &index)
+        guard index < endIndex else {
             return nil
         }
 
-        var index = 1
         var inTimeSection = false
         var hasAnyComponent = false
         var hasTimeComponent = false
@@ -24,36 +29,37 @@ public enum ISO8601DurationParser {
         var lastTimeOrder = -1
         var totalSeconds = 0
 
-        while index < bytes.count {
-            if bytes[index] == UInt8(ascii: "T") {
+        while index < endIndex {
+            if utf8[index] == UInt8(ascii: "T") {
                 guard !inTimeSection else { return nil }
                 inTimeSection = true
-                index += 1
+                utf8.formIndex(after: &index)
                 continue
             }
 
             var componentValue = 0
             var digitCount = 0
-            while index < bytes.count,
-                  bytes[index] >= UInt8(ascii: "0"),
-                  bytes[index] <= UInt8(ascii: "9")
-            {
-                let digit = Int(bytes[index] - UInt8(ascii: "0"))
+            while index < endIndex {
+                let digitByte = utf8[index]
+                guard digitByte >= UInt8(ascii: "0"), digitByte <= UInt8(ascii: "9") else {
+                    break
+                }
+                let digit = Int(digitByte - UInt8(ascii: "0"))
                 let (multiplied, mulOverflow) = componentValue.multipliedReportingOverflow(by: 10)
                 guard !mulOverflow else { return nil }
                 let (added, addOverflow) = multiplied.addingReportingOverflow(digit)
                 guard !addOverflow else { return nil }
                 componentValue = added
                 digitCount += 1
-                index += 1
+                utf8.formIndex(after: &index)
             }
 
-            guard digitCount > 0, index < bytes.count else {
+            guard digitCount > 0, index < endIndex else {
                 return nil
             }
 
-            let designator = bytes[index]
-            index += 1
+            let designator = utf8[index]
+            utf8.formIndex(after: &index)
 
             let multiplier: Int
             if !inTimeSection {

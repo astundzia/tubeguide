@@ -77,9 +77,39 @@ public protocol WatchHistoryRepository: Sendable {
     func upsertWatchHistory(_ entry: WatchHistoryEntry) async throws
     func upsertWatchHistoryBatch(_ entries: [WatchHistoryEntry]) async throws
     func fetchWatchHistory(videoId: String) async throws -> WatchHistoryEntry?
+    func fetchWatchHistory(videoIds: [String]) async throws -> [String: WatchHistoryEntry]
+    func fetchRecentWatchHistory(limit: Int) async throws -> [WatchHistoryEntry]
     func fetchAllWatchHistory() async throws -> [WatchHistoryEntry]
     func deleteWatchHistory(videoId: String) async throws
     func setAllowReplay(videoId: String, allowReplay: Bool) async throws
+}
+
+public extension WatchHistoryRepository {
+    func fetchWatchHistory(videoIds: [String]) async throws -> [String: WatchHistoryEntry] {
+        guard !videoIds.isEmpty else { return [:] }
+        let idSet = Set(videoIds)
+        let all = try await fetchAllWatchHistory()
+        var result: [String: WatchHistoryEntry] = [:]
+        result.reserveCapacity(min(idSet.count, all.count))
+        for entry in all where idSet.contains(entry.videoId) {
+            result[entry.videoId] = entry
+        }
+        return result
+    }
+
+    func fetchRecentWatchHistory(limit: Int) async throws -> [WatchHistoryEntry] {
+        guard limit > 0 else { return [] }
+        let sorted = try await fetchAllWatchHistory().sorted { lhs, rhs in
+            if lhs.watchedAt != rhs.watchedAt {
+                return lhs.watchedAt > rhs.watchedAt
+            }
+            return lhs.videoId < rhs.videoId
+        }
+        if sorted.count <= limit {
+            return sorted
+        }
+        return Array(sorted.prefix(limit))
+    }
 }
 
 public protocol ScheduleRepository: Sendable {

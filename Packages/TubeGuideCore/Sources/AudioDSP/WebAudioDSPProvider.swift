@@ -876,35 +876,50 @@ public struct WebAudioDSPProvider: AudioDSPProviding, Sendable {
             return false;
           }
 
+          function startMutationObserverIfNeeded() {
+            if (!profile.enabled || mutationObserver || typeof MutationObserver !== 'function' || typeof document === 'undefined') {
+              return;
+            }
+            const target = document.documentElement || document.body || document;
+            if (!target) return;
+            mutationObserver = new MutationObserver(function() {
+              if (!profile.enabled) return;
+              const candidate = findMainVideo();
+              if (candidate && candidate !== activeVideo) {
+                attachToVideo(candidate);
+              }
+            });
+            try {
+              mutationObserver.observe(target, { childList: true, subtree: true });
+            } catch (_) {}
+          }
+
+          function stopMutationObserver() {
+            if (mutationObserver) {
+              try { mutationObserver.disconnect(); } catch (_) {}
+              mutationObserver = null;
+            }
+          }
+
           function setupObservers() {
             if (typeof document === 'undefined') return;
 
-            if (!mutationObserver && typeof MutationObserver === 'function') {
-              const target = document.documentElement || document.body || document;
-              if (target) {
-                mutationObserver = new MutationObserver(function() {
-                  if (!profile.enabled) return;
-                  const candidate = findMainVideo();
-                  if (candidate && candidate !== activeVideo) {
-                    attachToVideo(candidate);
-                  }
-                });
-                try {
-                  mutationObserver.observe(target, { childList: true, subtree: true });
-                } catch (_) {}
-              }
-            }
+            startMutationObserverIfNeeded();
 
             if (typeof window.addEventListener === 'function') {
               window.addEventListener('yt-navigate-finish', function() {
-                attach();
+                if (profile.enabled) {
+                  attach();
+                }
                 pollYouTubeTelemetry();
               });
             }
 
             if (typeof document.addEventListener === 'function') {
               document.addEventListener('DOMContentLoaded', function() {
-                attach();
+                if (profile.enabled) {
+                  attach();
+                }
               });
               document.addEventListener('pointerdown', resumeContextIfSuspended, { passive: true });
               document.addEventListener('mousedown', resumeContextIfSuspended, { passive: true });
@@ -923,6 +938,18 @@ public struct WebAudioDSPProvider: AudioDSPProviding, Sendable {
                 }
                 pollYouTubeTelemetry();
               }, STATS_POLL_INTERVAL_MS);
+            }
+          }
+
+          function teardown() {
+            stopMutationObserver();
+            stopAnalyserFallback();
+            if (statsTimerId !== null && typeof clearInterval === 'function') {
+              clearInterval(statsTimerId);
+              statsTimerId = null;
+            }
+            if (audioCtx && typeof audioCtx.close === 'function') {
+              try { audioCtx.close(); } catch (_) {}
             }
           }
 
@@ -945,6 +972,7 @@ public struct WebAudioDSPProvider: AudioDSPProviding, Sendable {
               preGainDb = 0.0;
               agcGainDb = 0.0;
               lastEstimatedLUFS = profile.targetLUFS;
+              stopMutationObserver();
               stopAnalyserFallback();
               if (audioCtx && activeSource) {
                 wireGraph();
@@ -953,6 +981,7 @@ public struct WebAudioDSPProvider: AudioDSPProviding, Sendable {
               }
               return getTelemetry();
             }
+            startMutationObserverIfNeeded();
 
             const upper = profile.allowBoost ? profile.maxMakeupGainDb : 0.0;
             const lower = typeof profile.minGainDb === 'number' ? profile.minGainDb : -18.0;
@@ -991,6 +1020,7 @@ public struct WebAudioDSPProvider: AudioDSPProviding, Sendable {
             getOutputVolume: getOutputVolume,
             isGraphAttached: isGraphAttached,
             attach: attach,
+            teardown: teardown,
             pollYouTubeTelemetry: pollYouTubeTelemetry,
             _stepAGC: stepAGC,
             _sampleAnalyserFallback: sampleAnalyserFallback,

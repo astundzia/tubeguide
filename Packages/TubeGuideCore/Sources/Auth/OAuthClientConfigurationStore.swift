@@ -13,6 +13,7 @@ public enum OAuthClientConfigSource: String, Sendable, Equatable {
 /// Shared by macOS and future tvOS targets so both can drive an interactive startup Google login flow.
 public struct OAuthClientConfigurationStore: Sendable {
     public static let storageKey = "google_oauth_client_config"
+    public static let maxImportFileBytes: Int = 1_048_576 // 1 MiB
     public static let infoPlistClientIDKey = "TubeGuideOAuthClientID"
     public static let infoPlistClientSecretKey = "TubeGuideOAuthClientSecret"
     public static let environmentClientIDKey = "TUBEGUIDE_OAUTH_CLIENT_ID"
@@ -291,7 +292,26 @@ public struct OAuthClientConfigurationStore: Sendable {
     public func importGoogleClientJSON(from url: URL) throws -> OAuthClientConfiguration {
         let data: Data
         do {
-            data = try Data(contentsOf: url)
+            let resourceValues = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+            if resourceValues.isRegularFile == false {
+                throw DomainError.invalidInput("OAuth JSON path must be a regular file.")
+            }
+            if let fileSize = resourceValues.fileSize, fileSize > Self.maxImportFileBytes {
+                throw DomainError.invalidInput(
+                    "OAuth JSON file exceeds the \(Self.maxImportFileBytes) byte limit."
+                )
+            }
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            let boundedData = try handle.read(upToCount: Self.maxImportFileBytes + 1) ?? Data()
+            if boundedData.count > Self.maxImportFileBytes {
+                throw DomainError.invalidInput(
+                    "OAuth JSON file exceeds the \(Self.maxImportFileBytes) byte limit."
+                )
+            }
+            data = boundedData
+        } catch let domainError as DomainError {
+            throw domainError
         } catch {
             throw DomainError.invalidInput(
                 "Unable to read OAuth JSON file: \(error.localizedDescription)"

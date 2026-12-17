@@ -43,27 +43,42 @@ public struct InnerTubeBrowseParser: Sendable {
     public static func parseHistoryPage(data: Data, syncedAt: Int) throws -> InnerTubeHistoryPage {
         let root = try decodeRootObject(from: data, context: "FEhistory")
         var collected: [WatchHistoryEntry] = []
+        var continuations = ContinuationCollector()
 
         for node in browseContentRoots(from: root) {
-            traverseHistoryNode(node, syncedAt: syncedAt, into: &collected)
+            traverseHistoryNode(
+                node,
+                syncedAt: syncedAt,
+                depth: 0,
+                insideReloadContinuationData: false,
+                insideContinuationItemRenderer: false,
+                into: &collected,
+                continuations: &continuations
+            )
         }
 
         let entries = deduplicateHistoryEntries(collected)
-        let continuationToken = extractContinuationToken(from: root)
-        return InnerTubeHistoryPage(entries: entries, continuationToken: continuationToken)
+        return InnerTubeHistoryPage(entries: entries, continuationToken: continuations.bestToken)
     }
 
     public static func parseSubscriptionsPage(data: Data) throws -> InnerTubeSubscriptionsPage {
         let root = try decodeRootObject(from: data, context: "FEsubscriptions")
         var collected: [Channel] = []
+        var continuations = ContinuationCollector()
 
         for node in browseContentRoots(from: root) {
-            traverseSubscriptionsNode(node, into: &collected)
+            traverseSubscriptionsNode(
+                node,
+                depth: 0,
+                insideReloadContinuationData: false,
+                insideContinuationItemRenderer: false,
+                into: &collected,
+                continuations: &continuations
+            )
         }
 
         let channels = deduplicateChannels(collected)
-        let continuationToken = extractContinuationToken(from: root)
-        return InnerTubeSubscriptionsPage(channels: channels, continuationToken: continuationToken)
+        return InnerTubeSubscriptionsPage(channels: channels, continuationToken: continuations.bestToken)
     }
 
     // MARK: - Shared Validation & Duration Helpers
@@ -177,6 +192,42 @@ public struct InnerTubeBrowseParser: Sendable {
 // MARK: - Continuation & Generic Tree Helpers
 
 private extension InnerTubeBrowseParser {
+    static let maxDepth = 128
+
+    struct ContinuationCollector {
+        var fromItemRenderer: String?
+        var fromCommand: String?
+        var fromNextContinuationData: String?
+
+        var bestToken: String? {
+            fromItemRenderer ?? fromCommand ?? fromNextContinuationData
+        }
+
+        mutating func inspect(
+            _ dict: [String: Any],
+            insideReloadContinuationData: Bool,
+            insideContinuationItemRenderer: Bool
+        ) {
+            if !insideReloadContinuationData,
+               let command = dict["continuationCommand"] as? [String: Any],
+               let token = InnerTubeBrowseParser.nonEmptyTrimmed(command["token"] as? String)
+            {
+                if insideContinuationItemRenderer, fromItemRenderer == nil {
+                    fromItemRenderer = token
+                }
+                if fromCommand == nil {
+                    fromCommand = token
+                }
+            }
+            if fromNextContinuationData == nil,
+               let nextData = dict["nextContinuationData"] as? [String: Any],
+               let token = InnerTubeBrowseParser.nonEmptyTrimmed(nextData["continuation"] as? String)
+            {
+                fromNextContinuationData = token
+            }
+        }
+    }
+
     static func decodeRootObject(from data: Data, context: String) throws -> [String: Any] {
         guard !data.isEmpty else {
             throw DomainError.decodingError("Empty InnerTube \(context) response payload.")
@@ -202,12 +253,13 @@ private extension InnerTubeBrowseParser {
     static func findFirst<Value>(
         in node: Any?,
         excludingKey: String? = nil,
+        depth: Int = 0,
         match: ([String: Any]) -> Value?
     ) -> Value? {
-        guard let node else { return nil }
+        guard depth <= maxDepth, let node else { return nil }
         if let array = node as? [Any] {
             for element in array {
-                if let found = findFirst(in: element, excludingKey: excludingKey, match: match) {
+                if let found = findFirst(in: element, excludingKey: excludingKey, depth: depth + 1, match: match) {
                     return found
                 }
             }
@@ -218,44 +270,8 @@ private extension InnerTubeBrowseParser {
             return matched
         }
         for key in dict.keys.sorted() where key != excludingKey {
-            if let found = findFirst(in: dict[key], excludingKey: excludingKey, match: match) {
+            if let found = findFirst(in: dict[key], excludingKey: excludingKey, depth: depth + 1, match: match) {
                 return found
-            }
-        }
-        return nil
-    }
-
-    static func extractContinuationToken(from root: [String: Any]) -> String? {
-        let roots = browseContentRoots(from: root)
-
-        // Priority 1: Explicit `continuationItemRenderer` wrapping `continuationCommand.token`.
-        for node in roots {
-            if let token = findFirst(in: node, match: { dict -> String? in
-                guard let renderer = dict["continuationItemRenderer"] as? [String: Any] else { return nil }
-                return findFirst(in: renderer, excludingKey: "reloadContinuationData") { inner in
-                    guard let command = inner["continuationCommand"] as? [String: Any] else { return nil }
-                    return nonEmptyTrimmed(command["token"] as? String)
-                }
-            }) {
-                return token
-            }
-        }
-        // Priority 2: Direct `continuationCommand.token` (ignoring reload continuations).
-        for node in roots {
-            if let token = findFirst(in: node, excludingKey: "reloadContinuationData", match: { dict -> String? in
-                guard let command = dict["continuationCommand"] as? [String: Any] else { return nil }
-                return nonEmptyTrimmed(command["token"] as? String)
-            }) {
-                return token
-            }
-        }
-        // Priority 3: Legacy mobile `nextContinuationData.continuation`.
-        for node in roots {
-            if let token = findFirst(in: node, match: { dict -> String? in
-                guard let nextData = dict["nextContinuationData"] as? [String: Any] else { return nil }
-                return nonEmptyTrimmed(nextData["continuation"] as? String)
-            }) {
-                return token
             }
         }
         return nil
@@ -265,14 +281,37 @@ private extension InnerTubeBrowseParser {
 // MARK: - FEhistory & FEsubscriptions Renderers
 
 private extension InnerTubeBrowseParser {
-    static func traverseHistoryNode(_ node: Any, syncedAt: Int, into results: inout [WatchHistoryEntry]) {
+    static func traverseHistoryNode(
+        _ node: Any,
+        syncedAt: Int,
+        depth: Int,
+        insideReloadContinuationData: Bool,
+        insideContinuationItemRenderer: Bool,
+        into results: inout [WatchHistoryEntry],
+        continuations: inout ContinuationCollector
+    ) {
+        guard depth <= maxDepth else { return }
         if let array = node as? [Any] {
             for element in array {
-                traverseHistoryNode(element, syncedAt: syncedAt, into: &results)
+                traverseHistoryNode(
+                    element,
+                    syncedAt: syncedAt,
+                    depth: depth + 1,
+                    insideReloadContinuationData: insideReloadContinuationData,
+                    insideContinuationItemRenderer: insideContinuationItemRenderer,
+                    into: &results,
+                    continuations: &continuations
+                )
             }
             return
         }
         guard let dict = node as? [String: Any] else { return }
+
+        continuations.inspect(
+            dict,
+            insideReloadContinuationData: insideReloadContinuationData,
+            insideContinuationItemRenderer: insideContinuationItemRenderer
+        )
 
         var handledKeys: Set<String> = []
         for key in ["videoRenderer", "compactVideoRenderer"] {
@@ -292,7 +331,15 @@ private extension InnerTubeBrowseParser {
 
         for key in dict.keys.sorted() where !handledKeys.contains(key) {
             if let child = dict[key] {
-                traverseHistoryNode(child, syncedAt: syncedAt, into: &results)
+                traverseHistoryNode(
+                    child,
+                    syncedAt: syncedAt,
+                    depth: depth + 1,
+                    insideReloadContinuationData: insideReloadContinuationData || key == "reloadContinuationData",
+                    insideContinuationItemRenderer: insideContinuationItemRenderer || key == "continuationItemRenderer",
+                    into: &results,
+                    continuations: &continuations
+                )
             }
         }
     }
@@ -386,14 +433,35 @@ private extension InnerTubeBrowseParser {
         return nil
     }
 
-    static func traverseSubscriptionsNode(_ node: Any, into results: inout [Channel]) {
+    static func traverseSubscriptionsNode(
+        _ node: Any,
+        depth: Int,
+        insideReloadContinuationData: Bool,
+        insideContinuationItemRenderer: Bool,
+        into results: inout [Channel],
+        continuations: inout ContinuationCollector
+    ) {
+        guard depth <= maxDepth else { return }
         if let array = node as? [Any] {
             for element in array {
-                traverseSubscriptionsNode(element, into: &results)
+                traverseSubscriptionsNode(
+                    element,
+                    depth: depth + 1,
+                    insideReloadContinuationData: insideReloadContinuationData,
+                    insideContinuationItemRenderer: insideContinuationItemRenderer,
+                    into: &results,
+                    continuations: &continuations
+                )
             }
             return
         }
         guard let dict = node as? [String: Any] else { return }
+
+        continuations.inspect(
+            dict,
+            insideReloadContinuationData: insideReloadContinuationData,
+            insideContinuationItemRenderer: insideContinuationItemRenderer
+        )
 
         var handledKeys: Set<String> = []
         for key in ["channelRenderer", "gridChannelRenderer"] {
@@ -413,7 +481,14 @@ private extension InnerTubeBrowseParser {
 
         for key in dict.keys.sorted() where !handledKeys.contains(key) {
             if let child = dict[key] {
-                traverseSubscriptionsNode(child, into: &results)
+                traverseSubscriptionsNode(
+                    child,
+                    depth: depth + 1,
+                    insideReloadContinuationData: insideReloadContinuationData || key == "reloadContinuationData",
+                    insideContinuationItemRenderer: insideContinuationItemRenderer || key == "continuationItemRenderer",
+                    into: &results,
+                    continuations: &continuations
+                )
             }
         }
     }
@@ -564,7 +639,9 @@ private extension InnerTubeBrowseParser {
 
     static func computeProgressSeconds(totalSeconds: Int?, percentWatched: Int) -> Int {
         guard let totalSeconds, totalSeconds > 0 else { return 0 }
-        return Int(Double(totalSeconds) * Double(percentWatched) / 100.0)
+        let clampedPercent = min(100, max(0, percentWatched))
+        let (quotient, remainder) = totalSeconds.quotientAndRemainder(dividingBy: 100)
+        return quotient * clampedPercent + (remainder * clampedPercent) / 100
     }
 
     static func hasOnlyIdentifierBytes(_ string: String) -> Bool {

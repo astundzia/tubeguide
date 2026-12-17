@@ -133,7 +133,8 @@ public struct InnerTubeClientProfile: Sendable, Codable, Equatable, Hashable {
         clientNameHeaderId: "5"
     )
 
-    /// Returns `true` when every required client header and context field is non-empty.
+    /// Returns `true` when every required client header and context field is non-empty
+    /// and free of CR/LF control characters that could inject HTTP headers.
     public var isValid: Bool {
         let fields = [
             clientName,
@@ -144,7 +145,11 @@ public struct InnerTubeClientProfile: Sendable, Codable, Equatable, Hashable {
             deviceModel,
             clientNameHeaderId
         ]
-        return fields.allSatisfy { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        return fields.allSatisfy { field in
+            !field.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !field.utf8.contains(0x0D)
+                && !field.utf8.contains(0x0A)
+        }
     }
 }
 
@@ -202,9 +207,13 @@ public actor InnerTubeProfileStore {
     )!
 
     public static let defaultURLSession: URLSession = {
-        let config = URLSessionConfiguration.default
+        let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = remoteTimeoutInterval
         config.timeoutIntervalForResource = remoteTimeoutInterval
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
         return URLSession(configuration: config)
     }()
 
@@ -350,6 +359,11 @@ public actor InnerTubeProfileStore {
 
     public static func isValidHTTPSURL(_ url: URL) -> Bool {
         guard url.scheme?.lowercased() == "https",
+              url.user == nil,
+              url.password == nil,
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.user == nil,
+              components.password == nil,
               let host = url.host?.trimmingCharacters(in: .whitespacesAndNewlines),
               !host.isEmpty
         else {

@@ -93,6 +93,9 @@ public struct WebPlayerScripts: Sendable {
         .ytp-chrome-top,
         .ytp-endscreen-content,
         .ytp-ce-element,
+        .ytp-videowall-still,
+        .ytp-autonav-endscreen-countdown-overlay,
+        .html5-endscreen,
         .ytp-pause-overlay,
         .ytp-cards-teaser,
         ytd-mini-guide-renderer,
@@ -153,13 +156,15 @@ public struct WebPlayerScripts: Sendable {
           }
 
           if (typeof MutationObserver === 'function' && typeof document !== 'undefined') {
-            var root = document.documentElement || document;
-            if (root && typeof window !== 'undefined' && !window.__tubeguideChromeObserver) {
+            var observeTarget = document.head || document.documentElement || document;
+            if (observeTarget && typeof window !== 'undefined' && !window.__tubeguideChromeObserver) {
               try {
                 var observer = new MutationObserver(function() {
-                  injectStyle();
+                  if (!document.getElementById(STYLE_ID)) {
+                    injectStyle();
+                  }
                 });
-                observer.observe(root, { childList: true, subtree: true });
+                observer.observe(observeTarget, { childList: true });
                 window.__tubeguideChromeObserver = observer;
               } catch (_) {}
             }
@@ -343,7 +348,7 @@ public struct WebPlayerScripts: Sendable {
           const HANDLER_NAME = \(handlerNameJSON);
           const POLL_INTERVAL_MS = 250;
           const DEFAULT_LUFS = \(defaultTargetLUFS);
-          const PROGRAMMATIC_SEEK_GUARD_MS = 1200;
+          const PROGRAMMATIC_SEEK_GUARD_MS = 2500;
 
           if (typeof window === 'undefined') return;
 
@@ -353,10 +358,46 @@ public struct WebPlayerScripts: Sendable {
           }
 
           var boundVideo = null;
+          var boundHandlers = null;
+          var cachedPlayer = null;
+          var cachedVideo = null;
+          var pollTickCounter = 0;
+          var lastSlowMetadataVideoId = null;
+          var cachedUnavailableReason = null;
+          var cachedQualityLabel = '';
+          var cachedCaptionsEnabled = false;
+          var cachedVideoRating = 'none';
+          var lastPausedTelemetryKey = null;
+          var lastPausedPostAtMs = 0;
+
+          // Parse YouTube's initial `&t=Ns` URL parameter so the player's own resume jump
+          // is recognized as programmatic rather than a manual user scrub.
+          var initialResumeTargetSec = (function() {
+            try {
+              var search = (window.location && window.location.search) || '';
+              var m = /[?&]t=([0-9]+)/.exec(search);
+              if (m && m[1]) {
+                var secs = Number(m[1]);
+                if (Number.isFinite(secs) && secs > 1) return secs;
+              }
+            } catch (_) {}
+            return null;
+          })();
+          var initialResumeSettled = (initialResumeTargetSec === null);
+
+          // Buffer-resume frozen video frame detector (VideoToolbox/MSE stall where audio plays
+          // while decoded video frames remain frozen).
+          var frozenBaseVideoTime = null;
+          var frozenBaseWallMs = 0;
+          var frozenBaseFrames = null;
+          var frozenRecoveryCount = 0;
+          var lastFrozenRecoveryMs = 0;
+
           var programmaticSeekTarget = null;
           var programmaticSeekAnyTarget = false;
           var programmaticSeekExpiresAt = 0;
           var lastObservedTimeSec = null;
+          var lastObservedVideoId = null;
           var lastScrubPostedAt = 0;
           var lastReadyVideoId = null;
           var lastEndedVideoId = null;
@@ -381,18 +422,49 @@ public struct WebPlayerScripts: Sendable {
 
           function findPlayer() {
             if (typeof document === 'undefined') return null;
+            if (cachedPlayer && cachedPlayer.isConnected !== false) return cachedPlayer;
             var byId = typeof document.getElementById === 'function'
               ? document.getElementById('movie_player')
               : null;
-            if (byId) return byId;
-            return typeof document.querySelector === 'function'
+            if (byId) {
+              cachedPlayer = byId;
+              return byId;
+            }
+            var queried = typeof document.querySelector === 'function'
               ? document.querySelector('.html5-video-player')
               : null;
+            if (queried) cachedPlayer = queried;
+            return queried;
           }
 
           function findVideo() {
             if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return null;
-            return document.querySelector('video.html5-main-video') || document.querySelector('video');
+            if (cachedVideo && cachedVideo.isConnected !== false) return cachedVideo;
+            var v = document.querySelector('video.html5-main-video') || document.querySelector('video');
+            if (v) cachedVideo = v;
+            return v;
+          }
+
+          function readDecodedVideoFrames(video) {
+            if (!video) return null;
+            try {
+              if (typeof video.getVideoPlaybackQuality === 'function') {
+                var q = video.getVideoPlaybackQuality();
+                if (q && typeof q.totalVideoFrames === 'number' && Number.isFinite(q.totalVideoFrames)) {
+                  return q.totalVideoFrames;
+                }
+              }
+              if (typeof video.webkitDecodedFrameCount === 'number' && Number.isFinite(video.webkitDecodedFrameCount)) {
+                return video.webkitDecodedFrameCount;
+              }
+            } catch (_) {}
+            return null;
+          }
+
+          function resetFrozenFrameBaseline() {
+            frozenBaseVideoTime = null;
+            frozenBaseWallMs = 0;
+            frozenBaseFrames = null;
           }
 
           function resolveVideoId(player) {
@@ -693,10 +765,16 @@ public struct WebPlayerScripts: Sendable {
           }
 
           function isProgrammaticSeek(targetTimeSec) {
+            if (!initialResumeSettled && initialResumeTargetSec !== null) {
+              if (Math.abs(targetTimeSec - initialResumeTargetSec) <= 5.0) {
+                initialResumeSettled = true;
+                return true;
+              }
+            }
             if (!isInProgrammaticSeekWindow()) return false;
             if (programmaticSeekAnyTarget) return true;
             if (programmaticSeekTarget === null) return false;
-            return Math.abs(targetTimeSec - programmaticSeekTarget) <= 1.25;
+            return Math.abs(targetTimeSec - programmaticSeekTarget) <= 5.0;
           }
 
           function handleManualScrub(timeSec, videoId) {
@@ -729,23 +807,38 @@ public struct WebPlayerScripts: Sendable {
             });
           }
 
+          function unbindVideoListeners() {
+            if (boundVideo && boundHandlers && typeof boundVideo.removeEventListener === 'function') {
+              try {
+                boundVideo.removeEventListener('seeking', boundHandlers.seeking);
+                boundVideo.removeEventListener('ended', boundHandlers.ended);
+                boundVideo.removeEventListener('loadedmetadata', boundHandlers.loadedmetadata);
+                boundVideo.removeEventListener('error', boundHandlers.error);
+                boundVideo.removeEventListener('waiting', boundHandlers.waiting);
+                boundVideo.removeEventListener('stalled', boundHandlers.stalled);
+              } catch (_) {}
+            }
+            boundVideo = null;
+            boundHandlers = null;
+          }
+
           function bindVideoListeners(video) {
             if (!video || video === boundVideo || typeof video.addEventListener !== 'function') return;
+            unbindVideoListeners();
             boundVideo = video;
 
-            video.addEventListener('seeking', function() {
+            var onSeeking = function() {
               var player = findPlayer();
               var videoId = resolveVideoId(player);
+              resetFrozenFrameBaseline();
               handleManualScrub(Number(video.currentTime), videoId);
-            });
-
-            video.addEventListener('ended', function() {
+            };
+            var onEnded = function() {
               var player = findPlayer();
               var videoId = resolveVideoId(player);
               emitEndedOnce(videoId);
-            });
-
-            video.addEventListener('loadedmetadata', function() {
+            };
+            var onLoadedMetadata = function() {
               var player = findPlayer();
               var videoId = resolveVideoId(player);
               if (videoId && lastReadyVideoId !== videoId) {
@@ -755,9 +848,8 @@ public struct WebPlayerScripts: Sendable {
                 lastErrorMessage = null;
                 postBridgeMessage({ type: 'ready', videoId: videoId });
               }
-            });
-
-            video.addEventListener('error', function() {
+            };
+            var onError = function() {
               var player = findPlayer();
               var videoId = resolveVideoId(player);
               var reason = detectUnavailableReason(player, video) || 'Video playback error';
@@ -765,15 +857,44 @@ public struct WebPlayerScripts: Sendable {
                 lastErrorMessage = reason;
                 postBridgeMessage({ type: 'error', message: reason, videoId: videoId });
               }
-            });
+            };
+            var onWaitingOrStalled = function() {
+              resetFrozenFrameBaseline();
+            };
+
+            boundHandlers = {
+              seeking: onSeeking,
+              ended: onEnded,
+              loadedmetadata: onLoadedMetadata,
+              error: onError,
+              waiting: onWaitingOrStalled,
+              stalled: onWaitingOrStalled
+            };
+
+            video.addEventListener('seeking', onSeeking);
+            video.addEventListener('ended', onEnded);
+            video.addEventListener('loadedmetadata', onLoadedMetadata);
+            video.addEventListener('error', onError);
+            video.addEventListener('waiting', onWaitingOrStalled);
+            video.addEventListener('stalled', onWaitingOrStalled);
           }
 
-          function pollTelemetry() {
+          function pollTelemetry(forceFull) {
+            pollTickCounter += 1;
             var player = findPlayer();
             var video = findVideo();
             bindVideoListeners(video);
 
             var videoId = resolveVideoId(player);
+            if (videoId && lastObservedVideoId && videoId !== lastObservedVideoId) {
+              lastObservedTimeSec = null;
+              frozenRecoveryCount = 0;
+              resetFrozenFrameBaseline();
+            }
+            if (videoId) {
+              lastObservedVideoId = videoId;
+            }
+
             var currentTimeSec = 0;
             var durationSec = 0;
             var isPlaying = false;
@@ -823,6 +944,10 @@ public struct WebPlayerScripts: Sendable {
               postBridgeMessage({ type: 'ready', videoId: videoId });
             }
 
+            if (!initialResumeSettled && initialResumeTargetSec !== null && currentTimeSec >= initialResumeTargetSec - 5.0) {
+              initialResumeSettled = true;
+            }
+
             if (lastObservedTimeSec !== null && durationSec > 0 && !isInProgrammaticSeekWindow()) {
               var jump = Math.abs(currentTimeSec - lastObservedTimeSec);
               if (jump > 1.75 && !isProgrammaticSeek(currentTimeSec)) {
@@ -831,13 +956,61 @@ public struct WebPlayerScripts: Sendable {
             }
             lastObservedTimeSec = currentTimeSec;
 
+            // Detect WebKit VideoToolbox/MSE post-buffer stall: audio & currentTime advance
+            // while decoded video frames stay completely frozen -> nudge decoder with a micro-seek.
+            if (video && !video.paused && !video.ended && currentTimeSec > 0.5 && (typeof video.readyState !== 'number' || video.readyState >= 2)) {
+              var decodedFrames = readDecodedVideoFrames(video);
+              var nowMs = Date.now();
+              if (decodedFrames !== null && decodedFrames > 0) {
+                if (frozenBaseFrames === null || decodedFrames !== frozenBaseFrames) {
+                  frozenBaseFrames = decodedFrames;
+                  frozenBaseVideoTime = currentTimeSec;
+                  frozenBaseWallMs = nowMs;
+                } else if (
+                  frozenBaseVideoTime !== null
+                  && (currentTimeSec - frozenBaseVideoTime) >= 1.75
+                  && (nowMs - frozenBaseWallMs) >= 1750
+                  && frozenRecoveryCount < 4
+                  && (nowMs - lastFrozenRecoveryMs) >= 8000
+                ) {
+                  frozenRecoveryCount += 1;
+                  lastFrozenRecoveryMs = nowMs;
+                  resetFrozenFrameBaseline();
+                  var nudgeTarget = (durationSec > 0) ? Math.min(durationSec - 0.5, currentTimeSec + 0.05) : (currentTimeSec + 0.05);
+                  if (frozenRecoveryCount >= 2 && typeof video.pause === 'function' && typeof video.play === 'function') {
+                    try {
+                      video.pause();
+                      window.__tubeguidePlayer.seekTo(Math.max(0, nudgeTarget));
+                      var p = video.play();
+                      if (p && typeof p.catch === 'function') p.catch(function() {});
+                    } catch (_) {}
+                  } else {
+                    window.__tubeguidePlayer.seekTo(Math.max(0, nudgeTarget));
+                  }
+                }
+              }
+            } else {
+              resetFrozenFrameBaseline();
+            }
+
             if ((video && video.ended) || playerState === 0) {
               emitEndedOnce(videoId);
             } else if (durationSec > 0 && currentTimeSec < Math.max(0, durationSec - 1.0) && lastEndedVideoId === videoId) {
               lastEndedVideoId = null;
             }
 
-            var unavailableReason = detectUnavailableReason(player, video);
+            var shouldRefreshSlowMetadata = Boolean(forceFull)
+              || (lastSlowMetadataVideoId !== videoId)
+              || (pollTickCounter % 4 === 1);
+            if (shouldRefreshSlowMetadata) {
+              lastSlowMetadataVideoId = videoId;
+              cachedUnavailableReason = (isPlaying && durationSec > 0) ? null : detectUnavailableReason(player, video);
+              cachedQualityLabel = resolveQualityLabel(player);
+              cachedCaptionsEnabled = resolveCaptionsEnabled(player, video);
+              cachedVideoRating = resolveVideoRating(videoId);
+            }
+
+            var unavailableReason = cachedUnavailableReason;
             var isUnavailable = unavailableReason !== null;
             if (isUnavailable && unavailableReason !== lastErrorMessage) {
               lastErrorMessage = unavailableReason;
@@ -847,9 +1020,6 @@ public struct WebPlayerScripts: Sendable {
             }
 
             var audio = resolveAudioTelemetry();
-            var qualityLabel = resolveQualityLabel(player);
-            var isCaptionsEnabled = resolveCaptionsEnabled(player, video);
-            var videoRating = resolveVideoRating(videoId);
 
             var payload = {
               type: 'telemetry',
@@ -858,14 +1028,27 @@ public struct WebPlayerScripts: Sendable {
               durationSec: durationSec,
               isPlaying: isPlaying,
               isMuted: isMuted,
-              isCaptionsEnabled: isCaptionsEnabled,
-              videoRating: videoRating,
-              qualityLabel: qualityLabel,
+              isCaptionsEnabled: cachedCaptionsEnabled,
+              videoRating: cachedVideoRating,
+              qualityLabel: cachedQualityLabel,
               loudnessGainDb: audio.gainDb,
               estimatedLUFS: audio.estimatedLUFS,
               contentLoudnessDb: audio.contentLoudnessDb,
               isUnavailable: isUnavailable
             };
+
+            // When paused and unchanged, suppress redundant 4 Hz IPC posts (still emit on forceFull or 1 Hz heartbeat).
+            if (!forceFull && !isPlaying && !isUnavailable) {
+              var pausedKey = String(videoId) + '|' + Math.floor(currentTimeSec) + '|' + Math.floor(durationSec) + '|' + String(isMuted) + '|' + String(cachedCaptionsEnabled) + '|' + String(cachedVideoRating);
+              var nowPostMs = Date.now();
+              if (pausedKey === lastPausedTelemetryKey && (nowPostMs - lastPausedPostAtMs) < 1000) {
+                return payload;
+              }
+              lastPausedTelemetryKey = pausedKey;
+              lastPausedPostAtMs = nowPostMs;
+            } else {
+              lastPausedTelemetryKey = null;
+            }
 
             postBridgeMessage(payload);
             return payload;
@@ -1066,7 +1249,7 @@ public struct WebPlayerScripts: Sendable {
                   }
                 } catch (_) {}
               }
-              pollTelemetry();
+              pollTelemetry(true);
               return toggled;
             },
             toggleCaptions: function() {
@@ -1134,6 +1317,14 @@ public struct WebPlayerScripts: Sendable {
                         message: String(err || 'Network error')
                       });
                     });
+                  }).catch(function(err) {
+                    postBridgeMessage({
+                      type: 'subscriptionResult',
+                      channelId: cid,
+                      subscribed: wantSub,
+                      ok: false,
+                      message: String(err || 'Auth header error')
+                    });
                   });
                   return true;
                 }
@@ -1176,7 +1367,7 @@ public struct WebPlayerScripts: Sendable {
 
                 if (apiKey && context && typeof fetch === 'function') {
                   localRatingOverrides[vid] = targetRating;
-                  pollTelemetry();
+                  pollTelemetry(true);
                   buildYouTubeAuthHeaderAsync().then(function(authHeader) {
                     if (!authHeader) {
                       restoreOverride();
@@ -1296,14 +1487,44 @@ public struct WebPlayerScripts: Sendable {
               } catch (_) {}
               return applied;
             },
-            _pollTelemetry: pollTelemetry
+            _pollTelemetry: function() { return pollTelemetry(true); }
+          };
+
+          window.__tubeguideTeardown = function() {
+            if (window.__tubeguideBridgeTimer && typeof clearInterval === 'function') {
+              clearInterval(window.__tubeguideBridgeTimer);
+              window.__tubeguideBridgeTimer = null;
+            }
+            if (window.__tubeguideQualityRetryTimer && typeof clearInterval === 'function') {
+              clearInterval(window.__tubeguideQualityRetryTimer);
+              window.__tubeguideQualityRetryTimer = null;
+            }
+            if (window.__tubeguideChromeObserver && typeof window.__tubeguideChromeObserver.disconnect === 'function') {
+              try { window.__tubeguideChromeObserver.disconnect(); } catch (_) {}
+              window.__tubeguideChromeObserver = null;
+            }
+            if (window.__tubeguideAudio && typeof window.__tubeguideAudio.teardown === 'function') {
+              try { window.__tubeguideAudio.teardown(); } catch (_) {}
+            }
+            unbindVideoListeners();
+            try {
+              var v = findVideo();
+              if (v) {
+                if (temporarySponsorMuted && !userMuted) {
+                  v.muted = false;
+                }
+                if (typeof v.pause === 'function') v.pause();
+              }
+            } catch (_) {}
+            cachedPlayer = null;
+            cachedVideo = null;
           };
 
           if (typeof setInterval === 'function') {
-            window.__tubeguideBridgeTimer = setInterval(pollTelemetry, POLL_INTERVAL_MS);
+            window.__tubeguideBridgeTimer = setInterval(function() { pollTelemetry(false); }, POLL_INTERVAL_MS);
           }
 
-          pollTelemetry();
+          pollTelemetry(true);
         })();
         """
     }

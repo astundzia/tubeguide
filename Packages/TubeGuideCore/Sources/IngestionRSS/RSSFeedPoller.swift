@@ -9,7 +9,10 @@ public struct RSSFeedPoller: RSSFeedPolling, Sendable {
     public static let resourceTimeoutInterval: TimeInterval = 30
 
     public static let defaultURLSession: URLSession = {
-        let config = URLSessionConfiguration.default
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
         config.timeoutIntervalForRequest = requestTimeoutInterval
         config.timeoutIntervalForResource = resourceTimeoutInterval
         config.httpMaximumConnectionsPerHost = max(8, ConfigConstants.rssMaxConcurrency)

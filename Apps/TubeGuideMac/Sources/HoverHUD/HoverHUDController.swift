@@ -48,6 +48,7 @@ public final class HoverHUDController {
     @ObservationIgnored private var autoHideGeneration: UInt64 = 0
     @ObservationIgnored private var channelBannerTask: Task<Void, Never>?
     @ObservationIgnored private var channelBannerGeneration: UInt64 = 0
+    @ObservationIgnored private var autoHideDeadline: ContinuousClock.Instant?
 
     public init(
         fadeInDurationSec: Double = HoverHUDController.defaultFadeInDurationSec,
@@ -59,34 +60,40 @@ public final class HoverHUDController {
         self.channelBannerDurationSec = max(0, channelBannerDurationSec)
     }
 
+    deinit {
+        autoHideTask?.cancel()
+        channelBannerTask?.cancel()
+    }
+
     // MARK: - Pointer Tracking
 
     /// Called when the pointer enters the player surface; reveals the HUD and starts the auto-hide timer.
     public func handlePointerEntered() {
-        isPointerInside = true
-        isHUDVisible = true
+        if !isPointerInside { isPointerInside = true }
+        if !isHUDVisible { isHUDVisible = true }
         scheduleAutoHideIfAllowed()
     }
 
     /// Called when the pointer moves inside the player surface; ensures HUD visibility and resets auto-hide.
+    /// Zero `@Observable` mutation or `Task` respawn when already visible — only extends the deadline.
     public func handlePointerMoved() {
-        isPointerInside = true
-        isHUDVisible = true
+        if !isPointerInside { isPointerInside = true }
+        if !isHUDVisible { isHUDVisible = true }
         scheduleAutoHideIfAllowed()
     }
 
     /// Called when the pointer exits the player surface; hides HUD immediately unless a menu popover is open.
     public func handlePointerExited() {
-        isPointerInside = false
+        if isPointerInside { isPointerInside = false }
         cancelAutoHideTimer()
-        if !isAnyMenuPresented {
+        if !isAnyMenuPresented, isHUDVisible {
             isHUDVisible = false
         }
     }
 
     /// Temporarily reveals the HUD (e.g., via keyboard shortcut) and schedules auto-hide if no menu is open.
     public func revealHUDTemporarily() {
-        isHUDVisible = true
+        if !isHUDVisible { isHUDVisible = true }
         scheduleAutoHideIfAllowed()
     }
 
@@ -94,14 +101,14 @@ public final class HoverHUDController {
 
     /// Updates presentation state for the TubeGuide-only Skip duration popover.
     public func setSkipMenuPresented(_ presented: Bool) {
-        isSkipMenuPresented = presented
+        if isSkipMenuPresented != presented { isSkipMenuPresented = presented }
         reconcileAfterMenuStateChange(presented: presented)
     }
 
     /// Updates presentation state for the "Don't Show Channel" split dropdown.
     /// The HUD never auto-hides while this menu is presented.
     public func setBlockMenuPresented(_ presented: Bool) {
-        isBlockMenuPresented = presented
+        if isBlockMenuPresented != presented { isBlockMenuPresented = presented }
         reconcileAfterMenuStateChange(presented: presented)
     }
 
@@ -110,8 +117,8 @@ public final class HoverHUDController {
     /// Dismissing the overflow popover also resets the nested moderation disclosure (`isBlockMenuPresented`)
     /// so dismissing outside the popover can never orphan `isAnyMenuPresented`.
     public func setOverflowMenuPresented(_ presented: Bool) {
-        isOverflowMenuPresented = presented
-        if !presented {
+        if isOverflowMenuPresented != presented { isOverflowMenuPresented = presented }
+        if !presented, isBlockMenuPresented {
             isBlockMenuPresented = false
         }
         reconcileAfterMenuStateChange(presented: presented)
@@ -120,28 +127,28 @@ public final class HoverHUDController {
     /// Updates presentation state for the AirPlay route picker popover.
     /// The HUD never auto-hides while this route picker is presented.
     public func setAirPlayMenuPresented(_ presented: Bool) {
-        isAirPlayMenuPresented = presented
+        if isAirPlayMenuPresented != presented { isAirPlayMenuPresented = presented }
         reconcileAfterMenuStateChange(presented: presented)
     }
 
     /// Locks HUD auto-hide off while the user is actively dragging the on-video volume slider.
     public func setVolumeDragging(_ dragging: Bool) {
-        isVolumeDragging = dragging
+        if isVolumeDragging != dragging { isVolumeDragging = dragging }
         reconcileAfterMenuStateChange(presented: dragging)
     }
 
     /// Dismisses all open HUD menus and either resumes auto-hide (if pointer inside) or hides HUD.
     public func dismissAllMenus() {
-        isSkipMenuPresented = false
-        isBlockMenuPresented = false
-        isOverflowMenuPresented = false
-        isAirPlayMenuPresented = false
-        isVolumeDragging = false
+        if isSkipMenuPresented { isSkipMenuPresented = false }
+        if isBlockMenuPresented { isBlockMenuPresented = false }
+        if isOverflowMenuPresented { isOverflowMenuPresented = false }
+        if isAirPlayMenuPresented { isAirPlayMenuPresented = false }
+        if isVolumeDragging { isVolumeDragging = false }
         if isPointerInside {
             scheduleAutoHideIfAllowed()
         } else {
             cancelAutoHideTimer()
-            isHUDVisible = false
+            if isHUDVisible { isHUDVisible = false }
         }
     }
 
@@ -232,30 +239,49 @@ public final class HoverHUDController {
     }
 
     private func scheduleAutoHideIfAllowed() {
-        cancelAutoHideTimer()
-        guard !isAnyMenuPresented else { return }
+        guard !isAnyMenuPresented else {
+            cancelAutoHideTimer()
+            return
+        }
+
+        let clock = ContinuousClock()
+        let nextDeadline = clock.now.advanced(by: .seconds(autoHideDelaySec))
+        autoHideDeadline = nextDeadline
+
+        // Reuse the existing auto-hide loop instead of cancelling & respawning Tasks at 60-120 Hz.
+        guard autoHideTask == nil else { return }
 
         let generation = autoHideGeneration
-        let delaySec = autoHideDelaySec
-
         autoHideTask = Task { [weak self] in
-            if delaySec > 0 {
-                let ns = UInt64((delaySec * 1_000_000_000.0).rounded())
-                try? await Task.sleep(nanoseconds: ns)
+            let clock = ContinuousClock()
+            while !Task.isCancelled {
+                guard let self, self.autoHideGeneration == generation else { return }
+                guard let deadline = self.autoHideDeadline else { break }
+                let now = clock.now
+                if now >= deadline {
+                    break
+                }
+                let remaining = now.duration(to: deadline)
+                try? await clock.sleep(for: remaining)
             }
             guard !Task.isCancelled, let self, self.autoHideGeneration == generation else {
                 return
             }
+            self.autoHideTask = nil
+            self.autoHideDeadline = nil
             guard !self.isAnyMenuPresented else {
                 return
             }
-            self.isHUDVisible = false
+            if self.isHUDVisible {
+                self.isHUDVisible = false
+            }
         }
     }
 
     private func cancelAutoHideTimer() {
         autoHideTask?.cancel()
         autoHideTask = nil
+        autoHideDeadline = nil
         autoHideGeneration &+= 1
     }
 }

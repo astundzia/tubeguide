@@ -54,26 +54,128 @@ public struct DeterministicPRNG: Sendable, Equatable {
         slotIndex: Int,
         discriminator: String? = nil
     ) -> UInt64 {
-        var hash = fnvOffsetBasis
+        let prefix = slotSeedPrefix(
+            utcDateString: utcDateString,
+            themeId: themeId,
+            slotIndex: slotIndex
+        )
+        return seed(fromSlotPrefix: prefix, discriminator: discriminator)
+    }
 
-        func mix(_ value: String) {
-            for byte in value.utf8 {
-                hash ^= UInt64(byte)
-                hash &*= fnvPrime
-            }
-            // Unit separator prevents boundary ambiguity across concatenated fields.
-            hash ^= 0x1F
+    /// Precomputes the 64-bit FNV-1a prefix hash for `(utcDateString, themeId, slotIndex)` so
+    /// per-candidate hashing does not re-hash the slot tuple or allocate `String(slotIndex)`.
+    public static func slotSeedPrefix(
+        utcDateString: String,
+        themeId: String,
+        slotIndex: Int
+    ) -> UInt64 {
+        var hash = fnvOffsetBasis
+        mixString(utcDateString, into: &hash)
+        mixString(themeId, into: &hash)
+        mixInt(slotIndex, into: &hash)
+        return hash
+    }
+
+    /// Extends a precomputed `slotSeedPrefix` with the `"d"` discriminator domain marker so
+    /// per-candidate jitter draws only need to mix each candidate's `videoId`.
+    public static func jitterSeedPrefix(fromSlotPrefix slotPrefix: UInt64) -> UInt64 {
+        var hash = slotPrefix
+        hash ^= UInt64(UInt8(ascii: "d"))
+        hash &*= fnvPrime
+        hash ^= 0x1F
+        hash &*= fnvPrime
+        return hash
+    }
+
+    /// Precomputes the 64-bit FNV-1a prefix hash for per-candidate jitter draws in a slot.
+    public static func jitterSeedPrefix(
+        utcDateString: String,
+        themeId: String,
+        slotIndex: Int
+    ) -> UInt64 {
+        jitterSeedPrefix(
+            fromSlotPrefix: slotSeedPrefix(
+                utcDateString: utcDateString,
+                themeId: themeId,
+                slotIndex: slotIndex
+            )
+        )
+    }
+
+    /// Finishes a precomputed `slotSeedPrefix` with an optional `discriminator`, producing a
+    /// bit-for-bit identical 64-bit FNV-1a seed to `seed(utcDateString:themeId:slotIndex:discriminator:)`.
+    public static func seed(
+        fromSlotPrefix slotPrefix: UInt64,
+        discriminator: String? = nil
+    ) -> UInt64 {
+        guard let discriminator else {
+            return slotPrefix
+        }
+        var hash = jitterSeedPrefix(fromSlotPrefix: slotPrefix)
+        mixString(discriminator, into: &hash)
+        return hash
+    }
+
+    /// Computes deterministic jitter in `[-amplitude, +amplitude]` from a precomputed
+    /// `jitterSeedPrefix` and candidate `videoId` with zero heap allocations.
+    public static func jitter(
+        fromJitterPrefix jitterPrefix: UInt64,
+        videoId: String,
+        amplitude: Double = DeterministicPRNG.defaultJitterAmplitude
+    ) -> Double {
+        var hash = jitterPrefix
+        mixString(videoId, into: &hash)
+        var prng = DeterministicPRNG(seed: hash)
+        return prng.nextJitter(amplitude: amplitude)
+    }
+
+    @inline(__always)
+    private static func mixString(_ value: String, into hash: inout UInt64) {
+        for byte in value.utf8 {
+            hash ^= UInt64(byte)
             hash &*= fnvPrime
         }
+        // Unit separator prevents boundary ambiguity across concatenated fields.
+        hash ^= 0x1F
+        hash &*= fnvPrime
+    }
 
-        mix(utcDateString)
-        mix(themeId)
-        mix(String(slotIndex))
-        if let discriminator {
-            mix("d")
-            mix(discriminator)
+    @inline(__always)
+    private static func mixInt(_ value: Int, into hash: inout UInt64) {
+        if value == 0 {
+            hash ^= UInt64(UInt8(ascii: "0"))
+            hash &*= fnvPrime
+            hash ^= 0x1F
+            hash &*= fnvPrime
+            return
         }
-        return hash
+
+        var magnitude: UInt64
+        if value < 0 {
+            hash ^= UInt64(UInt8(ascii: "-"))
+            hash &*= fnvPrime
+            magnitude = UInt64(value.magnitude)
+        } else {
+            magnitude = UInt64(value)
+        }
+
+        // UInt64 decimal representation has at most 20 ASCII digits; write into a fixed stack tuple.
+        withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 20) { buffer in
+            var count = 0
+            while magnitude > 0 {
+                buffer[count] = UInt8(ascii: "0") &+ UInt8(magnitude % 10)
+                magnitude /= 10
+                count += 1
+            }
+            var idx = count
+            while idx > 0 {
+                idx -= 1
+                hash ^= UInt64(buffer[idx])
+                hash &*= fnvPrime
+            }
+        }
+        hash ^= 0x1F
+        hash &*= fnvPrime
     }
 
     /// Formats a UTC Unix epoch timestamp (seconds) as an ISO-8601 UTC date string (`YYYY-MM-DD`).

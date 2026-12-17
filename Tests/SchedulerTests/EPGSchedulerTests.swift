@@ -1400,4 +1400,229 @@ struct EPGSchedulerTests {
         // Active slot on theme2 was replaced immediately!
         #expect(!slotsT2.isEmpty)
     }
+
+    @Test("Strict creator non-adjacency holds for 2-creator themes, rolling 24h top-ups, active-slot skips, and airing evictions")
+    func strictCreatorNonAdjacencyForTwoCreatorsRollingTopUpAndActiveSkip() async throws {
+        // MARK: Part 1 & 2 & 3 — 2-Creator Theme: Initial 24h, Rolling 24h Top-Up, and Active-Slot Skip
+        let store = try SQLiteDatabaseStore(inMemory: true)
+        let theme = TestFixtures.theme(id: "t_two_creators", channelNumber: 10, name: "Two Creators")
+        try await store.upsertTheme(theme)
+
+        // C_ALPHA has dramatically higher views/likes so score alone would schedule C_ALPHA back-to-back.
+        let chAlpha = TestFixtures.channel(id: "C_ALPHA", title: "Alpha Channel", isSubscribed: true, medianViews: 1_000_000)
+        let chBeta = TestFixtures.channel(id: "C_BETA", title: "Beta Channel", isSubscribed: true, medianViews: 10_000)
+        try await store.upsertChannels([chAlpha, chBeta])
+        try await store.assignChannel(chAlpha.channelId, toTheme: theme.themeId)
+        try await store.assignChannel(chBeta.channelId, toTheme: theme.themeId)
+
+        var videos: [Video] = []
+        for i in 0..<24 {
+            videos.append(TestFixtures.video(
+                id: "alpha_\(String(format: "%02d", i))",
+                channelId: chAlpha.channelId,
+                publishedAt: now - (i + 1) * 1800,
+                rawDurationSec: 3600,
+                viewCount: 5_000_000 - i * 10_000,
+                likeCount: 400_000 - i * 1_000
+            ))
+            videos.append(TestFixtures.video(
+                id: "beta_\(String(format: "%02d", i))",
+                channelId: chBeta.channelId,
+                publishedAt: now - (i + 1) * 1800 - 900,
+                rawDurationSec: 3600,
+                viewCount: 50_000 - i * 500,
+                likeCount: 1_000
+            ))
+        }
+        try await store.upsertVideos(videos)
+        let channelByVideoId = Dictionary(uniqueKeysWithValues: videos.map { ($0.videoId, $0.channelId) })
+
+        let settings = CurationSettings(preferSubscribedRatio: 1.0, dynamicCreatorVariety: true)
+        try await store.saveCurationSettings(settings, updatedAt: now)
+
+        let scheduler = EPGScheduler(store: store, segmentProvider: MockSegmentProvider(), prefetchSponsorBlockOnSchedule: false)
+
+        // 1. Initial 24h schedule on a 2-creator theme must NEVER repeat a channel back-to-back.
+        try await scheduler.rebuildSchedule(now: now)
+        let initialSlots = try await store.fetchSlots(forTheme: theme.themeId, from: Int.min, to: Int.max)
+        #expect(initialSlots.count == 24)
+        for i in 1..<initialSlots.count {
+            let prevChannel = try #require(channelByVideoId[initialSlots[i - 1].videoId])
+            let currChannel = try #require(channelByVideoId[initialSlots[i].videoId])
+            #expect(currChannel != prevChannel, "Back-to-back channel \(currChannel) at initial slot \(i)")
+        }
+
+        // 2. Rolling 24h top-up (+6h) must preserve strict non-adjacency across the boundary and tail.
+        let topUpTime = now + 6 * 3600
+        try await scheduler.ensureRollingSchedule(now: topUpTime)
+        let toppedUpSlots = try await store.fetchSlots(forTheme: theme.themeId, from: Int.min, to: Int.max)
+        #expect(toppedUpSlots.count >= 25)
+        for i in 1..<toppedUpSlots.count {
+            let prevChannel = try #require(channelByVideoId[toppedUpSlots[i - 1].videoId])
+            let currChannel = try #require(channelByVideoId[toppedUpSlots[i].videoId])
+            #expect(currChannel != prevChannel, "Back-to-back channel \(currChannel) at topped-up slot \(i)")
+        }
+
+        // 3. Active-slot quick skip (dismissed so absent from fetchCandidateVideos) must NOT
+        //    replace with the just-skipped creator AND must keep strict alternation afterward.
+        let skipTime = topUpTime + 120
+        let airingBeforeSkip = try #require(toppedUpSlots.first { $0.isAiring(at: skipTime) })
+        let skippedChannel = try #require(channelByVideoId[airingBeforeSkip.videoId])
+
+        _ = try await scheduler.skipCurrentVideo(
+            themeId: theme.themeId,
+            videoId: airingBeforeSkip.videoId,
+            watchedSec: 5, // < 15s -> marks video dismissed!
+            now: skipTime
+        )
+
+        let afterSkipSlots = try await store.fetchSlots(forTheme: theme.themeId, from: skipTime, to: skipTime + 86_400)
+        let replacement = try #require(afterSkipSlots.first { $0.isAiring(at: skipTime) })
+        let replacementChannel = try #require(channelByVideoId[replacement.videoId])
+        #expect(replacementChannel != skippedChannel, "Active-slot skip repeated creator \(skippedChannel)")
+        // Verify non-adjacency across the newly packed slots while both creators still have videos.
+        let nonAdjacentPrefixCount = min(afterSkipSlots.count, 10)
+        for i in 1..<nonAdjacentPrefixCount {
+            let prevChannel = try #require(channelByVideoId[afterSkipSlots[i - 1].videoId])
+            let currChannel = try #require(channelByVideoId[afterSkipSlots[i].videoId])
+            #expect(currChannel != prevChannel, "Back-to-back channel \(currChannel) after skip at slot \(i)")
+        }
+
+        // MARK: Part 4 — 3-Creator Active-Slot Skip & Airing Ineligible Eviction Avoid BOTH Preceding & Replaced Creator
+        let store3 = try SQLiteDatabaseStore(inMemory: true)
+        let theme3 = TestFixtures.theme(id: "t_three_creators", channelNumber: 12, name: "Three Creators")
+        try await store3.upsertTheme(theme3)
+
+        let c1 = TestFixtures.channel(id: "C1", title: "Creator 1", isSubscribed: true, medianViews: 1_000_000)
+        let c2 = TestFixtures.channel(id: "C2", title: "Creator 2", isSubscribed: true, medianViews: 500_000)
+        let c3 = TestFixtures.channel(id: "C3", title: "Creator 3", isSubscribed: true, medianViews: 100_000)
+        try await store3.upsertChannels([c1, c2, c3])
+        for ch in [c1, c2, c3] {
+            try await store3.assignChannel(ch.channelId, toTheme: theme3.themeId)
+        }
+
+        let videos3 = [
+            TestFixtures.video(id: "c1_past", channelId: "C1", publishedAt: now - 3600, rawDurationSec: 1800, viewCount: 2_000_000, likeCount: 200_000),
+            TestFixtures.video(id: "c1_top", channelId: "C1", publishedAt: now - 1800, rawDurationSec: 1800, viewCount: 5_000_000, likeCount: 500_000),
+            TestFixtures.video(id: "c2_airing", channelId: "C2", publishedAt: now - 3000, rawDurationSec: 1800, viewCount: 1_000_000, likeCount: 80_000),
+            TestFixtures.video(id: "c2_backup", channelId: "C2", publishedAt: now - 2400, rawDurationSec: 1800, viewCount: 1_500_000, likeCount: 100_000),
+            TestFixtures.video(id: "c3_only", channelId: "C3", publishedAt: now - 7200, rawDurationSec: 1800, viewCount: 10_000, likeCount: 500)
+        ]
+        try await store3.upsertVideos(videos3)
+        try await store3.saveCurationSettings(settings, updatedAt: now)
+
+        // Seed past Slot 0 (C1) and currently airing Slot 1 (C2).
+        try await store3.replaceAllSlots(forTheme: theme3.themeId, with: [
+            EPGSlot(themeId: theme3.themeId, videoId: "c1_past", startTime: now - 1800, endTime: now, curationScore: 0.9),
+            EPGSlot(themeId: theme3.themeId, videoId: "c2_airing", startTime: now, endTime: now + 1800, curationScore: 0.85)
+        ])
+
+        let scheduler3 = EPGScheduler(store: store3, segmentProvider: MockSegmentProvider(), prefetchSponsorBlockOnSchedule: false)
+        let undo3 = try await scheduler3.skipCurrentVideo(
+            themeId: theme3.themeId,
+            videoId: "c2_airing",
+            scope: .once,
+            now: now + 100
+        )
+
+        // Replacement at now+100 must avoid BOTH preceding C1 and just-skipped C2 -> picks C3!
+        let slotsAfter3Skip = try await store3.fetchSlots(forTheme: theme3.themeId, from: now + 100, to: now + 86_400)
+        #expect(slotsAfter3Skip.first?.videoId == "c3_only")
+
+        // Restore original slots, mark airing c2_airing dismissed, and trigger ensureRollingSchedule eviction.
+        try await scheduler3.undoCurationAction(undo3, now: now + 102)
+        try await store3.setVideoDismissed(videoId: "c2_airing", isDismissed: true)
+        try await scheduler3.ensureRollingSchedule(now: now + 200)
+
+        let slotsAfterEvict = try await store3.fetchSlots(forTheme: theme3.themeId, from: now + 200, to: now + 86_400)
+        #expect(slotsAfterEvict.first?.videoId == "c3_only")
+    }
+
+    @Test("ensureRollingSchedule evicts an ineligible slot preceding preservedActiveSlot instead of leaving it stranded")
+    func ensureRollingScheduleEvictsIneligibleBeforePreservedActiveSlot() async throws {
+        let store = try SQLiteDatabaseStore(inMemory: true)
+        let theme = TestFixtures.theme(id: "t_order_fix", channelNumber: 14)
+        try await store.upsertTheme(theme)
+        let ch = TestFixtures.channel(id: "c1", isSubscribed: true)
+        try await store.upsertChannel(ch)
+        try await store.assignChannel("c1", toTheme: theme.themeId)
+
+        let videos = [
+            TestFixtures.video(id: "bad_early", channelId: "c1", publishedAt: now - 100, rawDurationSec: 1800, isDismissed: true),
+            TestFixtures.video(id: "future_preserved", channelId: "c1", publishedAt: now - 200, rawDurationSec: 1800),
+            TestFixtures.video(id: "fresh_1", channelId: "c1", publishedAt: now - 300, rawDurationSec: 1800),
+            TestFixtures.video(id: "fresh_2", channelId: "c1", publishedAt: now - 400, rawDurationSec: 1800)
+        ]
+        try await store.upsertVideos(videos)
+
+        // Slot 0 [now - 100 .. now + 500] is ineligible; Slot 1 [now + 500 .. now + 2300] matches preservingActiveVideo
+        // (strictly after Slot 0, not airing at `now`).
+        try await store.replaceAllSlots(forTheme: theme.themeId, with: [
+            EPGSlot(themeId: theme.themeId, videoId: "bad_early", startTime: now - 100, endTime: now + 500, curationScore: 0.9),
+            EPGSlot(themeId: theme.themeId, videoId: "future_preserved", startTime: now + 500, endTime: now + 2300, curationScore: 0.8)
+        ])
+
+        let scheduler = EPGScheduler(store: store, segmentProvider: MockSegmentProvider(), prefetchSponsorBlockOnSchedule: false)
+        try await scheduler.ensureRollingSchedule(
+            now: now,
+            preservingActiveVideo: (themeId: theme.themeId, videoId: "future_preserved")
+        )
+
+        let after = try await store.fetchSlots(forTheme: theme.themeId, from: Int.min, to: Int.max)
+        #expect(!after.contains { $0.videoId == "bad_early" })
+        #expect(after.first?.startTime == now)
+    }
+
+    @Test("blockChannelGlobally clears inactive theme future slots without packing a 24h schedule")
+    func blockChannelGloballyClearsInactiveThemeWithoutPacking() async throws {
+        let store = try SQLiteDatabaseStore(inMemory: true)
+        let activeTheme = TestFixtures.theme(id: "t_act", channelNumber: 2, name: "Active")
+        var inactiveTheme = TestFixtures.theme(id: "t_inact", channelNumber: 4, name: "Inactive")
+        inactiveTheme.isActive = false
+        try await store.upsertTheme(activeTheme)
+        try await store.upsertTheme(inactiveTheme)
+
+        let badCh = TestFixtures.channel(id: "UC_BAD", isSubscribed: true)
+        let goodCh = TestFixtures.channel(id: "UC_GOOD", isSubscribed: true)
+        try await store.upsertChannels([badCh, goodCh])
+        for t in [activeTheme, inactiveTheme] {
+            try await store.assignChannel(badCh.channelId, toTheme: t.themeId)
+            try await store.assignChannel(goodCh.channelId, toTheme: t.themeId)
+        }
+
+        let videos = [
+            TestFixtures.video(id: "bad_act", channelId: badCh.channelId, publishedAt: now - 100, rawDurationSec: 1800),
+            TestFixtures.video(id: "bad_inact", channelId: badCh.channelId, publishedAt: now - 150, rawDurationSec: 1800),
+            TestFixtures.video(id: "good_1", channelId: goodCh.channelId, publishedAt: now - 200, rawDurationSec: 1800),
+            TestFixtures.video(id: "good_2", channelId: goodCh.channelId, publishedAt: now - 300, rawDurationSec: 1800)
+        ]
+        try await store.upsertVideos(videos)
+
+        try await store.replaceAllSlots(forTheme: activeTheme.themeId, with: [
+            EPGSlot(themeId: activeTheme.themeId, videoId: "bad_act", startTime: now, endTime: now + 1800, curationScore: 0.9)
+        ])
+        try await store.replaceAllSlots(forTheme: inactiveTheme.themeId, with: [
+            EPGSlot(themeId: inactiveTheme.themeId, videoId: "bad_inact", startTime: now, endTime: now + 1800, curationScore: 0.9)
+        ])
+
+        let scheduler = EPGScheduler(store: store, segmentProvider: MockSegmentProvider(), prefetchSponsorBlockOnSchedule: false)
+        let undo = try await scheduler.blockChannelGlobally(
+            channelId: badCh.channelId,
+            activeThemeId: activeTheme.themeId,
+            currentVideoId: "bad_act",
+            now: now + 60
+        )
+
+        let activeSlots = try await store.fetchSlots(forTheme: activeTheme.themeId, from: Int.min, to: Int.max)
+        let inactiveSlots = try await store.fetchSlots(forTheme: inactiveTheme.themeId, from: Int.min, to: Int.max)
+        #expect(!activeSlots.isEmpty)
+        #expect(activeSlots.allSatisfy { $0.videoId != "bad_act" && $0.videoId != "bad_inact" })
+        // Inactive theme had its affected future slots cleared without packing new 24h slots.
+        #expect(inactiveSlots.isEmpty)
+
+        // Undo still restores both themes cleanly.
+        try await scheduler.undoCurationAction(undo, now: now + 62)
+        let restoredInactive = try await store.fetchSlots(forTheme: inactiveTheme.themeId, from: Int.min, to: Int.max)
+        #expect(restoredInactive.map(\.videoId) == ["bad_inact"])
+    }
 }

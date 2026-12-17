@@ -1311,15 +1311,8 @@ private struct LiveGuideTopDeckView<PlayerSurface: View>: View {
             }
 
             if let nextSlot {
-                let liveNextStartTime: Int = {
-                    if let activeThemeId = guideViewModel.activeThemeId {
-                        let liveRow = guideViewModel.displaySlots(for: activeThemeId, at: guideViewModel.nowUnix)
-                        if let matched = liveRow.first(where: { $0.video.videoId == nextSlot.video.videoId }) {
-                            return matched.slot.startTime
-                        }
-                    }
-                    return nextSlot.slot.startTime
-                }()
+                let liveNextStartTime = guideViewModel.liveNextSlotStartTime(at: guideViewModel.nowUnix)
+                    ?? nextSlot.slot.startTime
                 Button {
                     onSwapSlot(nextSlot)
                 } label: {

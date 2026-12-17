@@ -75,7 +75,9 @@ final class AppContainer {
     var remoteAPIConfig: RemoteAPIConfiguration
     var isRemoteAPIRunning: Bool = false
     var remoteAPIErrorMessage: String?
+    let persistentWebPlayerHost = PersistentWebPlayerHost()
     var macAudioEngineSnapshot: MacAudioEngineSnapshot = MacAudioEngineSnapshot()
+    var isNativeAudioEngineActive: Bool = false
 
     var hasConfiguredOAuthClient: Bool {
         guard let configuredOAuthClientID else { return false }
@@ -85,6 +87,9 @@ final class AppContainer {
     @ObservationIgnored private var keyMonitor: Any?
     @ObservationIgnored private var scrollWheelMonitor: Any?
     @ObservationIgnored private var fullScreenObservers: [NSObjectProtocol] = []
+    @ObservationIgnored private var isNativeFullScreenTransitionInProgress: Bool = false
+    @ObservationIgnored private var isMainWindowVisible: Bool = true
+    @ObservationIgnored private var volumePersistTask: Task<Void, Never>?
     @ObservationIgnored private var lastSentNativeAudioActive: Bool = false
     @ObservationIgnored private var lastAudioEngineVideoId: String?
     @ObservationIgnored private var bootstrapPhase2Task: Task<Void, Never>?
@@ -239,7 +244,7 @@ final class AppContainer {
 
         settingsVM.onDidSaveSettings = { [weak self] in
             guard let self else { return }
-            await self.guideViewModel.loadGuide(ensureSchedule: false)
+            self.guideViewModel.settings = self.settingsViewModel.settings
             self.syncNativeAudioEngineState()
             await self.syncHistorySyncServiceState()
         }
@@ -252,6 +257,9 @@ final class AppContainer {
         }
         macAudioEngine.onWillTeardownActiveTap = { [weak self] in
             guard let self else { return }
+            if self.isNativeAudioEngineActive {
+                self.isNativeAudioEngineActive = false
+            }
             if self.lastSentNativeAudioActive {
                 self.lastSentNativeAudioActive = false
                 self.playerDispatcher.send(.setVolume(self.guideViewModel.playerVolume))
@@ -261,8 +269,15 @@ final class AppContainer {
         }
         macAudioEngine.onSnapshotChanged = { [weak self] snapshot in
             guard let self else { return }
-            self.macAudioEngineSnapshot = snapshot
+            // Only write the high-frequency diagnostic snapshot to `@Observable` while the
+            // Playback & Audio settings diagnostics panel is actually on screen.
+            if self.selectedDestination == .settings && self.settingsViewModel.selectedTab == .playbackAudio {
+                self.macAudioEngineSnapshot = snapshot
+            }
             let active = self.macAudioEngine.isActivelyProcessingAudio
+            if self.isNativeAudioEngineActive != active {
+                self.isNativeAudioEngineActive = active
+            }
             if active != self.lastSentNativeAudioActive {
                 self.lastSentNativeAudioActive = active
                 self.playerDispatcher.send(.setVolume(self.guideViewModel.playerVolume))
@@ -274,6 +289,7 @@ final class AppContainer {
 
     func ensureActiveOnAppear() {
         isShutDown = false
+        isMainWindowVisible = true
         installKeyboardMonitor()
         installScrollWheelMonitor()
         installFullScreenObservers()
@@ -284,6 +300,14 @@ final class AppContainer {
         if didBootstrap && remoteAPIConfig.isEnabled && !isRemoteAPIRunning {
             Task { await startOrReloadRemoteAPIServer() }
         }
+    }
+
+    func handleMainWindowDisappear() {
+        isMainWindowVisible = false
+        preserveLivePlaybackTimestampIfActive()
+        Task { await guideViewModel.persistCurrentPlaybackCheckpoint(force: true) }
+        reconcilePersistentWebPlayerHost()
+        syncNativeAudioEngineState()
     }
 
     func bootstrap() async {
@@ -352,6 +376,11 @@ final class AppContainer {
 
         // Hydrate the cached Live Guide immediately from local SQLite so all channels render on Frame 1.
         await guideViewModel.loadGuide(ensureSchedule: false)
+        guard !Task.isCancelled, !isShutDown else { return }
+        if startupAuthStep == .ready {
+            _ = await guideViewModel.restoreLastPlaybackSessionIfNeeded()
+        }
+        guard !Task.isCancelled, !isShutDown else { return }
         installKeyboardMonitor()
         installScrollWheelMonitor()
         installFullScreenObservers()
@@ -401,7 +430,16 @@ final class AppContainer {
 
     func shutdown() {
         isShutDown = true
+        isMainWindowVisible = false
         didStartBackgroundWorkers = false
+        preserveLivePlaybackTimestampIfActive()
+        let guideVMForSave = self.guideViewModel
+        Task { await guideVMForSave.persistCurrentPlaybackCheckpoint(force: true) }
+        volumePersistTask?.cancel()
+        volumePersistTask = nil
+        UserDefaults.standard.set(guideViewModel.playerVolume, forKey: Self.playerVolumeDefaultsKey)
+        UserDefaults.standard.set(guideViewModel.isPlayerMuted, forKey: Self.playerMutedDefaultsKey)
+        hoverHUDController.cancelAllTimers()
         if let keyMonitor {
             NSEvent.removeMonitor(keyMonitor)
             self.keyMonitor = nil
@@ -414,6 +452,7 @@ final class AppContainer {
             NotificationCenter.default.removeObserver(observer)
         }
         fullScreenObservers.removeAll()
+        persistentWebPlayerHost.teardown()
         macAudioEngine.stop()
         bootstrapPhase2Task?.cancel()
         bootstrapPhase2Task = nil
@@ -1450,14 +1489,31 @@ final class AppContainer {
     private static let playerVolumeDefaultsKey = "com.astundzia.tubeguide.playerVolume"
     private static let playerMutedDefaultsKey = "com.astundzia.tubeguide.isPlayerMuted"
 
+    private func scheduleDebouncedVolumePersistence() {
+        volumePersistTask?.cancel()
+        let vol = guideViewModel.playerVolume
+        let muted = guideViewModel.isPlayerMuted
+        volumePersistTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled else { return }
+            UserDefaults.standard.set(vol, forKey: Self.playerVolumeDefaultsKey)
+            UserDefaults.standard.set(muted, forKey: Self.playerMutedDefaultsKey)
+        }
+    }
+
     func setPlayerVolume(_ volume: Double) {
+        let clamped = volume.isFinite ? min(1.0, max(0.0, volume)) : 1.0
         let wasMuted = guideViewModel.isPlayerMuted
-        guideViewModel.setPlayerVolume(volume)
-        UserDefaults.standard.set(guideViewModel.playerVolume, forKey: Self.playerVolumeDefaultsKey)
-        UserDefaults.standard.set(guideViewModel.isPlayerMuted, forKey: Self.playerMutedDefaultsKey)
+        if abs(guideViewModel.playerVolume - clamped) < 0.0005 && (clamped > 0.001 || wasMuted) {
+            return
+        }
+        guideViewModel.setPlayerVolume(clamped)
+        scheduleDebouncedVolumePersistence()
         macAudioEngine.setVolume(guideViewModel.playerVolume)
         macAudioEngine.setMuted(guideViewModel.isPlayerMuted)
-        playerDispatcher.send(.setVolume(guideViewModel.playerVolume))
+        if !macAudioEngine.isActivelyProcessingAudio {
+            playerDispatcher.send(.setVolume(guideViewModel.playerVolume))
+        }
         if wasMuted != guideViewModel.isPlayerMuted {
             playerDispatcher.send(.setMuted(guideViewModel.isPlayerMuted))
         }
@@ -1465,21 +1521,23 @@ final class AppContainer {
 
     func setPlayerMuted(_ muted: Bool) {
         guideViewModel.setPlayerMuted(muted)
-        UserDefaults.standard.set(guideViewModel.playerVolume, forKey: Self.playerVolumeDefaultsKey)
-        UserDefaults.standard.set(guideViewModel.isPlayerMuted, forKey: Self.playerMutedDefaultsKey)
+        scheduleDebouncedVolumePersistence()
         macAudioEngine.setVolume(guideViewModel.playerVolume)
         macAudioEngine.setMuted(guideViewModel.isPlayerMuted)
-        playerDispatcher.send(.setVolume(guideViewModel.playerVolume))
+        if !macAudioEngine.isActivelyProcessingAudio {
+            playerDispatcher.send(.setVolume(guideViewModel.playerVolume))
+        }
         playerDispatcher.send(.setMuted(guideViewModel.isPlayerMuted))
     }
 
     func togglePlayerMute() {
         guideViewModel.togglePlayerMute()
-        UserDefaults.standard.set(guideViewModel.playerVolume, forKey: Self.playerVolumeDefaultsKey)
-        UserDefaults.standard.set(guideViewModel.isPlayerMuted, forKey: Self.playerMutedDefaultsKey)
+        scheduleDebouncedVolumePersistence()
         macAudioEngine.setVolume(guideViewModel.playerVolume)
         macAudioEngine.setMuted(guideViewModel.isPlayerMuted)
-        playerDispatcher.send(.setVolume(guideViewModel.playerVolume))
+        if !macAudioEngine.isActivelyProcessingAudio {
+            playerDispatcher.send(.setVolume(guideViewModel.playerVolume))
+        }
         playerDispatcher.send(.setMuted(guideViewModel.isPlayerMuted))
     }
 
@@ -1487,10 +1545,14 @@ final class AppContainer {
         guard delta.isFinite, abs(delta) > 0.0001 else { return }
         let base = guideViewModel.isPlayerMuted ? 0.0 : guideViewModel.playerVolume
         let next = min(1.0, max(0.0, base + delta))
-        setPlayerVolume(next)
-        if next <= 0.001 && !guideViewModel.isPlayerMuted {
-            setPlayerMuted(true)
+        if next <= 0.001 {
+            if !guideViewModel.isPlayerMuted || guideViewModel.playerVolume > 0.001 {
+                guideViewModel.setPlayerVolume(0.0)
+                setPlayerMuted(true)
+            }
+            return
         }
+        setPlayerVolume(next)
     }
 
     func toggleCaptions() {
@@ -1599,12 +1661,20 @@ final class AppContainer {
 
     var isPlayerSurfaceMounted: Bool {
         !isShutDown
+            && isMainWindowVisible
             && startupAuthStep == .ready
             && guideViewModel.activeSlot != nil
             && (guideViewModel.isFullScreen || selectedDestination == .liveGuide)
     }
 
+    func reconcilePersistentWebPlayerHost() {
+        if !isPlayerSurfaceMounted {
+            persistentWebPlayerHost.teardown()
+        }
+    }
+
     func syncNativeAudioEngineState() {
+        reconcilePersistentWebPlayerHost()
         let mounted = isPlayerSurfaceMounted
         let currentVideoId = mounted ? guideViewModel.activeSlot?.video.videoId : nil
         if currentVideoId != lastAudioEngineVideoId {
@@ -1621,6 +1691,7 @@ final class AppContainer {
             isVideoPlaying: mounted && guideViewModel.telemetry.isPlaying,
             audioMode: guideViewModel.activeAudioMode,
             speechEnhancementMode: guideViewModel.activeSpeechEnhancementMode,
+            maxNormalizationBoostDb: guideViewModel.settings.maxNormalizationBoostDb,
             volume: guideViewModel.playerVolume,
             isMuted: guideViewModel.isPlayerMuted
         )
@@ -1630,7 +1701,6 @@ final class AppContainer {
         guard isPlayerSurfaceMounted,
               let activeId = guideViewModel.activeSlot?.video.videoId,
               telemetry.videoId.isEmpty || telemetry.videoId == activeId else {
-            await guideViewModel.handleTelemetry(telemetry)
             return
         }
 
@@ -1647,8 +1717,9 @@ final class AppContainer {
 
         var merged = telemetry
         if macAudioEngine.isActivelyProcessingAudio {
-            merged.loudnessGainDb = macAudioEngineSnapshot.gainDb
-            merged.estimatedLUFS = macAudioEngineSnapshot.estimatedLUFS
+            let liveSnap = macAudioEngine.snapshot
+            merged.loudnessGainDb = liveSnap.gainDb
+            merged.estimatedLUFS = liveSnap.estimatedLUFS
         }
         await guideViewModel.handleTelemetry(merged)
     }
@@ -1657,20 +1728,62 @@ final class AppContainer {
 
     private func installFullScreenObservers() {
         guard fullScreenObservers.isEmpty else { return }
-        let exitObserver = NotificationCenter.default.addObserver(
+        let willEnter = NotificationCenter.default.addObserver(
+            forName: NSWindow.willEnterFullScreenNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let windowId = (note.object as AnyObject?).map(ObjectIdentifier.init)
+            MainActor.assumeIsolated {
+                guard let self, let windowId, let primary = self.primaryAppWindow(),
+                      ObjectIdentifier(primary) == windowId else { return }
+                self.isNativeFullScreenTransitionInProgress = true
+            }
+        }
+        let didEnter = NotificationCenter.default.addObserver(
+            forName: NSWindow.didEnterFullScreenNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let windowId = (note.object as AnyObject?).map(ObjectIdentifier.init)
+            MainActor.assumeIsolated {
+                guard let self, let windowId, let primary = self.primaryAppWindow(),
+                      ObjectIdentifier(primary) == windowId else { return }
+                self.isNativeFullScreenTransitionInProgress = false
+                if !self.guideViewModel.isFullScreen {
+                    self.guideViewModel.isFullScreen = true
+                }
+            }
+        }
+        let willExit = NotificationCenter.default.addObserver(
+            forName: NSWindow.willExitFullScreenNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let windowId = (note.object as AnyObject?).map(ObjectIdentifier.init)
+            MainActor.assumeIsolated {
+                guard let self, let windowId, let primary = self.primaryAppWindow(),
+                      ObjectIdentifier(primary) == windowId else { return }
+                self.isNativeFullScreenTransitionInProgress = true
+            }
+        }
+        let didExit = NotificationCenter.default.addObserver(
             forName: NSWindow.didExitFullScreenNotification,
             object: nil,
             queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
+        ) { [weak self] note in
+            let windowId = (note.object as AnyObject?).map(ObjectIdentifier.init)
+            MainActor.assumeIsolated {
+                guard let self, let windowId, let primary = self.primaryAppWindow(),
+                      ObjectIdentifier(primary) == windowId else { return }
+                self.isNativeFullScreenTransitionInProgress = false
                 if self.guideViewModel.isFullScreen {
                     self.preserveLivePlaybackTimestampIfActive()
                     self.guideViewModel.isFullScreen = false
                 }
             }
         }
-        fullScreenObservers.append(exitObserver)
+        fullScreenObservers = [willEnter, didEnter, willExit, didExit]
     }
 
     private func primaryAppWindow() -> NSWindow? {
@@ -1680,9 +1793,9 @@ final class AppContainer {
     }
 
     func setFullScreen(_ enabled: Bool) {
+        guard guideViewModel.isFullScreen != enabled else { return }
         preserveLivePlaybackTimestampIfActive()
         guideViewModel.isFullScreen = enabled
-        syncNativeWindowFullScreen(to: enabled)
     }
 
     func toggleFullScreen() {
@@ -1690,12 +1803,14 @@ final class AppContainer {
     }
 
     func syncNativeWindowFullScreen(to enabled: Bool) {
+        guard !isNativeFullScreenTransitionInProgress else { return }
         guard let window = primaryAppWindow() else { return }
         if !window.collectionBehavior.contains(.fullScreenPrimary) {
             window.collectionBehavior.insert(.fullScreenPrimary)
         }
         let isCurrentlyFullScreen = window.styleMask.contains(.fullScreen)
         if isCurrentlyFullScreen != enabled {
+            isNativeFullScreenTransitionInProgress = true
             window.toggleFullScreen(nil)
         }
     }
@@ -1708,7 +1823,9 @@ final class AppContainer {
             hasUndoableSponsorSkip = true
             Task {
                 await guideViewModel.recordSponsorSkip(event)
-                await sponsorBlockStatsViewModel.load()
+                if selectedDestination == .sponsorBlockStats {
+                    await sponsorBlockStatsViewModel.load()
+                }
             }
         case .promptSkip(let segment):
             guideViewModel.pendingSponsorPrompt = segment
@@ -2008,7 +2125,7 @@ final class AppContainer {
     }
 
     private func reloadWatchHistoryIfActive() async {
-        if selectedDestination == .watchHistory || !watchHistoryViewModel.items.isEmpty {
+        if selectedDestination == .watchHistory {
             await watchHistoryViewModel.load()
         }
     }
@@ -2178,11 +2295,10 @@ final class AppContainer {
     func preserveLivePlaybackTimestampIfActive() {
         guard let activeSlot = guideViewModel.activeSlot else { return }
         let videoId = activeSlot.video.videoId
-        let telemetry = guideViewModel.telemetry
-        if telemetry.videoId == videoId,
-           telemetry.currentTimeSec.isFinite,
-           telemetry.currentTimeSec > 0 {
-            guideViewModel.requestedStartSeconds = telemetry.currentTimeSec
+        let liveTime = guideViewModel.livePlaybackTimeSec
+        if liveTime.isFinite && liveTime > 0 {
+            guideViewModel.requestedStartSeconds = liveTime
+            guideViewModel.startedProgressByVideoId[videoId] = liveTime
         }
     }
 }

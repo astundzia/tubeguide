@@ -66,6 +66,13 @@ public enum QRCodeGenerator: Sendable {
     // MARK: - CoreImage Crisp Monochrome Rendering
 
     #if canImport(CoreImage)
+    private static let sharedCIContext = CIContext(
+        options: [
+            .workingColorSpace: NSNull(),
+            .cacheIntermediates: false
+        ]
+    )
+
     /// Generates a crisp monochrome `CGImage` for `string` using nearest-neighbor upscaling
     /// (`interpolationQuality = .none`) and a white quiet zone with zero blur.
     ///
@@ -98,8 +105,7 @@ public enum QRCodeGenerator: Sendable {
         }
 
         let graySpace = CGColorSpaceCreateDeviceGray()
-        let ciContext = CIContext(options: [.workingColorSpace: NSNull()])
-        guard let rawCGImage = ciContext.createCGImage(
+        guard let rawCGImage = sharedCIContext.createCGImage(
             outputImage,
             from: extent,
             format: .L8,
@@ -112,7 +118,7 @@ public enum QRCodeGenerator: Sendable {
         let rawHeight = rawCGImage.height
         let clampedScale = min(64.0, max(1.0, Double(scale)))
         let pixelScale = max(1, Int(clampedScale.rounded(.toNearestOrAwayFromZero)))
-        let paddingModules = max(0, quietZoneModules)
+        let paddingModules = min(64, max(0, quietZoneModules))
 
         let outputWidth = (rawWidth + (2 * paddingModules)) * pixelScale
         let outputHeight = (rawHeight + (2 * paddingModules)) * pixelScale

@@ -10,7 +10,8 @@ A macOS app that turns your YouTube subscriptions into an old-school cable TV gu
 
 **TV Guide & Video Player**
 - **Numbered themed channels** (`CH 02`, `CH 04`, `CH 06`, etc.) with a 24-hour scrolling Electronic Program Guide (EPG).
-- **Split-Deck and native macOS Full Screen:** Watch in the top-left 16:9 player with the live video description, next-up preview, and SponsorBlock log beside it, or hit `F` to go into real macOS Full Screen with a slide-up Mini-Guide (`G`), channel-surf banner, and `0-9` channel number tuning.
+- **Split-Deck and native macOS Full Screen:** Watch in the top-left 16:9 player with the live video description, next-up preview, and SponsorBlock log beside it, or hit `F` to go into real macOS Full Screen without reloading or resetting the video position. Includes a slide-up Mini-Guide (`G`), channel-surf banner, and `0-9` channel number tuning.
+- **Mid-video resume & end-screen skip:** Close the app mid-video and reopening puts the TV Guide right back on that channel and timestamp (even if SponsorBlock has a `0:00` intro segment). Optional settings let you resume partially watched videos you started earlier (even months ago) and skip the last few seconds before YouTube's "Recommended for you" end-screen while still marking the video 100% watched. Also automatically recovers if video frames freeze after buffering while audio keeps going.
 - **Untuned channels stay paused:** Any channel you aren't tuned into stays frozen at `0:00` so videos never get marked watched behind your back. If you start a video and switch away, the timeline shows how much time is actually left on it.
 - **On-video controls:** Volume slider and mute (`M`), closed captions toggle (`C`), **Thumbs Up / Thumbs Down** rating buttons, **Subscribe / Unsubscribe** button right on the player, live-edge jump for livestreams, and AirPlay 2 output selection.
 - **Quick curation from the player or timeline:**
@@ -21,7 +22,7 @@ A macOS app that turns your YouTube subscriptions into an old-school cable TV gu
   - Hide a creator from a single theme or block a channel globally (with a confirmation dialog and a 6-second Undo banner). Blocking a channel immediately clears every upcoming video from that channel off your timelines.
 
 **Real-Time Volume Normalization & AI Speech Restoration**
-- **Broadcast volume leveling:** YouTube turns loud videos down, but it won't turn quiet videos up. TubeGuide taps its own macOS audio output through CoreAudio and runs a 3-stage leveling chain: YouTube's content loudness metadata for initial pre-gain, a rolling 400 ms / 3,000 ms RMS follower (`-50 dBFS` noise gate so silence doesn't boost hiss, `1.5 dB/s` slew rate, `+12 dB` boost cap), and a leveling compressor plus `-1.0 dB` peak limiter. Pick between `Standard Broadcast (-16 LUFS)`, `Late Night Boost (-14 LUFS)`, `Attenuate Only` (good for music channels), or `Off`, with per-channel overrides (`Shift+A` to cycle).
+- **Broadcast volume leveling:** YouTube turns loud videos down, but it won't turn quiet videos up. TubeGuide taps its own macOS audio output through CoreAudio and runs a 3-stage leveling chain: YouTube's content loudness metadata for initial pre-gain, a BS.1770 stereo-summed rolling RMS follower (`-50 dBFS` noise gate so silence doesn't boost hiss, configurable max boost cap defaulting to `+6 dB` so vocals stay clean without over-amplifying), and a gentle post-AGC leveling compressor plus `-1.0 dB` peak limiter. Pick between `Standard Broadcast (-16 LUFS)`, `Late Night Boost (-14 LUFS)`, `Attenuate Only` (good for music channels), or `Off`, with per-channel overrides (`Shift+A` to cycle).
 - **AI noise reduction and dialogue clarity (`Shift+V`):** Built because I watch a lot of police interrogation videos where the room mic is terrible. On macOS 14.2+, TubeGuide runs Apple's on-device neural `AUSoundIsolation` model alongside a 5-band speech restoration EQ (cuts HVAC rumble, boxy room resonance, and preamp hiss while boosting vocal clarity and consonant intelligibility) and speech dynamics leveling. Pick `Voice Clean` for general background noise or `Dialogue Clarity` for distant/whispered room mics.
 - *Note:* macOS will ask once for **System Audio Recording Only** permission so CoreAudio can process TubeGuide's own WebKit audio stream. If you decline, playback and the volume slider still work normally using native browser audio.
 
@@ -33,7 +34,7 @@ A macOS app that turns your YouTube subscriptions into an old-school cable TV gu
 **Watch History & Smart Scheduling**
 - Tracks what you finish locally, pulls your recent YouTube watch history in the background from `/feed/history` so videos you already watched on your phone don't show up again, and supports one-time Google Takeout `watch-history.json` imports.
 - **Record Watch History / Don't Record Watch History toggle:** Click **Record History** in the top bar (or in the player `•••` menu, Watch History tab, Settings, or REST API) to switch to **History Paused** whenever you leave TubeGuide running in the background and walk away. Videos played while paused won't get marked watched locally and won't be pulled back in as watched by YouTube's `/feed/history` sync later.
-- Can scan your watch history to suggest starter themes and channel groupings automatically.
+- Can scan your watch history to suggest starter themes and channel groupings automatically, and schedules channels so the same YouTube creator never plays two videos back-to-back.
 - Local SQLite cache + zero-quota Atom RSS polling keep YouTube API usage very low (more detail below).
 
 **Private iCloud Sync**
@@ -94,7 +95,7 @@ For full JSON request bodies, responses, and copy-paste `curl` commands for ever
 
 ### Setup
 
-1. Open **Settings -> General -> Remote Control REST API**.
+1. Open **Settings -> General -> Remote Control REST API** (you can toggle the local REST API server on or off anytime here).
 2. The server runs on `127.0.0.1:17842` by default. Copy your auto-generated Bearer token (stored locally with `0600` permissions, never synced to iCloud). You can rotate it anytime with **Regenerate**.
 3. If Companion is running on another machine on your home network, flip on **Allow Local Network (LAN) access (`0.0.0.0`)** and connect to `http://<your-mac-ip>:17842`.
 
@@ -229,8 +230,8 @@ cd tubeguide
 ./Scripts/test.sh
 
 # Build TubeGuide.app and a local DMG
-./Scripts/Release/build_app_bundle.sh --version 1.0.4
-./Scripts/Release/package_dmg.sh --version 1.0.4 --skip-notarize
+./Scripts/Release/build_app_bundle.sh --version 1.0.5
+./Scripts/Release/package_dmg.sh --version 1.0.5 --skip-notarize
 open dist/TubeGuide.app
 ```
 

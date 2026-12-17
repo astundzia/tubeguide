@@ -71,6 +71,61 @@ struct DeterministicPRNGAndScorerTests {
         }
     }
 
+    @Test("Precomputed slot/jitter prefix hashes are bit-for-bit identical to full seed and jitter calculations")
+    func prefixHashHelpersMatchFullSeedAndJitterBitForBit() {
+        let slotIndices = [0, 1, 2, 10, 42, 9_999, -1, -42, Int.max, Int.min]
+        let videoIds = ["", "dQw4w9WgXcQ", "vid_001", "unicode-🎬-id"]
+
+        for slotIndex in slotIndices {
+            let slotPrefix = DeterministicPRNG.slotSeedPrefix(
+                utcDateString: "2026-12-17",
+                themeId: "theme-tech",
+                slotIndex: slotIndex
+            )
+            let fullNoDisc = DeterministicPRNG.seed(
+                utcDateString: "2026-12-17",
+                themeId: "theme-tech",
+                slotIndex: slotIndex
+            )
+            #expect(slotPrefix == fullNoDisc)
+            #expect(DeterministicPRNG.seed(fromSlotPrefix: slotPrefix) == fullNoDisc)
+
+            let jitterPrefixA = DeterministicPRNG.jitterSeedPrefix(fromSlotPrefix: slotPrefix)
+            let jitterPrefixB = DeterministicPRNG.jitterSeedPrefix(
+                utcDateString: "2026-12-17",
+                themeId: "theme-tech",
+                slotIndex: slotIndex
+            )
+            #expect(jitterPrefixA == jitterPrefixB)
+
+            for videoId in videoIds {
+                let fullWithDisc = DeterministicPRNG.seed(
+                    utcDateString: "2026-12-17",
+                    themeId: "theme-tech",
+                    slotIndex: slotIndex,
+                    discriminator: videoId
+                )
+                let prefixWithDisc = DeterministicPRNG.seed(
+                    fromSlotPrefix: slotPrefix,
+                    discriminator: videoId
+                )
+                #expect(prefixWithDisc == fullWithDisc)
+
+                let fullJitter = DeterministicPRNG.jitter(
+                    utcDateString: "2026-12-17",
+                    themeId: "theme-tech",
+                    slotIndex: slotIndex,
+                    videoId: videoId
+                )
+                let prefixJitter = DeterministicPRNG.jitter(
+                    fromJitterPrefix: jitterPrefixA,
+                    videoId: videoId
+                )
+                #expect(prefixJitter.bitPattern == fullJitter.bitPattern)
+            }
+        }
+    }
+
     // MARK: - Percentile Rank
 
     @Test("percentileRank handles distinct, tied, singleton, empty, and external values accurately")

@@ -243,6 +243,95 @@ struct RemoteAPITests {
         }
     }
 
+    @Test("HTTP parser prevents Int.max Content-Length overflow crash and rejects smuggling headers and bad request lines")
+    func httpParserRejectsOverflowSmugglingAndDuplicateHeaders() throws {
+        // 1. Content-Length: Int.max (9223372036854775807) -> 413 without integer overflow trap
+        let overflowReq = "POST /api/v1/player/pause HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 9223372036854775807\r\n\r\n"
+        let overflowResult = RemoteHTTPParser.parse(Data(overflowReq.utf8))
+        if case .invalid(let status, _) = overflowResult {
+            #expect(status == 413)
+        } else {
+            Issue.record("Expected 413 for Int.max Content-Length, got \(overflowResult)")
+        }
+
+        // 2. Duplicate Content-Length -> 400
+        let dupCLReq = "POST /api/v1/player/pause HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\ncontent-length: 2\r\n\r\n{}"
+        let dupCLResult = RemoteHTTPParser.parse(Data(dupCLReq.utf8))
+        if case .invalid(let status, _) = dupCLResult {
+            #expect(status == 400)
+        } else {
+            Issue.record("Expected 400 for duplicate Content-Length, got \(dupCLResult)")
+        }
+
+        // 3. Duplicate Host -> 400
+        let dupHostReq = "GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: evil.example\r\n\r\n"
+        if case .invalid(let status, _) = RemoteHTTPParser.parse(Data(dupHostReq.utf8)) {
+            #expect(status == 400)
+        } else {
+            Issue.record("Expected 400 for duplicate Host")
+        }
+
+        // 4. Duplicate Authorization -> 400
+        let dupAuthReq = "GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer a\r\nauthorization: Bearer b\r\n\r\n"
+        if case .invalid(let status, _) = RemoteHTTPParser.parse(Data(dupAuthReq.utf8)) {
+            #expect(status == 400)
+        } else {
+            Issue.record("Expected 400 for duplicate Authorization")
+        }
+
+        // 5. Transfer-Encoding -> 501
+        let teReq = "POST /api/v1/player/pause HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        if case .invalid(let status, _) = RemoteHTTPParser.parse(Data(teReq.utf8)) {
+            #expect(status == 501)
+        } else {
+            Issue.record("Expected 501 for Transfer-Encoding")
+        }
+
+        // 6. Request line must have 3 parts with HTTP/1.0 or HTTP/1.1
+        let missingVersionReq = "GET /api/v1/status\r\nHost: 127.0.0.1\r\n\r\n"
+        if case .invalid(let status, _) = RemoteHTTPParser.parse(Data(missingVersionReq.utf8)) {
+            #expect(status == 400)
+        } else {
+            Issue.record("Expected 400 for 2-part request line")
+        }
+
+        let badVersionReq = "GET /api/v1/status HTTP/2.0\r\nHost: 127.0.0.1\r\n\r\n"
+        if case .invalid(let status, _) = RemoteHTTPParser.parse(Data(badVersionReq.utf8)) {
+            #expect(status == 400)
+        } else {
+            Issue.record("Expected 400 for unsupported HTTP version")
+        }
+
+        // 7. RemoteHTTPRequest.init does not trap on mixed-case duplicate header keys
+        let reqWithMixedCase = RemoteHTTPRequest(
+            method: "GET",
+            path: "/api/v1/status",
+            headers: ["Authorization": "Bearer first", "authorization": "Bearer second"]
+        )
+        #expect(reqWithMixedCase.headers.count == 1)
+        #expect(reqWithMixedCase.headers["authorization"] != nil)
+    }
+
+    @Test("Configuration store excludes file from backup and rejects oversized config files on load")
+    func configStoreBackupExclusionAndSizeCap() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tubeguide-remote-api-cap-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fileURL = dir.appendingPathComponent("remote-api-config.json")
+        let store = RemoteAPIConfigurationStore(fileURL: fileURL)
+        let saved = RemoteAPIConfiguration()
+        try store.save(saved)
+
+        let values = try fileURL.resourceValues(forKeys: [.isExcludedFromBackupKey])
+        #expect(values.isExcludedFromBackup == true)
+
+        // Overwrite with an oversized file exceeding maxConfigFileBytes -> load() must safely return nil.
+        let oversized = Data(repeating: 0x20, count: RemoteAPIConfigurationStore.maxConfigFileBytes + 1024)
+        try oversized.write(to: fileURL)
+        #expect(store.load() == nil)
+    }
+
     @Test("REST router authenticates and dispatches skip, block, channel, pause, mute, volume, and status")
     func routerDispatchesAllControlEndpoints() async throws {
         let token = "test_bearer_token_999"

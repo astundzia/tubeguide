@@ -58,7 +58,7 @@ public struct UndoToastBanner: View {
                     remainingSeconds: HoverHUDController.undoRemainingSeconds(action: action, now: fixedNowUnix)
                 )
             } else {
-                TimelineView(.periodic(from: .now, by: 0.1)) { context in
+                TimelineView(.periodic(from: .now, by: 0.5)) { context in
                     let nowSec = context.date.timeIntervalSince1970
                     toastCard(
                         progress: HoverHUDController.undoRemainingProgress(action: action, nowSeconds: nowSec),
@@ -66,9 +66,15 @@ public struct UndoToastBanner: View {
                     )
                 }
                 .task(id: action.id) {
-                    let remainingSec = Double(action.expiresAt) - Date().timeIntervalSince1970
-                    if remainingSec > 0 {
-                        let ns = UInt64((remainingSec * 1_000_000_000.0).rounded())
+                    // Pad +100ms past `expiresAt` and re-check wall clock so monotonic-vs-wall rounding
+                    // can never leave a permanent zombie toast stuck at "0s".
+                    while !Task.isCancelled {
+                        let remainingSec = Double(action.expiresAt) - Date().timeIntervalSince1970
+                        if remainingSec <= -0.05 {
+                            break
+                        }
+                        let sleepSec = max(0.08, remainingSec + 0.10)
+                        let ns = UInt64((sleepSec * 1_000_000_000.0).rounded())
                         try? await Task.sleep(nanoseconds: ns)
                     }
                     guard !Task.isCancelled else { return }

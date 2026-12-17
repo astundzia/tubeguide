@@ -467,22 +467,24 @@ private final class OffscreenHistoryWebViewSession: NSObject, WKNavigationDelega
         // Primary path: fetch up to `maxScrollPages` InnerTube `/youtubei/v1/browse` continuation
         // pages directly inside the authenticated `/feed/history` WebKit session so we capture
         // 1,000+ recent watched videos with exact resume percentages even offscreen.
-        if let paginatedJSON = try? await callAsyncJavaScriptString(
-            Self.fetchContinuationHistoryScriptBody,
-            arguments: ["maxPages": maxScrollPages]
-        ), !paginatedJSON.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let fetchedExtraPages: Bool = {
-                guard let data = paginatedJSON.data(using: .utf8),
-                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let count = obj["continuationPageCount"] as? Int
-                else {
-                    return false
+        do {
+            if let paginatedJSON = try await callAsyncJavaScriptString(
+                Self.fetchContinuationHistoryScriptBody,
+                arguments: ["maxPages": maxScrollPages]
+            ), !paginatedJSON.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                // Avoid decoding multi-MB JSON synchronously on @MainActor just to check continuationPageCount.
+                let hasExtraPages = paginatedJSON.contains("\"continuationPageCount\":")
+                    && !paginatedJSON.contains("\"continuationPageCount\":0")
+                if hasExtraPages || maxScrollPages == 0 {
+                    return paginatedJSON
                 }
-                return count > 0
-            }()
-            if fetchedExtraPages || maxScrollPages == 0 {
-                return paginatedJSON
             }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let domainError as DomainError {
+            throw domainError
+        } catch {
+            // Fall through to DOM scroll fallback when InnerTube pagination is unavailable.
         }
 
         // Fallback path: scroll the DOM in case InnerTube continuation headers changed.
@@ -566,13 +568,16 @@ private final class OffscreenHistoryWebViewSession: NSObject, WKNavigationDelega
         cleanup()
     }
 
+    private var isCleanedUp: Bool = false
+
     private func cleanup() {
+        guard !isCleanedUp else { return }
+        isCleanedUp = true
         timeoutTask?.cancel()
         timeoutTask = nil
         webView.stopLoading()
         webView.navigationDelegate = nil
         webView.configuration.userContentController.removeAllUserScripts()
-        webView.loadHTMLString("", baseURL: nil)
     }
 
     private func waitForNavigation(to url: URL) async throws {

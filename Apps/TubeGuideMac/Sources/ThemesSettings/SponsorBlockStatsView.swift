@@ -159,15 +159,18 @@ public final class SponsorBlockStatsViewModel {
 
         do {
             let stats = try await store.fetchSponsorStats()
-            summary = SponsorBlockStatsAggregator.summarize(stats)
+            let nextSummary = SponsorBlockStatsAggregator.summarize(stats, recentLimit: 50)
 
-            let uniqueVideoIds = Array(Set(stats.map(\.videoId)))
+            let uniqueVideoIds = Array(Set(nextSummary.recentStats.map(\.videoId)))
+            let nextTitles: [String: String]
             if !uniqueVideoIds.isEmpty {
                 let videos = try await store.fetchVideos(ids: uniqueVideoIds)
-                videoTitles = Dictionary(uniqueKeysWithValues: videos.map { ($0.videoId, $0.title) })
+                nextTitles = Dictionary(uniqueKeysWithValues: videos.map { ($0.videoId, $0.title) })
             } else {
-                videoTitles = [:]
+                nextTitles = [:]
             }
+            summary = nextSummary
+            videoTitles = nextTitles
         } catch {
             errorMessage = error.localizedDescription
         }

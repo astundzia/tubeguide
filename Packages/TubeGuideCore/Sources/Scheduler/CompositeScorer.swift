@@ -201,14 +201,9 @@ public struct CompositeScorer: Sendable {
         themeLogViews.reserveCapacity(candidates.count)
         var themeEngagements: [Double] = []
         themeEngagements.reserveCapacity(candidates.count)
+        var channelRelViewsPerCandidate: [Double] = []
+        channelRelViewsPerCandidate.reserveCapacity(candidates.count)
         var channelRelViewsRaw: [String: [Double]] = [:]
-
-        var perVideoLogViews: [String: Double] = [:]
-        perVideoLogViews.reserveCapacity(candidates.count)
-        var perVideoChannelRelViews: [String: Double] = [:]
-        perVideoChannelRelViews.reserveCapacity(candidates.count)
-        var perVideoEngagement: [String: Double] = [:]
-        perVideoEngagement.reserveCapacity(candidates.count)
 
         for video in candidates {
             let logViews = Self.logViewsMetric(viewCount: video.viewCount)
@@ -224,11 +219,8 @@ public struct CompositeScorer: Sendable {
 
             themeLogViews.append(logViews)
             themeEngagements.append(engagement)
+            channelRelViewsPerCandidate.append(channelRelViews)
             channelRelViewsRaw[video.channelId, default: []].append(channelRelViews)
-
-            perVideoLogViews[video.videoId] = logViews
-            perVideoChannelRelViews[video.videoId] = channelRelViews
-            perVideoEngagement[video.videoId] = engagement
         }
 
         let sortedThemeLogViews = themeLogViews.sorted()
@@ -239,10 +231,10 @@ public struct CompositeScorer: Sendable {
         var componentsById: [String: VideoScoreComponents] = [:]
         componentsById.reserveCapacity(candidates.count)
 
-        for video in candidates {
-            let logViews = perVideoLogViews[video.videoId] ?? 0.0
-            let channelRel = perVideoChannelRelViews[video.videoId] ?? 0.0
-            let engMetric = perVideoEngagement[video.videoId] ?? 0.0
+        for (index, video) in candidates.enumerated() {
+            let logViews = themeLogViews[index]
+            let channelRel = channelRelViewsPerCandidate[index]
+            let engMetric = themeEngagements[index]
 
             let pctTheme = Self.percentileRank(of: logViews, inSorted: sortedThemeLogViews)
             let pctChannel = Self.percentileRank(
@@ -314,15 +306,18 @@ public struct CompositeScorer: Sendable {
         themeId: String,
         slotIndex: Int
     ) -> [ScoredCandidate] {
+        let jitterPrefix = DeterministicPRNG.jitterSeedPrefix(
+            utcDateString: utcDateString,
+            themeId: themeId,
+            slotIndex: slotIndex
+        )
         var scored: [ScoredCandidate] = []
         scored.reserveCapacity(candidates.count)
 
         for video in candidates {
             guard let components = baseComponents[video.videoId] else { continue }
             let jitter = DeterministicPRNG.jitter(
-                utcDateString: utcDateString,
-                themeId: themeId,
-                slotIndex: slotIndex,
+                fromJitterPrefix: jitterPrefix,
                 videoId: video.videoId
             )
             scored.append(

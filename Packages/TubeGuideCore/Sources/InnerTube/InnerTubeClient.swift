@@ -18,9 +18,13 @@ public actor InnerTubeClient: StreamResolving {
     public static let resourceTimeoutInterval: TimeInterval = 30
 
     public static let defaultURLSession: URLSession = {
-        let config = URLSessionConfiguration.default
+        let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = requestTimeoutInterval
         config.timeoutIntervalForResource = resourceTimeoutInterval
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
         return URLSession(configuration: config)
     }()
 
@@ -235,13 +239,39 @@ public actor InnerTubeClient: StreamResolving {
             contentCheckOk: true
         )
 
-        let data = try await performAuthorizedPOST(
+        let operation = "player(\(profile.profileId.rawValue))"
+        let (data, statusCode) = try await performAuthorizedPOSTRaw(
             url: playerEndpoint,
             body: payload,
             profile: profile,
             accessToken: accessToken,
-            operation: "player(\(profile.profileId.rawValue))"
+            operation: operation
         )
+
+        switch statusCode {
+        case 200...299:
+            break
+        case 401:
+            throw StreamAttemptFailure(
+                domainError: .authenticationFailed("InnerTube \(operation) returned HTTP 401 (Unauthorized)."),
+                shouldRetryWithFallback: false
+            )
+        case 429:
+            throw StreamAttemptFailure(
+                domainError: .networkError("InnerTube \(operation) returned HTTP 429 (Rate Limited)."),
+                shouldRetryWithFallback: false
+            )
+        case 400, 403, 500...599:
+            throw StreamAttemptFailure(
+                domainError: .networkError("InnerTube \(operation) returned HTTP \(statusCode)."),
+                shouldRetryWithFallback: true
+            )
+        default:
+            throw StreamAttemptFailure(
+                domainError: .networkError("InnerTube \(operation) returned HTTP \(statusCode)."),
+                shouldRetryWithFallback: false
+            )
+        }
 
         let response: InnerTubePlayerResponse
         do {
@@ -339,6 +369,33 @@ public actor InnerTubeClient: StreamResolving {
         accessToken: String,
         operation: String
     ) async throws -> Data {
+        let (data, statusCode) = try await performAuthorizedPOSTRaw(
+            url: url,
+            body: body,
+            profile: profile,
+            accessToken: accessToken,
+            operation: operation
+        )
+
+        switch statusCode {
+        case 200...299:
+            return data
+        case 401:
+            throw DomainError.authenticationFailed("InnerTube \(operation) returned HTTP 401 (Unauthorized).")
+        case 429:
+            throw DomainError.networkError("InnerTube \(operation) returned HTTP 429 (Rate Limited).")
+        default:
+            throw DomainError.networkError("InnerTube \(operation) returned HTTP \(statusCode).")
+        }
+    }
+
+    private func performAuthorizedPOSTRaw<Body: Encodable & Sendable>(
+        url: URL,
+        body: Body,
+        profile: InnerTubeClientProfile,
+        accessToken: String,
+        operation: String
+    ) async throws -> (data: Data, statusCode: Int) {
         let encodedBody: Data
         do {
             encodedBody = try encoder.encode(body)
@@ -374,16 +431,7 @@ public actor InnerTubeClient: StreamResolving {
             throw DomainError.networkError("InnerTube \(operation) returned a non-HTTP response.")
         }
 
-        switch httpResponse.statusCode {
-        case 200...299:
-            return data
-        case 401:
-            throw DomainError.authenticationFailed("InnerTube \(operation) returned HTTP 401 (Unauthorized).")
-        case 429:
-            throw DomainError.networkError("InnerTube \(operation) returned HTTP 429 (Rate Limited).")
-        default:
-            throw DomainError.networkError("InnerTube \(operation) returned HTTP \(httpResponse.statusCode).")
-        }
+        return (data, httpResponse.statusCode)
     }
 
     private static func mapPlayabilityError(
@@ -530,8 +578,11 @@ private struct InnerTubeFlexibleInt: Decodable, Sendable {
                   let parsed = Int(stringValue.trimmingCharacters(in: .whitespacesAndNewlines))
         {
             self.value = parsed
-        } else if let doubleValue = try? container.decode(Double.self), doubleValue.isFinite {
-            self.value = Int(doubleValue)
+        } else if let doubleValue = try? container.decode(Double.self),
+                  doubleValue.isFinite,
+                  let exactInt = Int(exactly: doubleValue.rounded(.towardZero))
+        {
+            self.value = exactInt
         } else {
             self.value = nil
         }

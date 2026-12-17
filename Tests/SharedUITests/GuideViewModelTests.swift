@@ -626,4 +626,70 @@ struct GuideViewModelTests {
         await vm.loadGuide(ensureSchedule: false)
         #expect(vm.startedProgressByVideoId.count <= 500)
     }
+
+    @Test("Mid-video restart restore, partial-progress resume option, and end-screen early skip mark watched & advance")
+    func midVideoRestorePartialResumeAndEndScreenSkip() async throws {
+        let env = try await SeededGuideEnvironment.make()
+        let vm1 = GuideViewModel(store: env.store, scheduler: env.scheduler, clock: env.clock, autoTuneOnLoad: false)
+        await vm1.loadGuide()
+        await vm1.selectTheme("theme-tech")
+
+        let firstSlot = try #require(vm1.activeSlot)
+        let secondSlot = try #require(vm1.nextSlot)
+        let durationSec = Double(max(600, firstSlot.video.rawDurationSec))
+
+        // Simulate watching 240s into the video, then closing the app mid-video.
+        await vm1.handleTelemetry(PlayerTelemetry(
+            videoId: firstSlot.video.videoId,
+            currentTimeSec: 240,
+            durationSec: durationSec,
+            isPlaying: true
+        ))
+        await vm1.persistCurrentPlaybackCheckpoint(force: true)
+
+        // Fresh GuideViewModel (simulating app relaunch): restores exact channel, video at head, and 240s position!
+        let vm2 = GuideViewModel(store: env.store, scheduler: env.scheduler, clock: env.clock, autoTuneOnLoad: false)
+        await vm2.loadGuide(ensureSchedule: false)
+        let didRestore = await vm2.restoreLastPlaybackSessionIfNeeded()
+        #expect(didRestore == true)
+        #expect(vm2.activeThemeId == "theme-tech")
+        #expect(vm2.activeSlot?.video.videoId == firstSlot.video.videoId)
+        #expect(abs(vm2.requestedStartSeconds - 240) < 2.0)
+
+        // Simulate reaching end-screen lead window (`duration - 4s` with default 5s lead):
+        // must mark video 100% watched in SQLite and immediately advance to `secondSlot`.
+        await vm2.handleTelemetry(PlayerTelemetry(
+            videoId: firstSlot.video.videoId,
+            currentTimeSec: durationSec - 4.0,
+            durationSec: durationSec,
+            isPlaying: true
+        ))
+        #expect(vm2.activeSlot?.video.videoId == secondSlot.video.videoId)
+        let watchedEntry = try await env.store.fetchWatchHistory(videoId: firstSlot.video.videoId)
+        #expect(watchedEntry?.percentWatched == 100)
+
+        // Test partial-progress resume option toggled ON vs OFF on a video started earlier (e.g. months ago).
+        try await env.store.upsertWatchHistory(WatchHistoryEntry(
+            videoId: secondSlot.video.videoId,
+            watchedAt: env.clock.nowUnix - 86_400 * 90,
+            progressSec: 185,
+            percentWatched: 30,
+            allowReplay: false,
+            source: .local
+        ))
+        var settings = try await env.store.fetchCurationSettings()
+        settings.resumePartiallyWatchedVideos = false
+        try await env.store.saveCurationSettings(settings, updatedAt: env.clock.nowUnix)
+        let vmDisabled = GuideViewModel(store: env.store, scheduler: env.scheduler, clock: env.clock, autoTuneOnLoad: false)
+        await vmDisabled.loadGuide(ensureSchedule: false)
+        await vmDisabled.selectSlot(secondSlot, startFromBeginning: false)
+        #expect(vmDisabled.requestedStartSeconds == 0)
+
+        settings.resumePartiallyWatchedVideos = true
+        try await env.store.saveCurationSettings(settings, updatedAt: env.clock.nowUnix + 1)
+        let vmEnabled = GuideViewModel(store: env.store, scheduler: env.scheduler, clock: env.clock, autoTuneOnLoad: false)
+        await vmEnabled.loadGuide(ensureSchedule: false)
+        await vmEnabled.selectSlot(secondSlot, startFromBeginning: false)
+        #expect(abs(vmEnabled.requestedStartSeconds - 185) < 1.0)
+    }
 }

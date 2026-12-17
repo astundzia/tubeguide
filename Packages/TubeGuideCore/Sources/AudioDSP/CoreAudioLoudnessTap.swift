@@ -367,7 +367,7 @@ public final class AudioNormalizationTapContext: @unchecked Sendable {
     }
 
     fileprivate func currentRenderFormat() -> (sampleRate: Double, isSupportedFloat32: Bool) {
-        formatLock.withLockIfAvailable { ($0.sampleRate, $0.isSupportedFloat32) } ?? (Self.defaultSampleRate, true)
+        formatLock.withLockIfAvailable { ($0.sampleRate, $0.isSupportedFloat32) } ?? (Self.defaultSampleRate, false)
     }
 
     /// Processes a CoreAudio `AudioBufferList` in-place with zero heap allocations.
@@ -775,9 +775,13 @@ public enum CoreAudioLoudnessTapFactory {
                 }
             )
 
-            return MTAudioProcessingTapCreate(
-                kCFAllocatorDefault, &callbacks, kMTAudioProcessingTapCreationFlag_PreEffects, &tapOut
+            let (createStatus, createdTap) = invokeMTAudioProcessingTapCreate(
+                MTAudioProcessingTapCreate,
+                callbacks: &callbacks,
+                flags: kMTAudioProcessingTapCreationFlag_PreEffects
             )
+            tapOut = createdTap
+            return createStatus
         }
 
         guard status == noErr, let tap = tapOut else {
@@ -785,4 +789,34 @@ public enum CoreAudioLoudnessTapFactory {
         }
         return tap
     }
+}
+
+private func invokeMTAudioProcessingTapCreate(
+    _ fn: (
+        CFAllocator?,
+        UnsafePointer<MTAudioProcessingTapCallbacks>,
+        MTAudioProcessingTapCreationFlags,
+        UnsafeMutablePointer<MTAudioProcessingTap?>
+    ) -> OSStatus,
+    callbacks: UnsafePointer<MTAudioProcessingTapCallbacks>,
+    flags: MTAudioProcessingTapCreationFlags
+) -> (OSStatus, MTAudioProcessingTap?) {
+    var tapOut: MTAudioProcessingTap?
+    let status = fn(kCFAllocatorDefault, callbacks, flags, &tapOut)
+    return (status, tapOut)
+}
+
+private func invokeMTAudioProcessingTapCreate(
+    _ fn: (
+        CFAllocator?,
+        UnsafePointer<MTAudioProcessingTapCallbacks>,
+        MTAudioProcessingTapCreationFlags,
+        UnsafeMutablePointer<Unmanaged<MTAudioProcessingTap>?>
+    ) -> OSStatus,
+    callbacks: UnsafePointer<MTAudioProcessingTapCallbacks>,
+    flags: MTAudioProcessingTapCreationFlags
+) -> (OSStatus, MTAudioProcessingTap?) {
+    var tapOut: Unmanaged<MTAudioProcessingTap>?
+    let status = fn(kCFAllocatorDefault, callbacks, flags, &tapOut)
+    return (status, tapOut?.takeRetainedValue())
 }

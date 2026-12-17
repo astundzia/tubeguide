@@ -280,7 +280,7 @@ struct GuideSnapshotTests {
         try await withThrowingTaskGroup(of: Void.self) { group in
             for step in 0..<8 {
                 group.addTask {
-                    _ = try await mac1Coord.publishCurrentGuideSnapshot(now: now + step)
+                    _ = try await mac1Coord.publishCurrentGuideSnapshot(now: now + step, force: true)
                 }
                 group.addTask {
                     _ = try await mac2Coord.applyLatestRemoteSnapshot(now: now + step, preferRemote: false)
@@ -293,6 +293,11 @@ struct GuideSnapshotTests {
         #expect(latest.deviceId == "mac-1")
         #expect(latest.revision >= 8)
         #expect(latest.slots.count == 2)
+
+        // Verify unchanged non-forced publish skips redundant iCloud upload (anti ping-pong)
+        let skipped = try await mac1Coord.publishCurrentGuideSnapshot(now: now + 100)
+        let afterSkip = try #require(await mac2Transport.loadLatestGuideSnapshot(excludingOwnDevice: false))
+        #expect(skipped == nil || afterSkip.revision == latest.revision)
     }
 
     @Test("FK-safe discoveryThemeId: remote videos referencing themes absent on Mac 2 sanitize discoveryThemeId to nil without SQLite FK error")

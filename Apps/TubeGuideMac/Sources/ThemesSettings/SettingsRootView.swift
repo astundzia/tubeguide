@@ -1197,9 +1197,13 @@ public struct SettingsRootView: View {
     private var playbackAudioTabView: some View {
         let qualityBinding = settingBinding(\.defaultQuality)
         let audioModeBinding = settingBinding(\.audioNormalizationMode)
+        let maxBoostBinding = settingBinding(\.maxNormalizationBoostDb)
         let speechModeBinding = settingBinding(\.speechEnhancementMode)
         let fullScreenBinding = settingBinding(\.launchFullScreenOnSelect)
         let continuousPlayBinding = settingBinding(\.continuousPlay)
+        let resumePartialBinding = settingBinding(\.resumePartiallyWatchedVideos)
+        let skipEndScreenBinding = settingBinding(\.skipEndScreenEnabled)
+        let skipEndLeadBinding = settingBinding(\.skipEndScreenLeadSeconds)
         let tuningModeBinding = settingBinding(\.channelTuningMode)
 
         return VStack(alignment: .leading, spacing: 16) {
@@ -1241,6 +1245,25 @@ public struct SettingsRootView: View {
                     }
                     .pickerStyle(.radioGroup)
                     .labelsHidden()
+
+                    Divider().overlay(BroadcastTheme.hairlineBorder)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("Max Amplification Boost Cap")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(BroadcastTheme.textPrimary)
+                            Spacer()
+                            Text(String(format: "+%.0f dB", viewModel.settings.maxNormalizationBoostDb))
+                                .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                .foregroundStyle(BroadcastTheme.accentBlue)
+                        }
+                        Slider(value: maxBoostBinding, in: 0.0...12.0, step: 1.0)
+                            .tint(BroadcastTheme.accentBlue)
+                        Text("Caps how much quiet videos can be boosted (default +6 dB) to prevent over-amplifying room noise or degrading vocal quality.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(BroadcastTheme.textSecondary)
+                    }
 
                     let overrideCount = viewModel.settings.perThemeAudioOverrides.count
                     Text(overrideCount > 0
@@ -1354,6 +1377,53 @@ public struct SettingsRootView: View {
                         }
                     }
                     .toggleStyle(.switch)
+
+                    Divider().overlay(BroadcastTheme.hairlineBorder)
+
+                    Toggle(isOn: resumePartialBinding) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Resume Partially Watched Videos")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(BroadcastTheme.textPrimary)
+                            Text("Automatically pick up where you left off on unfinished videos, including after restarting the app or returning months later.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(BroadcastTheme.textSecondary)
+                        }
+                    }
+                    .toggleStyle(.switch)
+
+                    Divider().overlay(BroadcastTheme.hairlineBorder)
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        Toggle(isOn: skipEndScreenBinding) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Skip End-Screen (\"Recommended for you\")")
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(BroadcastTheme.textPrimary)
+                                Text("Skip the final seconds of a video before YouTube's end-screen recommendations appear, mark it 100% watched, and advance to the next video.")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(BroadcastTheme.textSecondary)
+                            }
+                        }
+                        .toggleStyle(.switch)
+
+                        if viewModel.settings.skipEndScreenEnabled {
+                            HStack {
+                                Text("Skip before end:")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(BroadcastTheme.textSecondary)
+                                Spacer()
+                                Picker("Skip Lead Seconds", selection: skipEndLeadBinding) {
+                                    ForEach([2, 3, 5, 8, 12, 15], id: \.self) { sec in
+                                        Text("\(sec)s").tag(sec)
+                                    }
+                                }
+                                .pickerStyle(.segmented)
+                                .labelsHidden()
+                                .frame(width: 280)
+                            }
+                        }
+                    }
 
                     Divider().overlay(BroadcastTheme.hairlineBorder)
 
