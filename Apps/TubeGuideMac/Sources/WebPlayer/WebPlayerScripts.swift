@@ -10,6 +10,7 @@ public enum WebPlayerBridgeEvent: Sendable, Equatable {
     case ready(videoId: String)
     case error(message: String, videoId: String = "")
     case subscriptionResult(channelId: String, subscribed: Bool, ok: Bool, message: String = "")
+    case ratingResult(videoId: String, rating: VideoRating, ok: Bool, message: String = "")
 }
 
 /// Live control commands dispatched from SwiftUI / keyboard shortcuts into `YouTubeWebPlayerView`.
@@ -24,6 +25,7 @@ public enum WebPlayerCommand: Sendable, Equatable {
     case setCaptionsEnabled(Bool)
     case toggleCaptions
     case setChannelSubscribed(channelId: String, subscribed: Bool)
+    case setVideoRating(videoId: String, rating: VideoRating)
     case setQuality(VideoQualityPreference)
     case setAudioMode(AudioNormalizationMode)
     case restartFromBeginning
@@ -364,6 +366,7 @@ public struct WebPlayerScripts: Sendable {
           var nativeAudioEngineActive = false;
           var userMuted = false;
           var temporarySponsorMuted = false;
+          var localRatingOverrides = {};
 
           function postBridgeMessage(payload) {
             try {
@@ -508,6 +511,72 @@ public struct WebPlayerScripts: Sendable {
               }
             } catch (_) {}
             return false;
+          }
+
+          function normalizeVideoRating(value) {
+            var raw = String(value || '').toLowerCase();
+            if (raw === 'like') return 'like';
+            if (raw === 'dislike') return 'dislike';
+            return 'none';
+          }
+
+          function resolveVideoRating(videoId) {
+            var vid = String(videoId || '').trim();
+            if (vid && Object.prototype.hasOwnProperty.call(localRatingOverrides, vid)) {
+              return normalizeVideoRating(localRatingOverrides[vid]);
+            }
+            try {
+              if (typeof document !== 'undefined' && typeof document.querySelector === 'function') {
+                var likeSelectors = [
+                  'like-button-view-model button[aria-pressed]',
+                  'segmented-like-dislike-button-view-model like-button-view-model button',
+                  '#segmented-like-button button[aria-pressed]',
+                  'ytd-segmented-like-dislike-button-renderer like-button-view-model button'
+                ];
+                for (var i = 0; i < likeSelectors.length; i++) {
+                  var likeBtn = document.querySelector(likeSelectors[i]);
+                  if (likeBtn && typeof likeBtn.getAttribute === 'function') {
+                    if (likeBtn.getAttribute('aria-pressed') === 'true') return 'like';
+                  }
+                }
+                var dislikeSelectors = [
+                  'dislike-button-view-model button[aria-pressed]',
+                  'segmented-like-dislike-button-view-model dislike-button-view-model button',
+                  '#segmented-dislike-button button[aria-pressed]',
+                  'ytd-segmented-like-dislike-button-renderer dislike-button-view-model button'
+                ];
+                for (var j = 0; j < dislikeSelectors.length; j++) {
+                  var dislikeBtn = document.querySelector(dislikeSelectors[j]);
+                  if (dislikeBtn && typeof dislikeBtn.getAttribute === 'function') {
+                    if (dislikeBtn.getAttribute('aria-pressed') === 'true') return 'dislike';
+                  }
+                }
+              }
+            } catch (_) {}
+            try {
+              var initialData = window.ytInitialData;
+              var currentEndpointVid = initialData
+                && initialData.currentVideoEndpoint
+                && initialData.currentVideoEndpoint.watchEndpoint
+                && initialData.currentVideoEndpoint.watchEndpoint.videoId;
+              if (initialData && (!vid || !currentEndpointVid || currentEndpointVid === vid)) {
+                var mutations = initialData.frameworkUpdates
+                  && initialData.frameworkUpdates.entityBatchUpdate
+                  && initialData.frameworkUpdates.entityBatchUpdate.mutations;
+                if (Array.isArray(mutations)) {
+                  for (var m = 0; m < mutations.length; m++) {
+                    var entity = mutations[m] && mutations[m].payload && mutations[m].payload.likeStatusEntity;
+                    if (entity && typeof entity.likeStatus === 'string') {
+                      var st = entity.likeStatus.toUpperCase();
+                      if (st === 'LIKE') return 'like';
+                      if (st === 'DISLIKE') return 'dislike';
+                      if (st === 'INDIFFERENT') return 'none';
+                    }
+                  }
+                }
+              }
+            } catch (_) {}
+            return 'none';
           }
 
           function applyEffectiveMuteState(player, video, syncPersistedPlayer) {
@@ -780,6 +849,7 @@ public struct WebPlayerScripts: Sendable {
             var audio = resolveAudioTelemetry();
             var qualityLabel = resolveQualityLabel(player);
             var isCaptionsEnabled = resolveCaptionsEnabled(player, video);
+            var videoRating = resolveVideoRating(videoId);
 
             var payload = {
               type: 'telemetry',
@@ -789,6 +859,7 @@ public struct WebPlayerScripts: Sendable {
               isPlaying: isPlaying,
               isMuted: isMuted,
               isCaptionsEnabled: isCaptionsEnabled,
+              videoRating: videoRating,
               qualityLabel: qualityLabel,
               loudnessGainDb: audio.gainDb,
               estimatedLUFS: audio.estimatedLUFS,
@@ -1070,6 +1141,108 @@ public struct WebPlayerScripts: Sendable {
               postBridgeMessage({ type: 'subscriptionResult', channelId: cid, subscribed: wantSub, ok: false, message: 'InnerTube context unavailable.' });
               return false;
             },
+            setVideoRating: function(videoId, rating) {
+              var vid = String(videoId || '').trim();
+              if (!vid) {
+                var activePlayer = findPlayer();
+                vid = resolveVideoId(activePlayer);
+              }
+              var targetRating = normalizeVideoRating(rating);
+              if (!vid) {
+                postBridgeMessage({ type: 'ratingResult', videoId: '', rating: targetRating, ok: false, message: 'Missing video ID.' });
+                return false;
+              }
+              var hadOverride = Object.prototype.hasOwnProperty.call(localRatingOverrides, vid);
+              var previousOverride = localRatingOverrides[vid];
+              var restoreOverride = function() {
+                if (hadOverride) {
+                  localRatingOverrides[vid] = previousOverride;
+                } else {
+                  delete localRatingOverrides[vid];
+                }
+                pollTelemetry();
+              };
+              try {
+                var ytcfg = window.ytcfg;
+                var apiKey = ytcfg && typeof ytcfg.get === 'function' ? ytcfg.get('INNERTUBE_API_KEY') : null;
+                var context = ytcfg && typeof ytcfg.get === 'function' ? ytcfg.get('INNERTUBE_CONTEXT') : null;
+                var authUser = (ytcfg && typeof ytcfg.get === 'function' ? ytcfg.get('SESSION_INDEX') : null);
+                if (authUser === null || authUser === undefined) authUser = '0';
+                var visitorData = ytcfg && typeof ytcfg.get === 'function' ? ytcfg.get('VISITOR_DATA') : null;
+                var clientName = (ytcfg && typeof ytcfg.get === 'function' ? ytcfg.get('INNERTUBE_CONTEXT_CLIENT_NAME') : null) || 1;
+                var clientVersion = (ytcfg && typeof ytcfg.get === 'function' ? ytcfg.get('INNERTUBE_CLIENT_VERSION') : null)
+                  || (context && context.client && context.client.clientVersion)
+                  || '';
+
+                if (apiKey && context && typeof fetch === 'function') {
+                  localRatingOverrides[vid] = targetRating;
+                  pollTelemetry();
+                  buildYouTubeAuthHeaderAsync().then(function(authHeader) {
+                    if (!authHeader) {
+                      restoreOverride();
+                      postBridgeMessage({ type: 'ratingResult', videoId: vid, rating: targetRating, ok: false, message: 'YouTube media session cookie unavailable.' });
+                      return;
+                    }
+                    var origin = (window.location && window.location.origin) || 'https://www.youtube.com';
+                    var endpoint = targetRating === 'like'
+                      ? '/youtubei/v1/like/like'
+                      : (targetRating === 'dislike' ? '/youtubei/v1/like/dislike' : '/youtubei/v1/like/removelike');
+                    var headers = {
+                      'Content-Type': 'application/json',
+                      'Authorization': authHeader,
+                      'X-Origin': origin,
+                      'X-Goog-AuthUser': String(authUser),
+                      'X-Youtube-Client-Name': String(clientName)
+                    };
+                    if (clientVersion) headers['X-Youtube-Client-Version'] = String(clientVersion);
+                    if (visitorData) headers['X-Goog-Visitor-Id'] = String(visitorData);
+
+                    fetch(endpoint + '?key=' + encodeURIComponent(apiKey), {
+                      method: 'POST',
+                      credentials: 'include',
+                      headers: headers,
+                      body: JSON.stringify({ context: context, target: { videoId: vid } })
+                    }).then(function(resp) {
+                      var ok = Boolean(resp && resp.ok);
+                      if (!ok) {
+                        restoreOverride();
+                      }
+                      var successMessage = targetRating === 'like'
+                        ? 'Liked video on YouTube.'
+                        : (targetRating === 'dislike' ? 'Disliked video on YouTube.' : 'Cleared rating on YouTube.');
+                      postBridgeMessage({
+                        type: 'ratingResult',
+                        videoId: vid,
+                        rating: targetRating,
+                        ok: ok,
+                        message: ok ? successMessage : ('HTTP ' + String(resp ? resp.status : 'error'))
+                      });
+                    }).catch(function(err) {
+                      restoreOverride();
+                      postBridgeMessage({
+                        type: 'ratingResult',
+                        videoId: vid,
+                        rating: targetRating,
+                        ok: false,
+                        message: String(err || 'Network error')
+                      });
+                    });
+                  }).catch(function(err) {
+                    restoreOverride();
+                    postBridgeMessage({
+                      type: 'ratingResult',
+                      videoId: vid,
+                      rating: targetRating,
+                      ok: false,
+                      message: String(err || 'Auth header error')
+                    });
+                  });
+                  return true;
+                }
+              } catch (_) {}
+              postBridgeMessage({ type: 'ratingResult', videoId: vid, rating: targetRating, ok: false, message: 'InnerTube context unavailable.' });
+              return false;
+            },
             setTemporaryMuted: function(muted) {
               temporarySponsorMuted = Boolean(muted);
               var player = findPlayer();
@@ -1171,6 +1344,10 @@ public struct WebPlayerScripts: Sendable {
         case .setChannelSubscribed(let channelId, let subscribed):
             let idJSON = encodeJSONString(channelId)
             return "window.__tubeguidePlayer?.setChannelSubscribed(\(idJSON), \(subscribed ? "true" : "false"));"
+        case .setVideoRating(let videoId, let rating):
+            let idJSON = encodeJSONString(videoId)
+            let ratingJSON = encodeJSONString(rating.rawValue)
+            return "window.__tubeguidePlayer?.setVideoRating(\(idJSON), \(ratingJSON));"
         case .setQuality(let quality):
             let tokenJSON = encodeJSONString(quality.youtubeQualityToken)
             let enhanced = quality.prefersEnhancedBitrate ? "true" : "false"
@@ -1219,6 +1396,7 @@ public struct WebPlayerScripts: Sendable {
             let isPlaying = extractBool(dict["isPlaying"]) ?? false
             let isMuted = extractBool(dict["isMuted"]) ?? false
             let isCaptionsEnabled = extractBool(dict["isCaptionsEnabled"]) ?? false
+            let videoRating = (dict["videoRating"] as? String).flatMap(VideoRating.init(rawValue:)) ?? .none
             let qualityLabel = (dict["qualityLabel"] as? String) ?? ""
             let loudnessGainDb = extractFiniteDouble(dict["loudnessGainDb"]) ?? 0
             let estimatedLUFS = extractFiniteDouble(dict["estimatedLUFS"]) ?? ConfigConstants.audioNormTargetLUFS
@@ -1233,6 +1411,7 @@ public struct WebPlayerScripts: Sendable {
                     isPlaying: isPlaying,
                     isMuted: isMuted,
                     isCaptionsEnabled: isCaptionsEnabled,
+                    videoRating: videoRating,
                     qualityLabel: qualityLabel,
                     loudnessGainDb: loudnessGainDb,
                     estimatedLUFS: estimatedLUFS,
@@ -1271,6 +1450,13 @@ public struct WebPlayerScripts: Sendable {
             let ok = extractBool(dict["ok"]) ?? false
             let message = (dict["message"] as? String) ?? ""
             return .subscriptionResult(channelId: channelId, subscribed: subscribed, ok: ok, message: message)
+
+        case "ratingResult":
+            let videoId = (dict["videoId"] as? String) ?? ""
+            let rating = (dict["rating"] as? String).flatMap(VideoRating.init(rawValue:)) ?? .none
+            let ok = extractBool(dict["ok"]) ?? false
+            let message = (dict["message"] as? String) ?? ""
+            return .ratingResult(videoId: videoId, rating: rating, ok: ok, message: message)
 
         default:
             return nil

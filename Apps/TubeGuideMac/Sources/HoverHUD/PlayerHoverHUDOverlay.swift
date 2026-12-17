@@ -25,6 +25,7 @@ public struct PlayerHoverHUDOverlay: View {
     public let onCycleSpeechEnhancement: (() -> Void)?
     public let onToggleCaptions: (() -> Void)?
     public let onToggleSubscribe: (() -> Void)?
+    public let onRateVideo: ((VideoRating) -> Void)?
     public let onRestartFromBeginning: (() -> Void)?
     public let onMarkAsWatched: (() -> Void)?
     public let onToggleRecordWatchHistory: (() -> Void)?
@@ -90,6 +91,7 @@ public struct PlayerHoverHUDOverlay: View {
         onCycleSpeechEnhancement: (() -> Void)? = nil,
         onToggleCaptions: (() -> Void)? = nil,
         onToggleSubscribe: (() -> Void)? = nil,
+        onRateVideo: ((VideoRating) -> Void)? = nil,
         onRestartFromBeginning: (() -> Void)? = nil,
         onMarkAsWatched: (() -> Void)? = nil,
         onToggleRecordWatchHistory: (() -> Void)? = nil,
@@ -116,6 +118,7 @@ public struct PlayerHoverHUDOverlay: View {
         self.onCycleSpeechEnhancement = onCycleSpeechEnhancement
         self.onToggleCaptions = onToggleCaptions
         self.onToggleSubscribe = onToggleSubscribe
+        self.onRateVideo = onRateVideo
         self.onRestartFromBeginning = onRestartFromBeginning
         self.onMarkAsWatched = onMarkAsWatched
         self.onToggleRecordWatchHistory = onToggleRecordWatchHistory
@@ -287,6 +290,18 @@ public struct PlayerHoverHUDOverlay: View {
                                     onToggle: {
                                         if let onToggleCaptions {
                                             onToggleCaptions()
+                                        }
+                                    }
+                                )
+
+                                PlayerVideoRatingPill(
+                                    rating: guideViewModel.currentVideoRating,
+                                    isBusy: guideViewModel.isUpdatingVideoRating,
+                                    onSelectRating: { rating in
+                                        if let onRateVideo {
+                                            onRateVideo(rating)
+                                        } else {
+                                            _ = guideViewModel.beginToggleCurrentVideoRating(rating)
                                         }
                                     }
                                 )
@@ -1378,5 +1393,81 @@ public struct PlayerSubscribePillButton: View {
         .opacity(isBusy ? 0.6 : 1.0)
         .help(isSubscribed ? "Unsubscribe from \(safeTitle)" : "Subscribe to \(safeTitle)")
         .accessibilityLabel(isSubscribed ? "Unsubscribe from \(safeTitle)" : "Subscribe to \(safeTitle)")
+    }
+}
+
+/// Compact translucent Thumbs Up / Thumbs Down pill shown right on the video player overlay.
+public struct PlayerVideoRatingPill: View {
+    public let rating: VideoRating
+    public let isBusy: Bool
+    public let onSelectRating: (VideoRating) -> Void
+
+    public init(
+        rating: VideoRating,
+        isBusy: Bool = false,
+        onSelectRating: @escaping (VideoRating) -> Void
+    ) {
+        self.rating = rating
+        self.isBusy = isBusy
+        self.onSelectRating = onSelectRating
+    }
+
+    public var body: some View {
+        let isLiked = rating == .like
+        let isDisliked = rating == .dislike
+
+        return HStack(spacing: 0) {
+            Button {
+                onSelectRating(.like)
+            } label: {
+                Image(systemName: isLiked ? "hand.thumbsup.fill" : "hand.thumbsup")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(isLiked ? Color(hex: "#2ECC71") : BroadcastTheme.textSecondary)
+                    .padding(.leading, 10)
+                    .padding(.trailing, 8)
+                    .padding(.vertical, 6)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(isLiked ? "Remove Thumbs Up on YouTube" : "Thumbs Up (Like on YouTube)")
+            .accessibilityLabel(isLiked ? "Remove thumbs up" : "Thumbs up")
+
+            Rectangle()
+                .fill(BroadcastTheme.hairlineBorder.opacity(0.95))
+                .frame(width: 1, height: 14)
+
+            Button {
+                onSelectRating(.dislike)
+            } label: {
+                Image(systemName: isDisliked ? "hand.thumbsdown.fill" : "hand.thumbsdown")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(isDisliked ? BroadcastTheme.liveRed : BroadcastTheme.textSecondary)
+                    .padding(.leading, 8)
+                    .padding(.trailing, 10)
+                    .padding(.vertical, 6)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(isDisliked ? "Remove Thumbs Down on YouTube" : "Thumbs Down (Dislike on YouTube)")
+            .accessibilityLabel(isDisliked ? "Remove thumbs down" : "Thumbs down")
+        }
+        .background(
+            Capsule(style: .continuous)
+                .fill(BroadcastTheme.panelBackground.opacity(0.88))
+        )
+        .overlay(
+            Capsule(style: .continuous)
+                .strokeBorder(
+                    isLiked
+                        ? Color(hex: "#2ECC71").opacity(0.75)
+                        : (isDisliked
+                            ? BroadcastTheme.liveRed.opacity(0.75)
+                            : BroadcastTheme.hairlineBorder.opacity(0.95)),
+                    lineWidth: 1
+                )
+        )
+        .shadow(color: Color.black.opacity(0.45), radius: 10, y: 4)
+        .disabled(isBusy)
+        .opacity(isBusy ? 0.6 : 1.0)
     }
 }

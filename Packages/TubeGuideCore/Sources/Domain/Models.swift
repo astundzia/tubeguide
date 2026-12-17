@@ -1042,6 +1042,12 @@ public struct RSSPollResult: Sendable, Equatable {
     }
 }
 
+public enum VideoRating: String, Sendable, Codable, Equatable, Hashable, CaseIterable {
+    case none
+    case like
+    case dislike
+}
+
 public struct PlayerTelemetry: Sendable, Codable, Equatable {
     public var videoId: String
     public var currentTimeSec: Double
@@ -1049,6 +1055,7 @@ public struct PlayerTelemetry: Sendable, Codable, Equatable {
     public var isPlaying: Bool
     public var isMuted: Bool
     public var isCaptionsEnabled: Bool
+    public var videoRating: VideoRating
     public var qualityLabel: String
     public var loudnessGainDb: Double
     public var estimatedLUFS: Double
@@ -1062,6 +1069,7 @@ public struct PlayerTelemetry: Sendable, Codable, Equatable {
         isPlaying: Bool = false,
         isMuted: Bool = false,
         isCaptionsEnabled: Bool = false,
+        videoRating: VideoRating = .none,
         qualityLabel: String = "",
         loudnessGainDb: Double = 0,
         estimatedLUFS: Double = ConfigConstants.audioNormTargetLUFS,
@@ -1074,6 +1082,7 @@ public struct PlayerTelemetry: Sendable, Codable, Equatable {
         self.isPlaying = isPlaying
         self.isMuted = isMuted
         self.isCaptionsEnabled = isCaptionsEnabled
+        self.videoRating = videoRating
         self.qualityLabel = qualityLabel
         self.loudnessGainDb = loudnessGainDb
         self.estimatedLUFS = estimatedLUFS
@@ -1088,6 +1097,7 @@ public struct PlayerTelemetry: Sendable, Codable, Equatable {
         case isPlaying
         case isMuted
         case isCaptionsEnabled
+        case videoRating
         case qualityLabel
         case loudnessGainDb
         case estimatedLUFS
@@ -1103,6 +1113,7 @@ public struct PlayerTelemetry: Sendable, Codable, Equatable {
         self.isPlaying = try container.decodeIfPresent(Bool.self, forKey: .isPlaying) ?? false
         self.isMuted = try container.decodeIfPresent(Bool.self, forKey: .isMuted) ?? false
         self.isCaptionsEnabled = try container.decodeIfPresent(Bool.self, forKey: .isCaptionsEnabled) ?? false
+        self.videoRating = try container.decodeIfPresent(VideoRating.self, forKey: .videoRating) ?? .none
         self.qualityLabel = try container.decodeIfPresent(String.self, forKey: .qualityLabel) ?? ""
         self.loudnessGainDb = try container.decodeIfPresent(Double.self, forKey: .loudnessGainDb) ?? 0
         self.estimatedLUFS = try container.decodeIfPresent(Double.self, forKey: .estimatedLUFS) ?? ConfigConstants.audioNormTargetLUFS

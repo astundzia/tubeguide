@@ -1575,6 +1575,28 @@ final class AppContainer {
         )
     }
 
+    func rateCurrentVideo(_ requested: VideoRating) {
+        guard let result = guideViewModel.beginToggleCurrentVideoRating(requested) else { return }
+        playerDispatcher.send(.setVideoRating(videoId: result.videoId, rating: result.rating))
+        hoverHUDController.revealHUDTemporarily()
+    }
+
+    func handleVideoRatingBridgeResult(videoId: String, rating: VideoRating, ok: Bool, message: String) {
+        guideViewModel.finishVideoRatingResult(videoId: videoId, rating: rating, ok: ok)
+        let actionLabel: String = {
+            switch rating {
+            case .like: return "Thumbs Up"
+            case .dislike: return "Thumbs Down"
+            case .none: return "Cleared rating"
+            }
+        }()
+        syncActivityTracker.appendLog(
+            stage: "YouTube Rating",
+            message: ok ? "\(actionLabel) synced on YouTube (\(videoId))." : "\(actionLabel) failed on YouTube: \(message)",
+            isError: !ok
+        )
+    }
+
     var isPlayerSurfaceMounted: Bool {
         !isShutDown
             && startupAuthStep == .ready

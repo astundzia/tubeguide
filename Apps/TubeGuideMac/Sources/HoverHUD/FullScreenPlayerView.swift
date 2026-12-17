@@ -26,6 +26,7 @@ public struct FullScreenPlayerView<PlayerSurface: View>: View {
     public let onCycleSpeechEnhancement: (() -> Void)?
     public let onToggleCaptions: (() -> Void)?
     public let onToggleSubscribe: (() -> Void)?
+    public let onRateVideo: ((VideoRating) -> Void)?
     public let onRestartFromBeginning: (() -> Void)?
     public let onMarkAsWatched: (() -> Void)?
     public let onToggleRecordWatchHistory: (() -> Void)?
@@ -55,6 +56,7 @@ public struct FullScreenPlayerView<PlayerSurface: View>: View {
         onCycleSpeechEnhancement: (() -> Void)? = nil,
         onToggleCaptions: (() -> Void)? = nil,
         onToggleSubscribe: (() -> Void)? = nil,
+        onRateVideo: ((VideoRating) -> Void)? = nil,
         onRestartFromBeginning: (() -> Void)? = nil,
         onMarkAsWatched: (() -> Void)? = nil,
         onToggleRecordWatchHistory: (() -> Void)? = nil,
@@ -82,6 +84,7 @@ public struct FullScreenPlayerView<PlayerSurface: View>: View {
         self.onCycleSpeechEnhancement = onCycleSpeechEnhancement
         self.onToggleCaptions = onToggleCaptions
         self.onToggleSubscribe = onToggleSubscribe
+        self.onRateVideo = onRateVideo
         self.onRestartFromBeginning = onRestartFromBeginning
         self.onMarkAsWatched = onMarkAsWatched
         self.onToggleRecordWatchHistory = onToggleRecordWatchHistory
@@ -140,6 +143,7 @@ public struct FullScreenPlayerView<PlayerSurface: View>: View {
                 onCycleSpeechEnhancement: onCycleSpeechEnhancement,
                 onToggleCaptions: onToggleCaptions,
                 onToggleSubscribe: onToggleSubscribe,
+                onRateVideo: onRateVideo,
                 onRestartFromBeginning: onRestartFromBeginning,
                 onMarkAsWatched: onMarkAsWatched,
                 onToggleRecordWatchHistory: onToggleRecordWatchHistory,
@@ -393,6 +397,18 @@ public struct FullScreenPlayerView<PlayerSurface: View>: View {
                     isEnabled: guideViewModel.isCaptionsEnabled,
                     onToggle: {
                         onToggleCaptions?()
+                    }
+                )
+
+                PlayerVideoRatingPill(
+                    rating: guideViewModel.currentVideoRating,
+                    isBusy: guideViewModel.isUpdatingVideoRating,
+                    onSelectRating: { rating in
+                        if let onRateVideo {
+                            onRateVideo(rating)
+                        } else {
+                            _ = guideViewModel.beginToggleCurrentVideoRating(rating)
+                        }
                     }
                 )
 

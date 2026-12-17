@@ -12,7 +12,7 @@ A macOS app that turns your YouTube subscriptions into an old-school cable TV gu
 - **Numbered themed channels** (`CH 02`, `CH 04`, `CH 06`, etc.) with a 24-hour scrolling Electronic Program Guide (EPG).
 - **Split-Deck and native macOS Full Screen:** Watch in the top-left 16:9 player with the live video description, next-up preview, and SponsorBlock log beside it, or hit `F` to go into real macOS Full Screen with a slide-up Mini-Guide (`G`), channel-surf banner, and `0-9` channel number tuning.
 - **Untuned channels stay paused:** Any channel you aren't tuned into stays frozen at `0:00` so videos never get marked watched behind your back. If you start a video and switch away, the timeline shows how much time is actually left on it.
-- **On-video controls:** Volume slider and mute (`M`), closed captions toggle (`C`), **Subscribe / Unsubscribe** button right on the player, live-edge jump for livestreams, and AirPlay 2 output selection.
+- **On-video controls:** Volume slider and mute (`M`), closed captions toggle (`C`), **Thumbs Up / Thumbs Down** rating buttons, **Subscribe / Unsubscribe** button right on the player, live-edge jump for livestreams, and AirPlay 2 output selection.
 - **Quick curation from the player or timeline:**
   - Click any video in the grid to swap it into the player right away.
   - Hover a video in the timeline to get a quick title/description preview right next to it.
@@ -229,8 +229,8 @@ cd tubeguide
 ./Scripts/test.sh
 
 # Build TubeGuide.app and a local DMG
-./Scripts/Release/build_app_bundle.sh --version 1.0.3
-./Scripts/Release/package_dmg.sh --version 1.0.3 --skip-notarize
+./Scripts/Release/build_app_bundle.sh --version 1.0.4
+./Scripts/Release/package_dmg.sh --version 1.0.4 --skip-notarize
 open dist/TubeGuide.app
 ```
 

@@ -152,6 +152,9 @@ struct TubeGuideRootView: View {
                                 await container.toggleCurrentChannelSubscription()
                             }
                         },
+                        onRateVideo: { rating in
+                            container.rateCurrentVideo(rating)
+                        },
                         onRestartFromBeginning: {
                             container.guideViewModel.restartCurrentVideoFromBeginning()
                             container.playerDispatcher.send(.restartFromBeginning)
@@ -439,6 +442,9 @@ struct TubeGuideRootView: View {
                             await container.toggleCurrentChannelSubscription()
                         }
                     },
+                    onRateVideo: { rating in
+                        container.rateCurrentVideo(rating)
+                    },
                     onRestartFromBeginning: {
                         container.guideViewModel.restartCurrentVideoFromBeginning()
                         container.playerDispatcher.send(.restartFromBeginning)
@@ -534,6 +540,14 @@ struct TubeGuideRootView: View {
                     container.handleSubscriptionBridgeResult(
                         channelId: channelId,
                         subscribed: subscribed,
+                        ok: ok,
+                        message: message
+                    )
+                },
+                onRatingResult: { videoId, rating, ok, message in
+                    container.handleVideoRatingBridgeResult(
+                        videoId: videoId,
+                        rating: rating,
                         ok: ok,
                         message: message
                     )

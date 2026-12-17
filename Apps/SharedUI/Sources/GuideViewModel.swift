@@ -46,6 +46,8 @@ public final class GuideViewModel {
     public var isPlayerMuted: Bool = false
     public var isCaptionsEnabled: Bool = false
     public var isUpdatingSubscription: Bool = false
+    public var currentVideoRating: VideoRating = .none
+    public var isUpdatingVideoRating: Bool = false
 
     // MARK: - Dependencies & Internal State
 
@@ -62,6 +64,8 @@ public final class GuideViewModel {
     @ObservationIgnored private var nonRetuningUndoActionId: UUID?
     @ObservationIgnored private var lastNonZeroPlayerVolume: Double = 0.75
     @ObservationIgnored private var latestTelemetrySnapshot: PlayerTelemetry = PlayerTelemetry()
+    @ObservationIgnored private var videoRatingsById: [String: VideoRating] = [:]
+    @ObservationIgnored private var pendingRatingMutation: (videoId: String, previous: VideoRating, target: VideoRating)?
 
     public init(
         store: any DatabaseStore,
@@ -1353,6 +1357,50 @@ public final class GuideViewModel {
         return (updated.channelId, updated.isSubscribed)
     }
 
+    /// Optimistically applies a Thumbs Up / Thumbs Down toggle for the currently playing video
+    /// and returns `(videoId, targetRating)` to dispatch to the YouTube bridge.
+    /// Tapping the already-active rating clears it back to `.none`.
+    public func beginToggleCurrentVideoRating(_ requested: VideoRating) -> (videoId: String, rating: VideoRating)? {
+        guard let videoId = activeSlot?.video.videoId, !videoId.isEmpty else { return nil }
+        let previous = currentVideoRating
+        let nextRating: VideoRating = (previous == requested) ? .none : requested
+        pendingRatingMutation = (videoId: videoId, previous: previous, target: nextRating)
+        currentVideoRating = nextRating
+        isUpdatingVideoRating = true
+        videoRatingsById[videoId] = nextRating
+        if videoRatingsById.count > Self.maxTrackedVideoCacheEntries {
+            pruneVideoTrackingCaches()
+        }
+        return (videoId, nextRating)
+    }
+
+    /// Completes an in-flight Thumbs Up / Thumbs Down sync with YouTube, reverting on failure.
+    public func finishVideoRatingResult(videoId: String, rating: VideoRating, ok: Bool) {
+        let matchingPending = pendingRatingMutation?.videoId == videoId
+            && pendingRatingMutation?.target == rating
+        if matchingPending {
+            let previous = pendingRatingMutation?.previous ?? .none
+            pendingRatingMutation = nil
+            isUpdatingVideoRating = false
+            if !ok {
+                videoRatingsById[videoId] = previous
+                if activeSlot?.video.videoId == videoId {
+                    currentVideoRating = previous
+                }
+                return
+            }
+        } else if pendingRatingMutation?.videoId == videoId {
+            isUpdatingVideoRating = false
+        }
+
+        if ok {
+            videoRatingsById[videoId] = rating
+            if activeSlot?.video.videoId == videoId {
+                currentVideoRating = rating
+            }
+        }
+    }
+
     public func handleTelemetry(_ telemetry: PlayerTelemetry) async {
         let previous = self.latestTelemetrySnapshot
         let didScrubOrJump = previous.videoId == telemetry.videoId
@@ -1373,6 +1421,19 @@ public final class GuideViewModel {
 
         if self.isCaptionsEnabled != telemetry.isCaptionsEnabled {
             self.isCaptionsEnabled = telemetry.isCaptionsEnabled
+        }
+
+        if !telemetry.videoId.isEmpty,
+           activeSlot?.video.videoId == telemetry.videoId,
+           pendingRatingMutation?.videoId != telemetry.videoId {
+            if telemetry.videoRating != .none || videoRatingsById[telemetry.videoId] == nil {
+                if self.currentVideoRating != telemetry.videoRating {
+                    self.currentVideoRating = telemetry.videoRating
+                }
+                if telemetry.videoRating != .none {
+                    videoRatingsById[telemetry.videoId] = telemetry.videoRating
+                }
+            }
         }
 
         if didScrubOrJump || didChangePlayOrVideo || didStartFromZero {
@@ -1845,6 +1906,9 @@ public final class GuideViewModel {
         playbackRequestId = UUID()
         telemetry = PlayerTelemetry()
         restartedActiveVideoId = nil
+        currentVideoRating = .none
+        isUpdatingVideoRating = false
+        pendingRatingMutation = nil
     }
 
     private func pruneVideoTrackingCaches() {
@@ -1859,6 +1923,17 @@ public final class GuideViewModel {
                 let overflow = startedProgressByVideoId.count - Self.maxTrackedVideoCacheEntries
                 for key in startedProgressByVideoId.keys.sorted().prefix(overflow) where key != activeId {
                     startedProgressByVideoId.removeValue(forKey: key)
+                }
+            }
+        }
+        if videoRatingsById.count > Self.maxTrackedVideoCacheEntries {
+            videoRatingsById = videoRatingsById.filter { key, _ in
+                scheduledIds.contains(key) || key == activeId
+            }
+            if videoRatingsById.count > Self.maxTrackedVideoCacheEntries {
+                let overflow = videoRatingsById.count - Self.maxTrackedVideoCacheEntries
+                for key in videoRatingsById.keys.sorted().prefix(overflow) where key != activeId {
+                    videoRatingsById.removeValue(forKey: key)
                 }
             }
         }
@@ -1906,6 +1981,7 @@ public final class GuideViewModel {
             || old.isPlaying != new.isPlaying
             || old.isMuted != new.isMuted
             || old.isCaptionsEnabled != new.isCaptionsEnabled
+            || old.videoRating != new.videoRating
             || old.qualityLabel != new.qualityLabel
             || old.isUnavailable != new.isUnavailable {
             return true
@@ -1985,10 +2061,15 @@ public final class GuideViewModel {
         restartedActiveVideoId = nil
         requestedStartSeconds = safeStart
         playbackRequestId = UUID()
+        pendingRatingMutation = nil
+        isUpdatingVideoRating = false
+        let cachedRating = videoRatingsById[slot.video.videoId] ?? .none
+        currentVideoRating = cachedRating
         telemetry = PlayerTelemetry(
             videoId: slot.video.videoId,
             currentTimeSec: safeStart,
-            durationSec: Double(max(0, slot.video.rawDurationSec))
+            durationSec: Double(max(0, slot.video.rawDurationSec)),
+            videoRating: cachedRating
         )
         if applyAutoFullScreen && settings.launchFullScreenOnSelect {
             isFullScreen = true

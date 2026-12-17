@@ -186,4 +186,45 @@ struct HoverHUDViewsTests {
 
         controller.cancelAllTimers()
     }
+
+    @Test("PlayerVideoRatingPill hosts cleanly and GuideViewModel toggles and rolls back video ratings")
+    func videoRatingPillAndToggleLifecycle() {
+        for rating in VideoRating.allCases {
+            let pill = PlayerVideoRatingPill(rating: rating, isBusy: rating == .dislike) { _ in }
+            let host = NSHostingView(rootView: pill)
+            let size = host.fittingSize
+            #expect(size.width > 0)
+            #expect(size.height > 0)
+        }
+
+        let vm = HoverHUDTestFactory.makePopulatedGuideViewModel()
+        let videoId = vm.activeSlot?.video.videoId ?? ""
+        #expect(!videoId.isEmpty)
+        #expect(vm.currentVideoRating == .none)
+
+        // Like -> optimistic .like, confirm ok
+        let likeReq = vm.beginToggleCurrentVideoRating(.like)
+        #expect(likeReq?.videoId == videoId)
+        #expect(likeReq?.rating == .like)
+        #expect(vm.currentVideoRating == .like)
+        #expect(vm.isUpdatingVideoRating == true)
+        vm.finishVideoRatingResult(videoId: videoId, rating: .like, ok: true)
+        #expect(vm.currentVideoRating == .like)
+        #expect(vm.isUpdatingVideoRating == false)
+
+        // Like again -> toggles off to .none
+        let clearReq = vm.beginToggleCurrentVideoRating(.like)
+        #expect(clearReq?.rating == VideoRating.none)
+        #expect(vm.currentVideoRating == .none)
+        vm.finishVideoRatingResult(videoId: videoId, rating: .none, ok: true)
+        #expect(vm.currentVideoRating == .none)
+
+        // Dislike fails -> rolls back cleanly to .none
+        let dislikeReq = vm.beginToggleCurrentVideoRating(.dislike)
+        #expect(dislikeReq?.rating == .dislike)
+        #expect(vm.currentVideoRating == .dislike)
+        vm.finishVideoRatingResult(videoId: videoId, rating: .dislike, ok: false)
+        #expect(vm.currentVideoRating == .none)
+        #expect(vm.isUpdatingVideoRating == false)
+    }
 }

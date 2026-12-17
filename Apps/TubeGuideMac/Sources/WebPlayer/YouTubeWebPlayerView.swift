@@ -39,7 +39,7 @@ public final class WebPlayerCommandDispatcher {
             // Do not queue stale state-mirroring or transient commands while unmounted;
             // Coordinator initializes and replays fresh props automatically on mount / `.ready`.
             switch command {
-            case .loadVideo, .setChannelSubscribed:
+            case .loadVideo, .setChannelSubscribed, .setVideoRating:
                 pendingCommands.append(command)
             default:
                 break
@@ -101,6 +101,7 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
     public let onReady: (@MainActor (String) -> Void)?
     public let onError: (@MainActor (String) -> Void)?
     public let onSubscriptionResult: (@MainActor (String, Bool, Bool, String) -> Void)?
+    public let onRatingResult: (@MainActor (String, VideoRating, Bool, String) -> Void)?
 
     public init(
         videoId: String,
@@ -125,7 +126,8 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
         onVideoEnded: (@MainActor () -> Void)? = nil,
         onReady: (@MainActor (String) -> Void)? = nil,
         onError: (@MainActor (String) -> Void)? = nil,
-        onSubscriptionResult: (@MainActor (String, Bool, Bool, String) -> Void)? = nil
+        onSubscriptionResult: (@MainActor (String, Bool, Bool, String) -> Void)? = nil,
+        onRatingResult: (@MainActor (String, VideoRating, Bool, String) -> Void)? = nil
     ) {
         self.videoId = videoId
         self.startSeconds = startSeconds
@@ -150,6 +152,7 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
         self.onReady = onReady
         self.onError = onError
         self.onSubscriptionResult = onSubscriptionResult
+        self.onRatingResult = onRatingResult
     }
 
     public func makeCoordinator() -> Coordinator {
@@ -574,6 +577,9 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
 
             case .subscriptionResult(let channelId, let subscribed, let ok, let message):
                 parent.onSubscriptionResult?(channelId, subscribed, ok, message)
+
+            case .ratingResult(let videoId, let rating, let ok, let message):
+                parent.onRatingResult?(videoId, rating, ok, message)
             }
         }
 

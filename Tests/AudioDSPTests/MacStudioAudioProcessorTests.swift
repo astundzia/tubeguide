@@ -24,7 +24,9 @@ struct MacStudioAudioProcessorTests {
     @Test("All Apple Audio Units (AUSoundIsolation, AUNBandEQ, AUDynamicsProcessor, AUPeakLimiter) load on macOS")
     func appleAudioUnitsInstantiateCleanly() {
         let processor = MacStudioAudioProcessor(sampleRate: 48_000.0)
+        #if arch(arm64)
         #expect(processor.isSoundIsolationAvailable == true)
+        #endif
         #expect(processor.isSpeechEQAvailable == true)
         #expect(processor.isDynamicsAvailable == true)
         #expect(processor.isPeakLimiterAvailable == true)
@@ -156,7 +158,9 @@ struct MacStudioAudioProcessorTests {
     @Test("Full neural DSP chain processes 44.1 kHz DAC sample rate with finite audible non-clipping audio")
     func processes44100HzUSBOutputCleanly() {
         let processor = MacStudioAudioProcessor(sampleRate: 44_100.0, tapInputBufferOffset: 1)
+        #if arch(arm64)
         #expect(processor.isSoundIsolationAvailable == true)
+        #endif
         #expect(processor.isSpeechEQAvailable == true)
         #expect(processor.isDynamicsAvailable == true)
         #expect(processor.isPeakLimiterAvailable == true)

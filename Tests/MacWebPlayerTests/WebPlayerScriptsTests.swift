@@ -641,6 +641,68 @@ struct WebPlayerScriptsTests {
         #expect(subEvent == .subscriptionResult(channelId: "UC_TEST", subscribed: true, ok: true, message: "Subscribed on YouTube."))
     }
 
+    @Test("Video rating commands generate valid JS, telemetry detects DOM & ytInitialData ratings, and bridge parses ratingResult")
+    func videoRatingCommandsTelemetryAndBridgeParsing() throws {
+        #expect(
+            WebPlayerScripts.makeCommandJavaScript(for: .setVideoRating(videoId: "dQw4w9WgXcQ", rating: .like))
+                == "window.__tubeguidePlayer?.setVideoRating(\"dQw4w9WgXcQ\", \"like\");"
+        )
+        #expect(
+            WebPlayerScripts.makeCommandJavaScript(for: .setVideoRating(videoId: "dQw4w9WgXcQ", rating: .dislike))
+                == "window.__tubeguidePlayer?.setVideoRating(\"dQw4w9WgXcQ\", \"dislike\");"
+        )
+        #expect(
+            WebPlayerScripts.makeCommandJavaScript(for: .setVideoRating(videoId: "dQw4w9WgXcQ", rating: .none))
+                == "window.__tubeguidePlayer?.setVideoRating(\"dQw4w9WgXcQ\", \"none\");"
+        )
+
+        let ctx = try makeMockDOMContext()
+        ctx.evaluateScript("""
+        window.__likePressed = true;
+        window.__dislikePressed = false;
+        var origQS = document.querySelector;
+        document.querySelector = function(sel) {
+          if (sel === 'like-button-view-model button[aria-pressed]') {
+            return { getAttribute: function(n) { return n === 'aria-pressed' ? (window.__likePressed ? 'true' : 'false') : null; } };
+          }
+          if (sel === 'dislike-button-view-model button[aria-pressed]') {
+            return { getAttribute: function(n) { return n === 'aria-pressed' ? (window.__dislikePressed ? 'true' : 'false') : null; } };
+          }
+          return origQS(sel);
+        };
+        """)
+        ctx.evaluateScript(scripts.makeTelemetryAndControlBridgeScript())
+        #expect(ctx.exception == nil)
+
+        var msgs = try extractPostedMessages(from: ctx)
+        var lastTel = try #require(msgs.reversed().first { ($0["type"] as? String) == "telemetry" })
+        if case .telemetry(let tel) = WebPlayerScripts.parseBridgeMessage(lastTel) {
+            #expect(tel.videoRating == .like)
+        } else {
+            Issue.record("Expected telemetry with videoRating == .like")
+        }
+
+        // Flip DOM state to disliked and re-poll
+        ctx.evaluateScript("window.__likePressed = false; window.__dislikePressed = true; window.__tubeguidePlayer._pollTelemetry();")
+        msgs = try extractPostedMessages(from: ctx)
+        lastTel = try #require(msgs.reversed().first { ($0["type"] as? String) == "telemetry" })
+        if case .telemetry(let tel) = WebPlayerScripts.parseBridgeMessage(lastTel) {
+            #expect(tel.videoRating == .dislike)
+        } else {
+            Issue.record("Expected telemetry with videoRating == .dislike")
+        }
+
+        // Parse ratingResult bridge payload cleanly
+        let ratingEvent = WebPlayerScripts.parseBridgeMessage([
+            "type": "ratingResult",
+            "videoId": "dQw4w9WgXcQ",
+            "rating": "like",
+            "ok": true,
+            "message": "Liked video on YouTube."
+        ])
+        #expect(ratingEvent == .ratingResult(videoId: "dQw4w9WgXcQ", rating: .like, ok: true, message: "Liked video on YouTube."))
+    }
+
     private func extractPostedMessages(from context: JSContext) throws -> [[String: Any]] {
         let arrayValue = try #require(context.evaluateScript("window.__postedMessages"))
         let raw = arrayValue.toArray() ?? []
