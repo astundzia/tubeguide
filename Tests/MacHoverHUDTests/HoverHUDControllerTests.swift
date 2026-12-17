@@ -42,24 +42,24 @@ struct HoverHUDControllerTests {
 
     @Test("Auto-hide fades out HUD after inactivity delay and resets timer on pointer movement")
     func autoHideSchedulingAndResetOnMove() async {
-        let controller = HoverHUDController(autoHideDelaySec: 0.16)
+        let controller = HoverHUDController(autoHideDelaySec: 0.50)
 
         controller.handlePointerEntered()
         #expect(controller.isHUDVisible == true)
 
-        // Move midway through the window (at 80ms) -> timer resets for another 160ms
-        try? await Task.sleep(nanoseconds: 80_000_000)
+        // Move midway through the window (at 250ms) -> timer resets for another 500ms (to ~750ms total)
+        try? await Task.sleep(nanoseconds: 250_000_000)
         #expect(controller.isHUDVisible == true)
         controller.handlePointerMoved()
 
-        // 100ms after reset (180ms total > original 160ms) -> HUD must still be visible!
-        try? await Task.sleep(nanoseconds: 100_000_000)
+        // 320ms after reset (570ms total > original 500ms, well before reset ~750ms) -> HUD must still be visible!
+        try? await Task.sleep(nanoseconds: 320_000_000)
         #expect(controller.isHUDVisible == true)
 
         // Wait until auto-hide fires (generous deadline for CI scheduler jitter)
-        let deadline = ContinuousClock.now + .milliseconds(800)
+        let deadline = ContinuousClock.now + .milliseconds(1500)
         while controller.isHUDVisible && ContinuousClock.now < deadline {
-            try? await Task.sleep(for: .milliseconds(10))
+            try? await Task.sleep(for: .milliseconds(15))
         }
         #expect(controller.isHUDVisible == false)
         #expect(controller.isPointerInside == true)

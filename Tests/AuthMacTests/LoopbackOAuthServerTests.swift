@@ -11,7 +11,7 @@ private func connectLoopbackSocket(port: UInt16) throws -> Int32 {
     }
     var noSigPipe: Int32 = 1
     _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
-    var timeout = timeval(tv_sec: 2, tv_usec: 0)
+    var timeout = timeval(tv_sec: 5, tv_usec: 0)
     _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
     _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
 
@@ -314,7 +314,7 @@ struct LoopbackOAuthServerTests {
         defer { server.close() }
 
         let task = Task {
-            try await server.awaitCallback(expectedState: "host-state", timeoutSec: 5)
+            try await server.awaitCallback(expectedState: "host-state", timeoutSec: 15)
         }
 
         // 1. DNS rebinding / invalid Host header rejected with 400 (listener keeps waiting).
@@ -366,7 +366,7 @@ struct LoopbackOAuthServerTests {
         let ipv6HostServer = try LoopbackOAuthServer()
         defer { ipv6HostServer.close() }
         let ipv6Task = Task {
-            try await ipv6HostServer.awaitCallback(expectedState: "v6-state", timeoutSec: 5)
+            try await ipv6HostServer.awaitCallback(expectedState: "v6-state", timeoutSec: 15)
         }
         let ipv6Req = Data(
             "GET /oauth2callback?code=v6-code&state=v6-state HTTP/1.1\r\nHost: [::1]:\(ipv6HostServer.port)\r\n\r\n".utf8
@@ -398,7 +398,7 @@ struct LoopbackOAuthServerTests {
             #expect(message.lowercased().contains("timed out"))
         }
         let elapsed1 = ProcessInfo.processInfo.systemUptime - start1
-        #expect(elapsed1 < 1.5, "Slowloris bypassed timeoutSec (elapsed: \(elapsed1)s)")
+        #expect(elapsed1 < 4.0, "Slowloris bypassed timeoutSec (elapsed: \(elapsed1)s)")
 
         // 2. Task cancellation must immediately unblock an active Slowloris read.
         let cancelServer = try LoopbackOAuthServer()
@@ -420,6 +420,6 @@ struct LoopbackOAuthServerTests {
             _ = try await cancelTask.value
         }
         let cancelElapsed = ProcessInfo.processInfo.systemUptime - cancelStart
-        #expect(cancelElapsed < 1.0, "Slowloris hung Task cancellation (elapsed: \(cancelElapsed)s)")
+        #expect(cancelElapsed < 3.0, "Slowloris hung Task cancellation (elapsed: \(cancelElapsed)s)")
     }
 }

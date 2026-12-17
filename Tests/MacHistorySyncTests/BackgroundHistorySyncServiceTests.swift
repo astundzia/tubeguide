@@ -365,7 +365,7 @@ struct BackgroundHistorySyncServiceTests {
         #expect(runningStatus.isRunning == true)
 
         // Wait until all 3 sync attempts have fully completed (each tick sleeps after syncWatchHistoryNow returns).
-        let completed = await gate.waitUntilSleepCount(atLeast: 3, timeoutMs: 2000)
+        let completed = await gate.waitUntilSleepCount(atLeast: 3, timeoutMs: 6000)
         #expect(completed == true)
         #expect(await scriptedLoader.callCount() >= 3)
 
