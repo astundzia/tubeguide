@@ -231,6 +231,7 @@ public final class MacStudioAudioProcessor: @unchecked Sendable {
 
     private let configLock = OSAllocatedUnfairLock(initialState: DesiredConfig())
     private let telemetryLock = OSAllocatedUnfairLock(initialState: MeasuredTelemetry())
+    private let tapInputBufferOffset: Int
 
     // AudioUnits owned strictly by the render thread (except init/deinit)
     private var soundIsolationUnit: AudioUnit?
@@ -259,9 +260,10 @@ public final class MacStudioAudioProcessor: @unchecked Sendable {
     private var shortTermRing: MacEnergyRing
     private var hasReceivedSignalRender: Bool = false
 
-    public init(sampleRate: Double = 48_000.0) {
+    public init(sampleRate: Double = 48_000.0, tapInputBufferOffset: Int = 0) {
         let safeRate = (sampleRate.isFinite && sampleRate >= 8_000.0) ? sampleRate : 48_000.0
         self.sampleRate = safeRate
+        self.tapInputBufferOffset = max(0, tapInputBufferOffset)
 
         self.pingLeft = .allocate(capacity: Self.maxSupportedFrames)
         self.pingRight = .allocate(capacity: Self.maxSupportedFrames)
@@ -465,14 +467,17 @@ public final class MacStudioAudioProcessor: @unchecked Sendable {
             return
         }
         let inABL = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inputList))
-        guard !inABL.isEmpty else {
+        let inStart = tapInputBufferOffset < inABL.count ? tapInputBufferOffset : 0
+        let inCount = inABL.count - inStart
+        guard inCount > 0 else {
             zeroOutput(outABL)
             return
         }
 
-        // Fast-path chunk loop (zero allocations)
-        let inInterleaved = (inABL.count == 1 && inABL[0].mNumberChannels >= 2)
-        let inMono = (inABL.count == 1 && inABL[0].mNumberChannels == 1)
+        // Fast-path chunk loop (zero allocations). Read from `inStart` (skipping any hardware
+        // subdevice mic buffers on headsets/Studio Displays so we only process the Process Tap).
+        let inInterleaved = (inCount == 1 && inABL[inStart].mNumberChannels >= 2)
+        let inMono = (inCount == 1 && inABL[inStart].mNumberChannels == 1)
         let outInterleaved = (outABL.count == 1 && outABL[0].mNumberChannels >= 2)
         let outMono = (outABL.count == 1 && outABL[0].mNumberChannels == 1)
 
@@ -481,21 +486,21 @@ public final class MacStudioAudioProcessor: @unchecked Sendable {
             let chunk = min(totalOutFrames - frameOffset, Self.maxSupportedFrames)
 
             // 1. Copy/deinterleave input into `pingLeft`/`pingRight`
-            if inInterleaved, let raw = inABL[0].mData {
+            if inInterleaved, let raw = inABL[inStart].mData {
                 let src = raw.assumingMemoryBound(to: Float.self)
-                let stride = Int(inABL[0].mNumberChannels)
+                let stride = Int(inABL[inStart].mNumberChannels)
                 for i in 0..<chunk {
                     let base = (frameOffset + i) * stride
                     pingLeft[i] = src[base]
                     pingRight[i] = src[base + 1]
                 }
-            } else if inMono, let raw = inABL[0].mData {
+            } else if inMono, let raw = inABL[inStart].mData {
                 let src = raw.assumingMemoryBound(to: Float.self).advanced(by: frameOffset)
                 pingLeft.update(from: src, count: chunk)
                 pingRight.update(from: src, count: chunk)
-            } else if inABL.count >= 2,
-                      let rawL = inABL[0].mData,
-                      let rawR = inABL[1].mData {
+            } else if inCount >= 2,
+                      let rawL = inABL[inStart].mData,
+                      let rawR = inABL[inStart + 1].mData {
                 let srcL = rawL.assumingMemoryBound(to: Float.self).advanced(by: frameOffset)
                 let srcR = rawR.assumingMemoryBound(to: Float.self).advanced(by: frameOffset)
                 pingLeft.update(from: srcL, count: chunk)
@@ -1053,6 +1058,20 @@ public final class MacStudioAudioProcessor: @unchecked Sendable {
     }
 }
 
+// MARK: - CoreAudio Real-Time C IOProc Callback
+
+/// Lock-free C real-time CoreAudio IOProc callback.
+/// Note: We intentionally use `AudioDeviceCreateIOProcID` (C callback) rather than
+/// `AudioDeviceCreateIOProcIDWithBlock(..., nil)` because macOS drops block IOProc invocations
+/// silently when a nil dispatch queue is supplied.
+private let macStudioCoreAudioIOProc: AudioDeviceIOProc = {
+    _, _, inInputData, _, outOutputData, _, inClientData in
+    guard let inClientData else { return noErr }
+    let processor = Unmanaged<MacStudioAudioProcessor>.fromOpaque(inClientData).takeUnretainedValue()
+    processor.processAudioBufferLists(inputList: inInputData, outputList: outOutputData)
+    return noErr
+}
+
 // MARK: - CoreAudio Process Tap Engine (macOS 14.2+)
 
 /// Manages a private CoreAudio Process Tap (`AudioHardwareCreateProcessTap`) capturing ONLY
@@ -1077,6 +1096,7 @@ public final class MacAudioProcessTapEngine {
     private var tapID: AudioObjectID = AudioObjectID(kAudioObjectUnknown)
     private var aggregateDeviceID: AudioObjectID = AudioObjectID(kAudioObjectUnknown)
     private var ioProcID: AudioDeviceIOProcID?
+    private var ioProcProcessorRef: Unmanaged<MacStudioAudioProcessor>?
     private var processor: MacStudioAudioProcessor?
     private var tappedProcessIDs: Set<AudioObjectID> = []
     private var tappedOutputDeviceUID: String?
@@ -1220,7 +1240,10 @@ public final class MacAudioProcessTapEngine {
         guard monitorTask == nil else { return }
         monitorTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 500_000_000) // 2 Hz lightweight monitor
+                let intervalNs: UInt64 = (self?.snapshot.hasReceivedSignal == true)
+                    ? 1_000_000_000 // 1 Hz lightweight monitor once active & locked on
+                    : 500_000_000   // 2 Hz fast attach while waiting for WebKit.GPU
+                try? await Task.sleep(nanoseconds: intervalNs)
                 guard let self, !Task.isCancelled else { break }
                 self.pollMonitorTick()
             }
@@ -1381,19 +1404,27 @@ public final class MacAudioProcessTapEngine {
         }
 
         let nominalRate = Self.nominalSampleRate(deviceID: newAggID) ?? 48_000.0
-        let newProcessor = MacStudioAudioProcessor(sampleRate: nominalRate)
+        let subDeviceInputBuffers = Self.defaultOutputInputBufferCount()
+        let newProcessor = MacStudioAudioProcessor(
+            sampleRate: nominalRate,
+            tapInputBufferOffset: subDeviceInputBuffers
+        )
         newProcessor.setAudioMode(desiredAudioMode)
         newProcessor.setSpeechEnhancementMode(desiredSpeechMode)
         newProcessor.setContentLoudnessDb(desiredContentLoudnessDb)
         newProcessor.setVolume(desiredVolume)
         newProcessor.setMuted(desiredMuted)
 
+        let retainedRef = Unmanaged.passRetained(newProcessor)
         var newIOProcID: AudioDeviceIOProcID?
-        let ioStatus = AudioDeviceCreateIOProcIDWithBlock(&newIOProcID, newAggID, nil) {
-            _, inInputData, _, outOutputData, _ in
-            newProcessor.processAudioBufferLists(inputList: inInputData, outputList: outOutputData)
-        }
+        let ioStatus = AudioDeviceCreateIOProcID(
+            newAggID,
+            macStudioCoreAudioIOProc,
+            retainedRef.toOpaque(),
+            &newIOProcID
+        )
         guard ioStatus == noErr, let validIOProc = newIOProcID else {
+            retainedRef.release()
             AudioHardwareDestroyAggregateDevice(newAggID)
             AudioHardwareDestroyProcessTap(newTapID)
             publishSnapshot(
@@ -1408,6 +1439,7 @@ public final class MacAudioProcessTapEngine {
         let startStatus = AudioDeviceStart(newAggID, validIOProc)
         guard startStatus == noErr else {
             AudioDeviceDestroyIOProcID(newAggID, validIOProc)
+            retainedRef.release()
             AudioHardwareDestroyAggregateDevice(newAggID)
             AudioHardwareDestroyProcessTap(newTapID)
             publishSnapshot(
@@ -1422,6 +1454,7 @@ public final class MacAudioProcessTapEngine {
         self.tapID = newTapID
         self.aggregateDeviceID = newAggID
         self.ioProcID = validIOProc
+        self.ioProcProcessorRef = retainedRef
         self.processor = newProcessor
         self.tappedProcessIDs = processSet
         self.tappedOutputDeviceUID = outputUID
@@ -1441,6 +1474,8 @@ public final class MacAudioProcessTapEngine {
             AudioDeviceDestroyIOProcID(aggregateDeviceID, procID)
         }
         ioProcID = nil
+        ioProcProcessorRef?.release()
+        ioProcProcessorRef = nil
 
         if aggregateDeviceID != AudioObjectID(kAudioObjectUnknown) {
             AudioHardwareDestroyAggregateDevice(aggregateDeviceID)
@@ -1541,6 +1576,11 @@ public final class MacAudioProcessTapEngine {
     }
 
     private nonisolated static func defaultOutputDeviceUID() -> String? {
+        guard let deviceID = defaultOutputDeviceID() else { return nil }
+        return stringProperty(objectID: deviceID, selector: kAudioDevicePropertyDeviceUID)
+    }
+
+    private nonisolated static func defaultOutputDeviceID() -> AudioObjectID? {
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDefaultOutputDevice,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -1552,7 +1592,34 @@ public final class MacAudioProcessTapEngine {
               deviceID != AudioObjectID(kAudioObjectUnknown) else {
             return nil
         }
-        return stringProperty(objectID: deviceID, selector: kAudioDevicePropertyDeviceUID)
+        return deviceID
+    }
+
+    /// Returns how many input `AudioBuffer`s the default output hardware device itself exposes
+    /// (0 for pure DACs/speakers, >= 1 for combined headsets/displays with microphones) so the
+    /// aggregate device IOProc skips subdevice mic buffers and reads strictly from the Process Tap.
+    private nonisolated static func defaultOutputInputBufferCount() -> Int {
+        guard let deviceID = defaultOutputDeviceID() else { return 0 }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreamConfiguration,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var byteSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(deviceID, &addr, 0, nil, &byteSize) == noErr,
+              byteSize >= UInt32(MemoryLayout<AudioBufferList>.size) else {
+            return 0
+        }
+        let raw = UnsafeMutableRawPointer.allocate(
+            byteCount: Int(byteSize),
+            alignment: MemoryLayout<AudioBufferList>.alignment
+        )
+        defer { raw.deallocate() }
+        guard AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &byteSize, raw) == noErr else {
+            return 0
+        }
+        let abl = UnsafeMutableAudioBufferListPointer(raw.assumingMemoryBound(to: AudioBufferList.self))
+        return abl.count
     }
 
     private nonisolated static func nominalSampleRate(deviceID: AudioObjectID) -> Double? {

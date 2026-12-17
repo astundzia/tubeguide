@@ -719,6 +719,32 @@ struct BackgroundHistorySyncServiceTests {
         </html>
         """
     }
+
+    @Test("syncWatchHistoryNow skips videos recorded in PausedWatchHistoryRegistry while importing other YouTube history entries")
+    func skipsPausedWatchIgnoredVideoIdsDuringHistorySync() async throws {
+        let store = try SQLiteDatabaseStore(inMemory: true)
+        let clock = FixedClock(nowUnix: 1_765_960_000)
+
+        // User had TubeGuide playing 'bg_ignored_01' while "Don't Record Watch History" was enabled
+        _ = await PausedWatchHistoryRegistry.add(videoId: "bg_ignored_01", in: store, now: clock.nowUnix)
+
+        // Later, YouTube /feed/history contains both the ignored background video and a video watched on phone
+        let loader = ScriptedHistoryPageLoader(responses: [
+            .success(Self.makeHistoryHTML(entries: [
+                (videoId: "bg_ignored_01", length: "20:00", percent: 95),
+                (videoId: "phone_watch_02", length: "15:00", percent: 80)
+            ]))
+        ])
+
+        let service = BackgroundHistorySyncService(store: store, pageLoader: loader, clock: clock)
+        let syncedCount = try await service.syncWatchHistoryNow()
+
+        #expect(syncedCount == 1)
+        #expect(try await store.fetchWatchHistory(videoId: "bg_ignored_01") == nil)
+        let phoneWatch = try #require(try await store.fetchWatchHistory(videoId: "phone_watch_02"))
+        #expect(phoneWatch.percentWatched == 80)
+        #expect(phoneWatch.source == .ytHistorySync)
+    }
 }
 
 private actor ScriptedHistoryPageLoader: HistoryPageLoading {

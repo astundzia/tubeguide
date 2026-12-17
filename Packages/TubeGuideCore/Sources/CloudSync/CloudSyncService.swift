@@ -89,16 +89,16 @@ public actor CloudSyncService: CloudSyncing {
         }
 
         do {
-            try await performPushPhase()
+            let (timestamps, snapshots) = try await loadSyncMetadata()
+            _ = try await performPushPhase(timestamps: timestamps, snapshots: snapshots)
             let now = clock.nowUnix
             try await saveLastSyncedAt(now)
             lastErrorMessage = nil
-            let remainingPending = try await computePendingLocalEnvelopes().count
             return CloudSyncStatus(
                 isEnabled: true,
                 accountAvailable: true,
                 lastSyncedAt: now,
-                pendingChangesCount: remainingPending,
+                pendingChangesCount: 0,
                 lastError: nil
             )
         } catch {
@@ -136,11 +136,18 @@ public actor CloudSyncService: CloudSyncing {
         }
 
         do {
-            try await performPullPhase()
+            let (timestamps, snapshots) = try await loadSyncMetadata()
+            let updatedMeta = try await performPullPhase(
+                timestamps: timestamps,
+                snapshots: snapshots
+            )
             let now = clock.nowUnix
             try await saveLastSyncedAt(now)
             lastErrorMessage = nil
-            let remainingPending = try await computePendingLocalEnvelopes().count
+            let remainingPending = try await computePendingLocalEnvelopes(
+                timestamps: updatedMeta.timestamps,
+                snapshots: updatedMeta.snapshots
+            ).count
             return CloudSyncStatus(
                 isEnabled: true,
                 accountAvailable: true,
@@ -185,8 +192,7 @@ public actor CloudSyncService: CloudSyncing {
         do {
             let savedLastSync = try await loadLastSyncedAt()
             let savedToken = try await loadChangeToken()
-            let savedSnapshots = try await loadRecordSnapshots()
-            let savedTimestamps = try await loadRecordTimestamps()
+            let (savedTimestamps, savedSnapshots) = try await loadSyncMetadata()
             let isInitialSync = savedLastSync == nil
                 && savedToken == nil
                 && savedSnapshots.isEmpty
@@ -195,21 +201,27 @@ public actor CloudSyncService: CloudSyncing {
             // Always pull before pushing so newer remote edits, tombstones, and existing cloud
             // state from other Macs are reconciled before emitting local deltas (prevents offline
             // edits or fresh 2nd-Mac starter-theme defaults from overwriting remote state).
-            try await performPullPhase(
+            // Reuse in-memory `(timestamps, snapshots)` across pull -> push so we never re-decode
+            // multi-megabyte watch-history snapshot JSON 4x per sync.
+            let afterPull = try await performPullPhase(
                 ignoreSavedToken: false,
                 preferRemote: false,
-                preferRemoteOverStarterDefaults: isInitialSync
+                preferRemoteOverStarterDefaults: isInitialSync,
+                timestamps: savedTimestamps,
+                snapshots: savedSnapshots
             )
-            try await performPushPhase()
+            _ = try await performPushPhase(
+                timestamps: afterPull.timestamps,
+                snapshots: afterPull.snapshots
+            )
             let now = clock.nowUnix
             try await saveLastSyncedAt(now)
             lastErrorMessage = nil
-            let remainingPending = try await computePendingLocalEnvelopes().count
             return CloudSyncStatus(
                 isEnabled: true,
                 accountAvailable: true,
                 lastSyncedAt: now,
-                pendingChangesCount: remainingPending,
+                pendingChangesCount: 0,
                 lastError: nil
             )
         } catch {
@@ -238,11 +250,20 @@ public actor CloudSyncService: CloudSyncing {
         }
 
         do {
-            try await performPullPhase(ignoreSavedToken: true, preferRemote: true)
+            let (timestamps, snapshots) = try await loadSyncMetadata()
+            let afterPull = try await performPullPhase(
+                ignoreSavedToken: true,
+                preferRemote: true,
+                timestamps: timestamps,
+                snapshots: snapshots
+            )
             let now = clock.nowUnix
             try await saveLastSyncedAt(now)
             lastErrorMessage = nil
-            let remainingPending = try await computePendingLocalEnvelopes().count
+            let remainingPending = try await computePendingLocalEnvelopes(
+                timestamps: afterPull.timestamps,
+                snapshots: afterPull.snapshots
+            ).count
             return CloudSyncStatus(
                 isEnabled: true,
                 accountAvailable: true,
@@ -259,16 +280,26 @@ public actor CloudSyncService: CloudSyncing {
 
     // MARK: - Push Phase
 
-    private func performPushPhase() async throws {
-        var timestamps = try await loadRecordTimestamps()
-        var snapshots = try await loadRecordSnapshots()
+    private func loadSyncMetadata() async throws -> (timestamps: [String: Int], snapshots: [String: CloudSyncRecordEnvelope]) {
+        let timestamps = try await loadRecordTimestamps()
+        let snapshots = try await loadRecordSnapshots()
+        return (timestamps, snapshots)
+    }
+
+    @discardableResult
+    private func performPushPhase(
+        timestamps initialTimestamps: [String: Int],
+        snapshots initialSnapshots: [String: CloudSyncRecordEnvelope]
+    ) async throws -> (timestamps: [String: Int], snapshots: [String: CloudSyncRecordEnvelope]) {
+        var timestamps = initialTimestamps
+        var snapshots = initialSnapshots
         let pendingEnvelopes = try await computePendingLocalEnvelopes(
             timestamps: timestamps,
             snapshots: snapshots
         )
 
         guard !pendingEnvelopes.isEmpty else {
-            return
+            return (timestamps, snapshots)
         }
 
         try await transport.pushRecords(pendingEnvelopes)
@@ -279,6 +310,7 @@ public actor CloudSyncService: CloudSyncing {
         }
 
         try await persistRecordMetadata(timestamps: timestamps, snapshots: snapshots)
+        return (timestamps, snapshots)
     }
 
     // MARK: - Pull Phase (FK-Safe Ordered LWW Application)
@@ -286,14 +318,16 @@ public actor CloudSyncService: CloudSyncing {
     private func performPullPhase(
         ignoreSavedToken: Bool = false,
         preferRemote: Bool = false,
-        preferRemoteOverStarterDefaults: Bool = false
-    ) async throws {
+        preferRemoteOverStarterDefaults: Bool = false,
+        timestamps initialTimestamps: [String: Int],
+        snapshots initialSnapshots: [String: CloudSyncRecordEnvelope]
+    ) async throws -> (timestamps: [String: Int], snapshots: [String: CloudSyncRecordEnvelope]) {
         let savedToken = ignoreSavedToken ? nil : (try await loadChangeToken())
         let (rawRemoteRecords, nextToken) = try await transport.pullRecords(sinceToken: savedToken)
         let remoteRecords = rawRemoteRecords.filter(\.isSupportedSchemaVersion)
 
-        var timestamps = try await loadRecordTimestamps()
-        var snapshots = try await loadRecordSnapshots()
+        var timestamps = initialTimestamps
+        var snapshots = initialSnapshots
 
         if !remoteRecords.isEmpty {
             // Compute local effective timestamps for any uncommitted local mutations so stale
@@ -487,14 +521,28 @@ public actor CloudSyncService: CloudSyncing {
                 recordApplied(envelope, timestamps: &timestamps, snapshots: &snapshots)
             }
 
-            // Pass 6: Watch history ledger (no FK to videos table).
+            // Pass 6: Watch history ledger (no FK to videos table) — batch upserts in a single
+            // SQLite transaction so pulling 15k-50k Takeout entries completes in milliseconds.
+            var watchEntriesToUpsert: [WatchHistoryEntry] = []
+            var watchIdsToDelete: [String] = []
+            watchEntriesToUpsert.reserveCapacity(watchLedgerRecords.count)
+
             for envelope in watchLedgerRecords {
                 guard case .watchLedger(let entry) = envelope.payload else { continue }
                 if envelope.isDeleted {
-                    try await store.deleteWatchHistory(videoId: entry.videoId)
+                    watchIdsToDelete.append(entry.videoId)
                 } else {
-                    try await store.upsertWatchHistory(entry)
+                    watchEntriesToUpsert.append(entry)
                 }
+            }
+            if !watchEntriesToUpsert.isEmpty {
+                try await store.upsertWatchHistoryBatch(watchEntriesToUpsert)
+            }
+            for videoId in watchIdsToDelete {
+                try await store.deleteWatchHistory(videoId: videoId)
+            }
+            for envelope in watchLedgerRecords {
+                guard case .watchLedger = envelope.payload else { continue }
                 recordApplied(envelope, timestamps: &timestamps, snapshots: &snapshots)
             }
 
@@ -504,6 +552,7 @@ public actor CloudSyncService: CloudSyncing {
         if let nextToken {
             try await saveChangeToken(nextToken)
         }
+        return (timestamps, snapshots)
     }
 
     // MARK: - FK-Safe Apply Helpers

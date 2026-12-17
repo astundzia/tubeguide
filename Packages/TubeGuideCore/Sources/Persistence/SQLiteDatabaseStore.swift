@@ -921,6 +921,12 @@ extension SQLiteDatabaseStore {
         return results
     }
 
+    public func countVideos() async throws -> Int {
+        let stmt = try connection.prepare("SELECT COUNT(*) FROM videos;")
+        guard try stmt.step() else { return 0 }
+        return Int(stmt.columnInt64(0))
+    }
+
     public func fetchCandidateVideos() async throws -> [Video] {
         let stmt = try connection.prepare("""
             SELECT \(Self.videoSelectColumns)

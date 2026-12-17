@@ -28,6 +28,7 @@ public struct FullScreenPlayerView<PlayerSurface: View>: View {
     public let onToggleSubscribe: (() -> Void)?
     public let onRestartFromBeginning: (() -> Void)?
     public let onMarkAsWatched: (() -> Void)?
+    public let onToggleRecordWatchHistory: (() -> Void)?
     public let onToggleAllowReplay: ((String, Bool) -> Void)?
     public let onOpenOnYouTube: ((URL) -> Void)?
     public let onCopyVideoURL: ((String) -> Void)?
@@ -56,6 +57,7 @@ public struct FullScreenPlayerView<PlayerSurface: View>: View {
         onToggleSubscribe: (() -> Void)? = nil,
         onRestartFromBeginning: (() -> Void)? = nil,
         onMarkAsWatched: (() -> Void)? = nil,
+        onToggleRecordWatchHistory: (() -> Void)? = nil,
         onToggleAllowReplay: ((String, Bool) -> Void)? = nil,
         onOpenOnYouTube: ((URL) -> Void)? = nil,
         onCopyVideoURL: ((String) -> Void)? = nil,
@@ -82,6 +84,7 @@ public struct FullScreenPlayerView<PlayerSurface: View>: View {
         self.onToggleSubscribe = onToggleSubscribe
         self.onRestartFromBeginning = onRestartFromBeginning
         self.onMarkAsWatched = onMarkAsWatched
+        self.onToggleRecordWatchHistory = onToggleRecordWatchHistory
         self.onToggleAllowReplay = onToggleAllowReplay
         self.onOpenOnYouTube = onOpenOnYouTube
         self.onCopyVideoURL = onCopyVideoURL
@@ -139,6 +142,7 @@ public struct FullScreenPlayerView<PlayerSurface: View>: View {
                 onToggleSubscribe: onToggleSubscribe,
                 onRestartFromBeginning: onRestartFromBeginning,
                 onMarkAsWatched: onMarkAsWatched,
+                onToggleRecordWatchHistory: onToggleRecordWatchHistory,
                 onToggleAllowReplay: onToggleAllowReplay,
                 onOpenOnYouTube: onOpenOnYouTube,
                 onCopyVideoURL: onCopyVideoURL,
@@ -174,6 +178,26 @@ public struct FullScreenPlayerView<PlayerSurface: View>: View {
                 if !guideViewModel.numericTuneBuffer.isEmpty {
                     numericTuneOverlay(buffer: guideViewModel.numericTuneBuffer)
                         .transition(.opacity)
+                }
+
+                if !guideViewModel.settings.recordWatchHistory && !controller.isHUDVisible {
+                    HStack(spacing: 5) {
+                        Image(systemName: "eye.slash.fill")
+                            .font(.system(size: 10, weight: .bold))
+                        Text("HISTORY PAUSED")
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    }
+                    .foregroundStyle(BroadcastTheme.premiumGold)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(Color.black.opacity(0.68))
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(BroadcastTheme.premiumGold.opacity(0.55), lineWidth: 1)
+                    )
                 }
 
                 Spacer()

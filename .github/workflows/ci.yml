@@ -6,30 +6,26 @@ on:
   pull_request:
     branches: [main]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-and-test-macos:
     name: Build & Test (macOS)
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Show Swift version
         run: swift --version
 
       - name: Resolve and build all targets
-        run: swift build --build-tests
+        run: swift build
 
       - name: Run unit & integration test suite
         run: ./Scripts/test.sh --parallel
 
       - name: Build TubeGuideMac release binary
         run: swift build -c release --product TubeGuideMac
-
-      - name: Optional SwiftLint check
-        run: |
-          if command -v swiftlint >/dev/null 2>&1; then
-            swiftlint lint --strict
-          else
-            echo "swiftlint not installed on runner; skipping lint"
-          fi

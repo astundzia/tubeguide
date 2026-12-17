@@ -16,8 +16,8 @@ A macOS app that turns your YouTube subscriptions into an old-school cable TV gu
 - **Quick curation from the player or timeline:**
   - Click any video in the grid to swap it into the player right away.
   - Hover a video in the timeline to get a quick title/description preview right next to it.
-  - Right-click a slot (or press `N` / click **Skip Video**) to skip it once, hide it for 30 days, or skip it forever inside TubeGuide (it never touches your YouTube history or likes).
-  - Mark a video as watched from the timeline or the player's `•••` menu.
+  - Right-click a slot (or press `N` / click **Skip Video**) to skip it once, hide it for 30 days, skip it forever, or **Mark as Watched (100%)** inside TubeGuide (it never touches your YouTube history or likes).
+  - Mark a video as **Watched (100%)** right from the **Now Airing** panel, the **Skip Video** popup, the player's `•••` menu, timeline right-click, or the **Watch History** tab.
   - Hide a creator from a single theme or block a channel globally (with a confirmation dialog and a 6-second Undo banner). Blocking a channel immediately clears every upcoming video from that channel off your timelines.
 
 **Real-Time Volume Normalization & AI Speech Restoration**
@@ -32,15 +32,16 @@ A macOS app that turns your YouTube subscriptions into an old-school cable TV gu
 
 **Watch History & Smart Scheduling**
 - Tracks what you finish locally, pulls your recent YouTube watch history in the background from `/feed/history` so videos you already watched on your phone don't show up again, and supports one-time Google Takeout `watch-history.json` imports.
+- **Record Watch History / Don't Record Watch History toggle:** Click **Record History** in the top bar (or in the player `•••` menu, Watch History tab, Settings, or REST API) to switch to **History Paused** whenever you leave TubeGuide running in the background and walk away. Videos played while paused won't get marked watched locally and won't be pulled back in as watched by YouTube's `/feed/history` sync later.
 - Can scan your watch history to suggest starter themes and channel groupings automatically.
 - Local SQLite cache + zero-quota Atom RSS polling keep YouTube API usage very low (more detail below).
 
 **Private iCloud Sync**
-- Syncs themes, channel lists, blocklists, settings, watch history, and live guide snapshots across your Macs via iCloud Drive (or CloudKit on Developer ID signed builds).
+- Syncs themes, channel lists, blocklists, settings, Takeout & local watch history, compressed video/channel metadata caches, and live guide snapshots across your Macs via iCloud Drive (or CloudKit on Developer ID signed builds).
 - Optionally syncs your Google/YouTube sign-in sessions so a second Mac can load the exact same TV guide in one click. Read the security notes below before turning that option on.
 
 **Local REST API (Bitfocus Companion)**
-- Runs a small local HTTP REST API with Bearer token auth so you can control playback, skip, block, change channels, mute, adjust volume, toggle captions, switch voice AI modes, or subscribe from **Bitfocus Companion** on a Stream Deck or from scripts.
+- Runs a small local HTTP REST API with Bearer token auth and simple zero-body KISS endpoints (`channel/next`, `channel/previous`, `skip/30d`, `mark-watched`, `record-history`, `volume/up`, `volume/down`, `mute`, `captions`, `voice-enhance`, etc.) so you can wire up buttons in **Bitfocus Companion** on a Stream Deck without messing with JSON payloads.
 
 ## Why I Made This
 
@@ -89,6 +90,8 @@ You can watch your live daily UTC quota usage in **Settings -> Account & Sync**.
 
 I built the local REST API because I wanted to control TubeGuide from **[Bitfocus Companion](https://bitfocus.io/companion)** on a Stream Deck without touching the mouse or keyboard. It works great if TubeGuide is running on a second monitor or a Mac plugged into a TV.
 
+For full JSON request bodies, responses, and copy-paste `curl` commands for every single endpoint, see **[`REST_API.md`](REST_API.md)**.
+
 ### Setup
 
 1. Open **Settings -> General -> Remote Control REST API**.
@@ -99,30 +102,57 @@ I built the local REST API because I wanted to control TubeGuide from **[Bitfocu
 
 1. Add a **Generic HTTP (`generic-http`)** connection in Companion with Base URL `http://127.0.0.1:17842` (or your Mac's LAN IP).
 2. Add an **HTTP: POST** action to a button:
-   - **URI:** `/api/v1/player/skip` (or any endpoint below)
-   - **Header input (JSON):** `{"Authorization": "Bearer YOUR_TOKEN_HERE", "Content-Type": "application/json"}`
-   - **Body:** `{"scope": "thirtyDays"}` (or `{}` for simple toggles)
+   - **URI:** `/api/v1/player/channel/next` (or any KISS endpoint below; no JSON body needed!)
+   - **Header input (JSON):** `{"Authorization": "Bearer YOUR_TOKEN_HERE"}`
+   - **Body:** leave blank (or pass JSON for advanced options like specific channel IDs or exact volume percentages)
 
 ### Endpoints
 
 Every request must include `Authorization: Bearer <token>`. Missing or wrong tokens get `401 Unauthorized`.
 
+**KISS Zero-Body Shortcuts (great for Bitfocus Companion / Stream Deck):**
+
+| Method | Endpoint | What it does |
+| --- | --- | --- |
+| `POST` | `/api/v1/player/channel/next` | Surf to next channel (`+1`) |
+| `POST` | `/api/v1/player/channel/previous` (or `/prev`) | Surf to previous channel (`-1`) |
+| `POST` | `/api/v1/player/channel/<number>` | Jump straight to a channel number (for example `/api/v1/player/channel/6`) |
+| `POST` | `/api/v1/player/untune` | Stop watching the active channel without marking videos watched |
+| `POST` | `/api/v1/player/skip` (or `/skip/once`) | Skip current video once |
+| `POST` | `/api/v1/player/skip/30d` | Hide current video for 30 days in TubeGuide |
+| `POST` | `/api/v1/player/skip/forever` | Never show current video again in TubeGuide |
+| `POST` | `/api/v1/player/mark-watched` | Mark current video as 100% watched and advance to next |
+| `POST` | `/api/v1/player/record-history` | Toggle Record Watch History / History Paused |
+| `POST` | `/api/v1/player/record-history/on` | Resume recording watch history |
+| `POST` | `/api/v1/player/record-history/off` | Pause recording watch history (Don't Record Watch History) |
+| `POST` | `/api/v1/player/pause` | Pause playback |
+| `POST` | `/api/v1/player/play` | Resume playback |
+| `POST` | `/api/v1/player/toggle-play` | Toggle play/pause |
+| `POST` | `/api/v1/player/mute` | Toggle mute |
+| `POST` | `/api/v1/player/volume/up` | Increase volume by 5% |
+| `POST` | `/api/v1/player/volume/down` | Decrease volume by 5% |
+| `POST` | `/api/v1/player/captions` | Toggle closed captions |
+| `POST` | `/api/v1/player/audio-norm` | Cycle volume normalization mode |
+| `POST` | `/api/v1/player/voice-enhance` | Cycle AI voice isolation / dialogue clarity mode |
+| `POST` | `/api/v1/player/subscribe` | Toggle subscribe / unsubscribe on current channel |
+
+**Status & JSON-Parameterized Endpoints:**
+
 | Method | Endpoint | JSON Body | What it does |
 | --- | --- | --- | --- |
-| `GET` | `/api/v1/status` | (none) | Playback state, mute, volume, captions, audio norm, voice AI, active channel, Now Airing, Next Up |
+| `GET` | `/api/v1/status` | (none) | Playback state, mute, volume, captions, `recordWatchHistory`, audio norm, voice AI, active channel, Now Airing, Next Up |
 | `GET` | `/api/v1/channels` | (none) | List active themed channels and what's currently airing on each |
 | `POST` | `/api/v1/player/skip` | `{"scope": "once" \| "thirtyDays" \| "forever"}` (optional `themeId`, `videoId`) | Skip current video or a specific timeline slot inside TubeGuide |
 | `POST` | `/api/v1/player/block` | `{"scope": "theme" \| "global"}` (optional `channelId`, `themeId`) | Hide creator from current theme or block channel across all themes |
 | `POST` | `/api/v1/player/channel` | `{"channelNumber": 6}` or `{"themeId": "..."}` or `{"delta": 1}` or `{"untune": true}` | Tune by channel number/ID, surf up (`+1`) / down (`-1`), or untune |
-| `POST` | `/api/v1/player/pause` | `{}` | Pause playback |
-| `POST` | `/api/v1/player/play` | `{}` | Resume playback |
-| `POST` | `/api/v1/player/toggle-play` | `{}` | Toggle play/pause |
-| `POST` | `/api/v1/player/mute` | `{}` or `{"muted": true \| false}` | Toggle or set mute |
-| `POST` | `/api/v1/player/volume` | `{"volume": 0.65}` or `{"percent": 65}` | Set volume (`0.0-1.0` or `0-100`) |
-| `POST` | `/api/v1/player/audio-norm` | `{}` or `{"mode": "off" \| "standard_broadcast" \| "late_night_boost" \| "attenuate_only"}` | Cycle or set volume normalization |
-| `POST` | `/api/v1/player/captions` | `{}` or `{"enabled": true \| false}` | Toggle or set closed captions |
-| `POST` | `/api/v1/player/voice-enhance` | `{}` or `{"mode": "off" \| "voice_isolation" \| "dialogue_clarity"}` | Cycle or set AI voice isolation / dialogue clarity |
-| `POST` | `/api/v1/player/subscribe` | `{}` or `{"subscribed": true \| false, "channelId": "..."}` | Toggle or set subscription on current (or specified) channel |
+| `POST` | `/api/v1/player/mute` | `{"muted": true \| false}` | Explicitly set mute state |
+| `POST` | `/api/v1/player/volume` | `{"volume": 0.65}` or `{"percent": 65}` | Set exact volume (`0.0-1.0` or `0-100`) |
+| `POST` | `/api/v1/player/audio-norm` | `{"mode": "off" \| "standard_broadcast" \| "late_night_boost" \| "attenuate_only"}` | Set specific volume normalization mode |
+| `POST` | `/api/v1/player/captions` | `{"enabled": true \| false}` | Explicitly enable/disable closed captions |
+| `POST` | `/api/v1/player/voice-enhance` | `{"mode": "off" \| "voice_isolation" \| "dialogue_clarity"}` | Set specific AI voice isolation / dialogue clarity mode |
+| `POST` | `/api/v1/player/subscribe` | `{"subscribed": true \| false, "channelId": "..."}` | Explicitly subscribe/unsubscribe on current (or specified) channel |
+| `POST` | `/api/v1/player/record-history` | `{"enabled": true \| false}` | Explicitly enable or pause watch history recording |
+| `POST` | `/api/v1/player/mark-watched` | `{"videoId": "..."}` | Mark a specific video (or active video) 100% watched |
 
 ### Example `curl` commands
 
@@ -133,17 +163,17 @@ export TG_TOKEN="paste-your-token-here"
 # Check status
 curl -s "$TG_URL/api/v1/status" -H "Authorization: Bearer $TG_TOKEN"
 
-# Skip current video for 30 days
-curl -X POST "$TG_URL/api/v1/player/skip" \
-  -H "Authorization: Bearer $TG_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"scope":"thirtyDays"}'
+# Next / previous channel (zero-body KISS endpoints)
+curl -X POST "$TG_URL/api/v1/player/channel/next" -H "Authorization: Bearer $TG_TOKEN"
+curl -X POST "$TG_URL/api/v1/player/channel/previous" -H "Authorization: Bearer $TG_TOKEN"
+curl -X POST "$TG_URL/api/v1/player/channel/6" -H "Authorization: Bearer $TG_TOKEN"
 
-# Next channel
-curl -X POST "$TG_URL/api/v1/player/channel" \
-  -H "Authorization: Bearer $TG_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"delta":1}'
+# Skip current video for 30 days, or mark it 100% watched
+curl -X POST "$TG_URL/api/v1/player/skip/30d" -H "Authorization: Bearer $TG_TOKEN"
+curl -X POST "$TG_URL/api/v1/player/mark-watched" -H "Authorization: Bearer $TG_TOKEN"
+
+# Pause watch history recording when walking away
+curl -X POST "$TG_URL/api/v1/player/record-history/off" -H "Authorization: Bearer $TG_TOKEN"
 
 # Turn on Dialogue Clarity AI mode (for noisy/interrogation audio)
 curl -X POST "$TG_URL/api/v1/player/voice-enhance" \
@@ -151,10 +181,8 @@ curl -X POST "$TG_URL/api/v1/player/voice-enhance" \
   -H "Content-Type: application/json" \
   -d '{"mode":"dialogue_clarity"}'
 
-# Toggle closed captions
-curl -X POST "$TG_URL/api/v1/player/captions" -H "Authorization: Bearer $TG_TOKEN"
-
-# Set volume to 50%
+# Volume up / down, or set exact percent
+curl -X POST "$TG_URL/api/v1/player/volume/up" -H "Authorization: Bearer $TG_TOKEN"
 curl -X POST "$TG_URL/api/v1/player/volume" \
   -H "Authorization: Bearer $TG_TOKEN" \
   -H "Content-Type: application/json" \
@@ -201,8 +229,8 @@ cd tubeguide
 ./Scripts/test.sh
 
 # Build TubeGuide.app and a local DMG
-./Scripts/Release/build_app_bundle.sh --version 1.0.1
-./Scripts/Release/package_dmg.sh --version 1.0.1 --skip-notarize
+./Scripts/Release/build_app_bundle.sh --version 1.0.2
+./Scripts/Release/package_dmg.sh --version 1.0.2 --skip-notarize
 open dist/TubeGuide.app
 ```
 

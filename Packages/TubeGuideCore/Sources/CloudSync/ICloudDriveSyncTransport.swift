@@ -248,6 +248,7 @@ public actor ICloudDriveSyncTransport: CloudSyncTransport, GuideSnapshotTranspor
     private let decoder: JSONDecoder
     private var highestKnownLedgerRevision: UInt64 = 0
     private var highestKnownSnapshotRevision: UInt64 = 0
+    private var highestKnownCatalogRevision: UInt64 = 0
 
     /// Default base directory used for iCloud Drive resolution on macOS (`~`) or
     /// fallback caches storage on non-macOS Apple platforms (tvOS/iOS).
@@ -630,6 +631,98 @@ public actor ICloudDriveSyncTransport: CloudSyncTransport, GuideSnapshotTranspor
         return byId.values.sorted { $0.channelId < $1.channelId }
     }
 
+    // MARK: - Compressed Per-Device Media Catalog Sync (Videos & Channels)
+
+    /// Writes this device's full cached channels & videos catalog (including Takeout metadata)
+    /// as a zlib-compressed file (`video-catalogs/<deviceId>.json.zlib`) with monotonic revisions.
+    public func saveMediaCatalog(_ catalog: CloudMediaCatalog) async throws {
+        guard await checkAccountAvailability() else {
+            throw DomainError.syncError("iCloud Drive is unavailable on this Mac.")
+        }
+        guard !catalog.videos.isEmpty || !catalog.channels.isEmpty else { return }
+
+        let dir = try await ensureVideoCatalogsDirectory()
+        let ownFileURL = dir.appendingPathComponent("\(deviceId).json.zlib", isDirectory: false)
+        try await ensureNotEvictedPlaceholder(at: ownFileURL)
+
+        var stamped = catalog
+        stamped.deviceId = deviceId
+        if let existingCompressed = try await readCoordinatedData(at: ownFileURL),
+           let existingRaw = Self.decompressZlib(existingCompressed),
+           let existing = try? decoder.decode(CloudMediaCatalog.self, from: existingRaw) {
+            guard existing.schemaVersion <= CloudMediaCatalog.currentSchemaVersion else {
+                throw DomainError.syncError(
+                    "Own iCloud Drive video catalog '\(ownFileURL.lastPathComponent)' uses newer schemaVersion \(existing.schemaVersion); refusing to downgrade."
+                )
+            }
+            highestKnownCatalogRevision = max(highestKnownCatalogRevision, existing.revision)
+            stamped.revision = max(catalog.revision, existing.revision + 1, highestKnownCatalogRevision + 1)
+        } else {
+            stamped.revision = max(catalog.revision, highestKnownCatalogRevision + 1, 1)
+        }
+
+        let jsonData: Data
+        do {
+            jsonData = try encoder.encode(stamped)
+        } catch {
+            throw DomainError.syncError("Failed to encode Media Catalog: \(error.localizedDescription)")
+        }
+        guard let compressed = Self.compressZlib(jsonData) else {
+            throw DomainError.syncError("Failed to compress Media Catalog.")
+        }
+        try await writeCoordinatedData(compressed, to: ownFileURL)
+        highestKnownCatalogRevision = max(highestKnownCatalogRevision, stamped.revision)
+    }
+
+    /// Reads all peer Macs' compressed video & channel catalogs from `video-catalogs/*.json.zlib`.
+    public func loadPeerMediaCatalogs(excludingOwnDevice: Bool) async -> [CloudMediaCatalog] {
+        guard await checkAccountAvailability() else { return [] }
+        let dir = videoCatalogsDirectoryURL
+        let urls: [URL] = await Self.runOffCooperativePool { () -> [URL] in
+            let fm = FileManager.default
+            guard fm.fileExists(atPath: dir.path) else { return [] }
+            let entries = (try? fm.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: nil,
+                options: [.skipsSubdirectoryDescendants]
+            )) ?? []
+            var files: [URL] = []
+            for url in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                if url.pathExtension == "icloud" {
+                    try? fm.startDownloadingUbiquitousItem(at: url)
+                    continue
+                }
+                if url.lastPathComponent.hasSuffix(".json.zlib") {
+                    files.append(url)
+                }
+            }
+            return files
+        }
+
+        var catalogs: [CloudMediaCatalog] = []
+        for url in urls {
+            if let compressed = try? await readCoordinatedData(at: url),
+               let raw = Self.decompressZlib(compressed),
+               let catalog = try? decoder.decode(CloudMediaCatalog.self, from: raw),
+               catalog.schemaVersion >= 1,
+               catalog.schemaVersion <= CloudMediaCatalog.currentSchemaVersion {
+                if excludingOwnDevice && catalog.deviceId == deviceId {
+                    continue
+                }
+                catalogs.append(catalog)
+            }
+        }
+        return catalogs
+    }
+
+    private static func compressZlib(_ data: Data) -> Data? {
+        (try? (data as NSData).compressed(using: .zlib)) as Data?
+    }
+
+    private static func decompressZlib(_ data: Data) -> Data? {
+        (try? (data as NSData).decompressed(using: .zlib)) as Data?
+    }
+
     /// Saves Google Desktop ("installed app") OAuth client ID/secret metadata to private iCloud Drive
     /// (`oauth-client-v1.json`) with `0600` owner-only POSIX permissions. User OAuth access and refresh
     /// tokens remain strictly local and are never written here.
@@ -837,6 +930,10 @@ public actor ICloudDriveSyncTransport: CloudSyncTransport, GuideSnapshotTranspor
         syncDirectoryURL.appendingPathComponent("guide-snapshots", isDirectory: true)
     }
 
+    private var videoCatalogsDirectoryURL: URL {
+        syncDirectoryURL.appendingPathComponent("video-catalogs", isDirectory: true)
+    }
+
     private var authSessionsDirectoryURL: URL {
         syncDirectoryURL.appendingPathComponent("auth-sessions", isDirectory: true)
     }
@@ -953,6 +1050,18 @@ public actor ICloudDriveSyncTransport: CloudSyncTransport, GuideSnapshotTranspor
                 return dir
             } catch {
                 throw DomainError.syncError("Failed to prepare iCloud Drive guide-snapshots folder: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func ensureVideoCatalogsDirectory() async throws -> URL {
+        let dir = videoCatalogsDirectoryURL
+        return try await Self.runOffCooperativePool {
+            do {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                return dir
+            } catch {
+                throw DomainError.syncError("Failed to prepare iCloud Drive video-catalogs folder: \(error.localizedDescription)")
             }
         }
     }
@@ -1500,6 +1609,14 @@ public actor AdaptiveCloudSyncTransport: CloudSyncTransport, GuideSnapshotTransp
 
     public func loadMergedChannelCatalog() async -> [Channel] {
         await iCloudDriveTransport.loadMergedChannelCatalog()
+    }
+
+    public func saveMediaCatalog(_ catalog: CloudMediaCatalog) async throws {
+        try await iCloudDriveTransport.saveMediaCatalog(catalog)
+    }
+
+    public func loadPeerMediaCatalogs(excludingOwnDevice: Bool) async -> [CloudMediaCatalog] {
+        await iCloudDriveTransport.loadPeerMediaCatalogs(excludingOwnDevice: excludingOwnDevice)
     }
 
     // MARK: - Namespaced Token Helpers

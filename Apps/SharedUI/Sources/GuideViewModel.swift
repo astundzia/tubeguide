@@ -55,6 +55,7 @@ public final class GuideViewModel {
     @ObservationIgnored private let autoTuneOnLoad: Bool
     @ObservationIgnored public let freezeUntunedTimelines: Bool
     @ObservationIgnored private var recordedWatchedVideoIds: Set<String> = []
+    @ObservationIgnored private var pausedWatchIgnoredVideoIds: Set<String> = []
     @ObservationIgnored private var tuningGeneration: UInt64 = 0
     @ObservationIgnored private var snapshotGeneration: UInt64 = 0
     @ObservationIgnored private var restartedActiveVideoId: String?
@@ -89,6 +90,10 @@ public final class GuideViewModel {
 
     public var activeSpeechEnhancementMode: SpeechEnhancementMode {
         settings.speechEnhancementMode
+    }
+
+    public var isRecordingWatchHistory: Bool {
+        settings.recordWatchHistory
     }
 
     public var nowUnix: Int {
@@ -972,6 +977,9 @@ public final class GuideViewModel {
                 now: now
             )
             recordedWatchedVideoIds.insert(videoId)
+            if pausedWatchIgnoredVideoIds.remove(videoId) != nil {
+                await PausedWatchHistoryRegistry.remove(videoId: videoId, in: store, now: now)
+            }
             if recordedWatchedVideoIds.count > Self.maxTrackedVideoCacheEntries {
                 pruneVideoTrackingCaches()
             }
@@ -988,6 +996,71 @@ public final class GuideViewModel {
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    /// Marks any scheduled slot (active or upcoming in the timeline) as watched (`100%`)
+    /// and repairs that channel's schedule without interrupting playback on other slots.
+    public func markSlotAsWatched(_ slot: EnrichedEPGSlot) async {
+        let isMarkingActiveVideo = (activeSlot?.video.videoId == slot.video.videoId
+            && activeSlot?.slot.themeId == slot.slot.themeId)
+
+        if isMarkingActiveVideo {
+            await markCurrentVideoAsWatched()
+            return
+        }
+
+        let videoId = slot.video.videoId
+        errorMessage = nil
+        do {
+            let now = clock.nowUnix
+            let watchedSec = max(
+                ConfigConstants.quickSkipDismissThresholdSec,
+                max(0, slot.video.rawDurationSec)
+            )
+            let action = try await scheduler.skipCurrentVideo(
+                themeId: slot.slot.themeId,
+                videoId: videoId,
+                watchedSec: watchedSec,
+                now: now
+            )
+            recordedWatchedVideoIds.insert(videoId)
+            if pausedWatchIgnoredVideoIds.remove(videoId) != nil {
+                await PausedWatchHistoryRegistry.remove(videoId: videoId, in: store, now: now)
+            }
+            if recordedWatchedVideoIds.count > Self.maxTrackedVideoCacheEntries {
+                pruneVideoTrackingCaches()
+            }
+            nonRetuningUndoActionId = action.id
+            activeUndoAction = action
+            startedProgressByVideoId.removeValue(forKey: videoId)
+            try await reloadGuideSnapshot(
+                now: now,
+                forceRetune: false,
+                preferredThemeId: nil,
+                preferredVideoId: nil,
+                tuneToLiveClock: nil,
+                expectedTuningGeneration: nil
+            )
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    /// Enables or pauses automatic watch history recording (`Record Watch History` / `Don't Record Watch History`).
+    public func setRecordWatchHistory(_ enabled: Bool) async {
+        errorMessage = nil
+        do {
+            var latest = try await store.fetchCurationSettings()
+            latest.recordWatchHistory = enabled
+            try await store.saveCurationSettings(latest, updatedAt: clock.nowUnix)
+            self.settings = latest
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func toggleRecordWatchHistory() async {
+        await setRecordWatchHistory(!settings.recordWatchHistory)
     }
 
     public func dismissCurrentVideo() async {
@@ -1340,8 +1413,18 @@ public final class GuideViewModel {
         if !autoTuneOnLoad {
             guard activeSlot?.video.videoId == videoId else { return }
         }
-        guard !recordedWatchedVideoIds.contains(videoId) else { return }
         guard telemetry.currentTimeSec.isFinite, telemetry.currentTimeSec > 0 else { return }
+
+        // When "Don't Record Watch History" is active, ignore unattended/background plays
+        // locally AND remember their IDs so YouTube /feed/history sync won't pull them back in later.
+        if !settings.recordWatchHistory {
+            if pausedWatchIgnoredVideoIds.insert(videoId).inserted {
+                await PausedWatchHistoryRegistry.add(videoId: videoId, in: store, now: clock.nowUnix)
+            }
+            return
+        }
+
+        guard !recordedWatchedVideoIds.contains(videoId) else { return }
 
         let safeProgressSec = Self.safeClampedSeconds(telemetry.currentTimeSec, roundingRule: .towardZero)
         let safePercent = Self.safePercentWatched(
@@ -1375,6 +1458,9 @@ public final class GuideViewModel {
                 source: .local
             )
             try await store.upsertWatchHistory(entry)
+            if pausedWatchIgnoredVideoIds.remove(videoId) != nil {
+                await PausedWatchHistoryRegistry.remove(videoId: videoId, in: store, now: clock.nowUnix)
+            }
         } catch {
             recordedWatchedVideoIds.remove(videoId)
             errorMessage = error.localizedDescription
@@ -1543,6 +1629,9 @@ public final class GuideViewModel {
                 )
                 try await store.upsertWatchHistory(entry)
                 recordedWatchedVideoIds.insert(videoId)
+                if pausedWatchIgnoredVideoIds.remove(videoId) != nil {
+                    await PausedWatchHistoryRegistry.remove(videoId: videoId, in: store, now: clock.nowUnix)
+                }
                 if recordedWatchedVideoIds.count > Self.maxTrackedVideoCacheEntries {
                     pruneVideoTrackingCaches()
                 }
@@ -1578,6 +1667,7 @@ public final class GuideViewModel {
         let mySnapshotGen = snapshotGeneration
 
         let loadedSettings = try await store.fetchCurationSettings()
+        let loadedPausedIgnoredIds = await PausedWatchHistoryRegistry.loadSet(from: store)
         let activeThemes = try await store.fetchActiveThemes()
         let timeSaved = try await store.totalTimeSavedSeconds()
 
@@ -1640,6 +1730,7 @@ public final class GuideViewModel {
         }
 
         self.settings = loadedSettings
+        self.pausedWatchIgnoredVideoIds = loadedPausedIgnoredIds
         self.themes = activeThemes
         self.slotsByTheme = grouped
         self.totalTimeSavedSec = timeSaved

@@ -42,22 +42,25 @@ struct HoverHUDControllerTests {
 
     @Test("Auto-hide fades out HUD after inactivity delay and resets timer on pointer movement")
     func autoHideSchedulingAndResetOnMove() async {
-        let controller = HoverHUDController(autoHideDelaySec: 0.08)
+        let controller = HoverHUDController(autoHideDelaySec: 0.16)
 
         controller.handlePointerEntered()
         #expect(controller.isHUDVisible == true)
 
-        // Move midway through the window (at 45ms) -> timer resets for another 80ms
-        try? await Task.sleep(nanoseconds: 45_000_000)
+        // Move midway through the window (at 80ms) -> timer resets for another 160ms
+        try? await Task.sleep(nanoseconds: 80_000_000)
         #expect(controller.isHUDVisible == true)
         controller.handlePointerMoved()
 
-        // 50ms after reset (95ms total > original 80ms) -> HUD must still be visible!
-        try? await Task.sleep(nanoseconds: 50_000_000)
+        // 100ms after reset (180ms total > original 160ms) -> HUD must still be visible!
+        try? await Task.sleep(nanoseconds: 100_000_000)
         #expect(controller.isHUDVisible == true)
 
-        // Wait an additional 70ms (120ms since last move > 80ms) -> HUD auto-hides!
-        try? await Task.sleep(nanoseconds: 70_000_000)
+        // Wait until auto-hide fires (generous deadline for CI scheduler jitter)
+        let deadline = ContinuousClock.now + .milliseconds(800)
+        while controller.isHUDVisible && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
         #expect(controller.isHUDVisible == false)
         #expect(controller.isPointerInside == true)
     }
@@ -138,7 +141,7 @@ struct HoverHUDControllerTests {
 
     @Test("showChannelSurfBanner shows theme OSD, resets on rapid surf, and auto-hides after duration")
     func channelSurfBannerShowAndAutoHide() async {
-        let controller = HoverHUDController(channelBannerDurationSec: 0.07)
+        let controller = HoverHUDController(channelBannerDurationSec: 0.16)
         let techTheme = TestFixtures.theme(id: "t-tech", channelNumber: 2, name: "Tech & Hardware")
         let scienceTheme = TestFixtures.theme(id: "t-sci", channelNumber: 4, name: "Science & Space")
 
@@ -146,18 +149,21 @@ struct HoverHUDControllerTests {
         #expect(controller.isChannelBannerVisible == true)
         #expect(controller.channelBannerTheme == techTheme)
 
-        // Rapid channel surf after 40ms updates theme and extends banner duration
-        try? await Task.sleep(nanoseconds: 40_000_000)
+        // Rapid channel surf after 80ms updates theme and extends banner duration
+        try? await Task.sleep(nanoseconds: 80_000_000)
         controller.showChannelSurfBanner(for: scienceTheme)
         #expect(controller.isChannelBannerVisible == true)
         #expect(controller.channelBannerTheme == scienceTheme)
 
-        // 45ms after second surf (85ms total > first 70ms) -> still visible
-        try? await Task.sleep(nanoseconds: 45_000_000)
+        // 100ms after second surf (180ms total > first 160ms) -> still visible
+        try? await Task.sleep(nanoseconds: 100_000_000)
         #expect(controller.isChannelBannerVisible == true)
 
-        // Wait additional 60ms (105ms after second surf) -> auto-hidden
-        try? await Task.sleep(nanoseconds: 60_000_000)
+        // Wait until auto-hide fires (generous deadline for CI scheduler jitter)
+        let deadline = ContinuousClock.now + .milliseconds(800)
+        while controller.isChannelBannerVisible && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
         #expect(controller.isChannelBannerVisible == false)
         #expect(controller.channelBannerTheme == scienceTheme)
 

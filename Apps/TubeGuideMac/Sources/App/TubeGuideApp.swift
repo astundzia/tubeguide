@@ -158,11 +158,12 @@ struct TubeGuideRootView: View {
                         },
                         onMarkAsWatched: {
                             Task {
-                                await container.guideViewModel.markCurrentVideoAsWatched()
-                                if container.guideViewModel.errorMessage == nil {
-                                    await container.watchHistoryViewModel.load()
-                                    container.markLocalScheduleMutationAndPublishSnapshot()
-                                }
+                                await container.markCurrentVideoAsWatchedAndSync()
+                            }
+                        },
+                        onToggleRecordWatchHistory: {
+                            Task {
+                                await container.toggleRecordWatchHistory()
                             }
                         },
                         onToggleFullScreen: {
@@ -197,6 +198,9 @@ struct TubeGuideRootView: View {
                         onRebuildGuide: {
                             Task { await container.handleRebuildGuideAction() }
                         },
+                        onToggleRecordWatchHistory: {
+                            Task { await container.toggleRecordWatchHistory() }
+                        },
                         onSelectSearchSlot: { slot in
                             Task { await container.guideViewModel.selectSlot(slot) }
                         },
@@ -220,6 +224,11 @@ struct TubeGuideRootView: View {
                                 onToggleAudioNormalization: {
                                     Task {
                                         await container.cycleAudioNormalizationMode()
+                                    }
+                                },
+                                onMarkCurrentAsWatched: {
+                                    Task {
+                                        await container.markCurrentVideoAsWatchedAndSync()
                                     }
                                 },
                                 onSlotAction: { action, slot in
@@ -260,6 +269,10 @@ struct TubeGuideRootView: View {
                         history: {
                             WatchHistoryView(
                                 viewModel: container.watchHistoryViewModel,
+                                isRecordingWatchHistory: container.guideViewModel.settings.recordWatchHistory,
+                                onToggleRecordWatchHistory: {
+                                    Task { await container.toggleRecordWatchHistory() }
+                                },
                                 onSuggestThemes: {
                                     container.presentRecommendedThemes()
                                 }
@@ -415,11 +428,12 @@ struct TubeGuideRootView: View {
                     },
                     onMarkAsWatched: {
                         Task {
-                            await container.guideViewModel.markCurrentVideoAsWatched()
-                            if container.guideViewModel.errorMessage == nil {
-                                await container.watchHistoryViewModel.load()
-                                container.markLocalScheduleMutationAndPublishSnapshot()
-                            }
+                            await container.markCurrentVideoAsWatchedAndSync()
+                        }
+                    },
+                    onToggleRecordWatchHistory: {
+                        Task {
+                            await container.toggleRecordWatchHistory()
                         }
                     },
                     onToggleFullScreen: {

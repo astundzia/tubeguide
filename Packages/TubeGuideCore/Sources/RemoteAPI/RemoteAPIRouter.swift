@@ -18,6 +18,8 @@ public protocol RemoteAPIControlHandler: Sendable {
     func setOrToggleCaptions(_ enabled: Bool?) async -> RemoteAPICommandResult
     func setOrCycleSpeechEnhancement(_ mode: SpeechEnhancementMode?) async throws -> RemoteAPICommandResult
     func setChannelSubscription(channelId: String?, subscribed: Bool?) async throws -> RemoteAPICommandResult
+    func setOrToggleRecordWatchHistory(_ enabled: Bool?) async -> RemoteAPICommandResult
+    func markWatched(videoId: String?) async throws -> RemoteAPICommandResult
 }
 
 public extension RemoteAPIControlHandler {
@@ -31,6 +33,14 @@ public extension RemoteAPIControlHandler {
 
     func setChannelSubscription(channelId: String?, subscribed: Bool?) async throws -> RemoteAPICommandResult {
         RemoteAPICommandResult(ok: false, action: "subscribe", message: "Subscription control not implemented.")
+    }
+
+    func setOrToggleRecordWatchHistory(_ enabled: Bool?) async -> RemoteAPICommandResult {
+        RemoteAPICommandResult(ok: false, action: "record-history", message: "Record watch history control not implemented.")
+    }
+
+    func markWatched(videoId: String?) async throws -> RemoteAPICommandResult {
+        RemoteAPICommandResult(ok: false, action: "mark-watched", message: "Mark watched control not implemented.")
     }
 }
 
@@ -311,6 +321,18 @@ public enum RemoteAPIRouter {
                 )
                 return .json(statusCode: 200, payload: result)
 
+            case ("POST", "/api/v1/player/skip/once"):
+                let result = try await handler.skip(scope: .once, themeId: nil, videoId: nil)
+                return .json(statusCode: 200, payload: result)
+
+            case ("POST", "/api/v1/player/skip/30d"):
+                let result = try await handler.skip(scope: .thirtyDays, themeId: nil, videoId: nil)
+                return .json(statusCode: 200, payload: result)
+
+            case ("POST", "/api/v1/player/skip/forever"):
+                let result = try await handler.skip(scope: .forever, themeId: nil, videoId: nil)
+                return .json(statusCode: 200, payload: result)
+
             case ("POST", "/api/v1/player/block"):
                 let body: RemoteAPIBlockRequest = try decodeOptionalJSON(request.body) ?? RemoteAPIBlockRequest()
                 let scope = try parseBlockScope(body.scope)
@@ -324,6 +346,18 @@ public enum RemoteAPIRouter {
             case ("POST", "/api/v1/player/channel"):
                 let body: RemoteAPIChannelChangeRequest = try decodeRequiredJSON(request.body)
                 let result = try await handler.changeChannel(body)
+                return .json(statusCode: 200, payload: result)
+
+            case ("POST", "/api/v1/player/channel/next"):
+                let result = try await handler.changeChannel(RemoteAPIChannelChangeRequest(delta: 1))
+                return .json(statusCode: 200, payload: result)
+
+            case ("POST", "/api/v1/player/channel/previous"), ("POST", "/api/v1/player/channel/prev"):
+                let result = try await handler.changeChannel(RemoteAPIChannelChangeRequest(delta: -1))
+                return .json(statusCode: 200, payload: result)
+
+            case ("POST", "/api/v1/player/untune"):
+                let result = try await handler.changeChannel(RemoteAPIChannelChangeRequest(untune: true))
                 return .json(statusCode: 200, payload: result)
 
             case ("POST", "/api/v1/player/pause"):
@@ -347,6 +381,16 @@ public enum RemoteAPIRouter {
                 let body: RemoteAPIVolumeRequest = try decodeRequiredJSON(request.body)
                 let resolvedVolume = try parseVolume(body)
                 let result = await handler.setVolume(resolvedVolume)
+                return .json(statusCode: 200, payload: result)
+
+            case ("POST", "/api/v1/player/volume/up"):
+                let current = await handler.getStatus().volume
+                let result = await handler.setVolume(min(1.0, (current + 0.05)))
+                return .json(statusCode: 200, payload: result)
+
+            case ("POST", "/api/v1/player/volume/down"):
+                let current = await handler.getStatus().volume
+                let result = await handler.setVolume(max(0.0, (current - 0.05)))
                 return .json(statusCode: 200, payload: result)
 
             case ("POST", "/api/v1/player/audio-norm"):
@@ -374,7 +418,42 @@ public enum RemoteAPIRouter {
                 )
                 return .json(statusCode: 200, payload: result)
 
+            case ("POST", "/api/v1/player/record-history"):
+                let body: RemoteAPIRecordHistoryRequest = try decodeOptionalJSON(request.body) ?? RemoteAPIRecordHistoryRequest()
+                let result = await handler.setOrToggleRecordWatchHistory(body.enabled)
+                return .json(statusCode: 200, payload: result)
+
+            case ("POST", "/api/v1/player/record-history/on"):
+                let result = await handler.setOrToggleRecordWatchHistory(true)
+                return .json(statusCode: 200, payload: result)
+
+            case ("POST", "/api/v1/player/record-history/off"):
+                let result = await handler.setOrToggleRecordWatchHistory(false)
+                return .json(statusCode: 200, payload: result)
+
+            case ("POST", "/api/v1/player/mark-watched"):
+                let body: RemoteAPIMarkWatchedRequest = try decodeOptionalJSON(request.body) ?? RemoteAPIMarkWatchedRequest()
+                let result = try await handler.markWatched(videoId: nonEmpty(body.videoId))
+                return .json(statusCode: 200, payload: result)
+
             default:
+                if let channelNumber = parseDirectChannelNumberPath(normalizedPath) {
+                    if request.method == "POST" {
+                        let result = try await handler.changeChannel(
+                            RemoteAPIChannelChangeRequest(channelNumber: channelNumber)
+                        )
+                        return .json(statusCode: 200, payload: result)
+                    } else {
+                        return .json(
+                            statusCode: 405,
+                            extraHeaders: ["Allow": "POST"],
+                            payload: RemoteAPIErrorResponse(
+                                error: "method_not_allowed",
+                                message: "Use POST for \(normalizedPath)."
+                            )
+                        )
+                    }
+                }
                 if let allowed = allowedMethod(for: normalizedPath) {
                     return .json(
                         statusCode: 405,
@@ -426,21 +505,44 @@ public enum RemoteAPIRouter {
         case "/api/v1/status", "/api/v1/channels":
             return "GET"
         case "/api/v1/player/skip",
+             "/api/v1/player/skip/once",
+             "/api/v1/player/skip/30d",
+             "/api/v1/player/skip/forever",
              "/api/v1/player/block",
              "/api/v1/player/channel",
+             "/api/v1/player/channel/next",
+             "/api/v1/player/channel/previous",
+             "/api/v1/player/channel/prev",
+             "/api/v1/player/untune",
              "/api/v1/player/pause",
              "/api/v1/player/play",
              "/api/v1/player/toggle-play",
              "/api/v1/player/mute",
              "/api/v1/player/volume",
+             "/api/v1/player/volume/up",
+             "/api/v1/player/volume/down",
              "/api/v1/player/audio-norm",
              "/api/v1/player/captions",
              "/api/v1/player/voice-enhance",
-             "/api/v1/player/subscribe":
+             "/api/v1/player/subscribe",
+             "/api/v1/player/record-history",
+             "/api/v1/player/record-history/on",
+             "/api/v1/player/record-history/off",
+             "/api/v1/player/mark-watched":
             return "POST"
         default:
             return nil
         }
+    }
+
+    private static func parseDirectChannelNumberPath(_ path: String) -> Int? {
+        let prefix = "/api/v1/player/channel/"
+        guard path.hasPrefix(prefix) else { return nil }
+        let suffix = String(path.dropFirst(prefix.count))
+        guard !suffix.isEmpty, suffix.allSatisfy(\.isNumber), let number = Int(suffix), number > 0 else {
+            return nil
+        }
+        return number
     }
 
     private static func decodeOptionalJSON<T: Decodable>(_ data: Data) throws -> T? {

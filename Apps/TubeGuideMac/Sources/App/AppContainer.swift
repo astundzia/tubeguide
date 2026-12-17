@@ -241,6 +241,7 @@ final class AppContainer {
             guard let self else { return }
             await self.guideViewModel.loadGuide(ensureSchedule: false)
             self.syncNativeAudioEngineState()
+            await self.syncHistorySyncServiceState()
         }
         themeEditorVM.onDidMutateThemes = { [weak self] in
             guard let self else { return }
@@ -678,6 +679,22 @@ final class AppContainer {
                 }
 
                 if updatedStatus.accountAvailable && updatedStatus.isEnabled {
+                    // Merge peer Macs' compressed video & channel catalogs (Takeout metadata +
+                    // API-enriched videos) before publishing ours so all Macs share one unified cache.
+                    let catalogMerge = (try? await self.guideSnapshotCoordinator.mergeRemoteMediaCatalogs(
+                        preferRemote: false
+                    )) ?? CloudMediaCatalogMergeOutcome()
+                    if catalogMerge.videosMerged > 0 || catalogMerge.channelsMerged > 0 {
+                        snapshotNote += " • merged \(catalogMerge.videosMerged) cached videos"
+                    }
+
+                    let publishedCatalogCount = (try? await self.guideSnapshotCoordinator.publishMediaCatalogIfChanged(
+                        now: now
+                    )) ?? 0
+                    if publishedCatalogCount > 0 {
+                        snapshotNote += " • synced \(publishedCatalogCount) cached videos to iCloud"
+                    }
+
                     let hasNewerLocalMutation = self.latestLocalScheduleMutationAt > localMutationWatermarkBeforeSync
                     let applyOutcome: GuideSnapshotApplyOutcome
                     if hasNewerLocalMutation {
@@ -692,9 +709,9 @@ final class AppContainer {
                     }
 
                     if applyOutcome.applied {
-                        snapshotNote = " • applied peer Guide Snapshot (\(applyOutcome.slotsApplied) slots)"
+                        snapshotNote += " • applied peer Guide Snapshot (\(applyOutcome.slotsApplied) slots)"
                     } else if let published = try? await self.guideSnapshotCoordinator.publishCurrentGuideSnapshot(now: now) {
-                        snapshotNote = " • published Guide Snapshot (\(published.slots.count) slots)"
+                        snapshotNote += " • published Guide Snapshot (\(published.slots.count) slots)"
                     }
                 }
 
@@ -704,7 +721,7 @@ final class AppContainer {
 
                 await self.settingsViewModel.load(preserveFeedback: true)
                 await self.themeEditorViewModel.load()
-                await self.watchHistoryViewModel.load()
+                await self.reloadWatchHistoryIfActive()
                 await self.guideViewModel.loadGuide(ensureSchedule: false)
 
                 if updatedStatus.accountAvailable {
@@ -762,6 +779,12 @@ final class AppContainer {
             // so a 2nd Mac enters the Live Guide immediately with zero extra sign-in prompts.
             let sessionRestore = await self.restoreAuthSessionFromICloudIfNeeded(force: true)
 
+            // Restore full cached video & channel catalogs (including Takeout titles/creators
+            // and API-enriched video metadata) from peer Macs in a single fast SQLite transaction.
+            let catalogOutcome = (try? await self.guideSnapshotCoordinator.mergeRemoteMediaCatalogs(
+                preferRemote: true
+            )) ?? CloudMediaCatalogMergeOutcome()
+
             // Apply the freshest remote Guide Snapshot (exact live EPG lineup + referenced videos,
             // channels, and SponsorBlock segments) so Mac #2 renders Mac #1's exact TV Guide immediately.
             let now = Int(Date().timeIntervalSince1970)
@@ -776,9 +799,16 @@ final class AppContainer {
 
             await self.settingsViewModel.load(preserveFeedback: true)
             await self.themeEditorViewModel.load()
-            await self.watchHistoryViewModel.load()
+            await self.reloadWatchHistoryIfActive()
             // Preserve the restored snapshot slots verbatim; only run local schedule top-up if no snapshot applied.
             await self.guideViewModel.loadGuide(ensureSchedule: !snapshotOutcome.applied)
+
+            if catalogOutcome.videosMerged > 0 || catalogOutcome.channelsMerged > 0 {
+                self.syncActivityTracker.appendLog(
+                    stage: "iCloud Restore",
+                    message: "Restored \(catalogOutcome.videosMerged) cached videos and \(catalogOutcome.channelsMerged) channels (including Takeout history titles)."
+                )
+            }
 
             if sessionRestore.restoredOAuth || sessionRestore.restoredCookieCount > 0 {
                 self.syncActivityTracker.appendLog(
@@ -1136,7 +1166,7 @@ final class AppContainer {
             await settingsViewModel.load(preserveFeedback: true)
             await sponsorBlockStatsViewModel.load()
 
-            let totalStored = (try? await store.fetchAllVideos().count) ?? allStoredVideos.count
+            let totalStored = (try? await store.countVideos()) ?? allStoredVideos.count
             let activeCount = guideViewModel.themes.count
             let finalSummary = "Synced \(subscribedChannels.count) subscriptions • \(newlyEnrichedCount) newly stored, \(reusedCachedCount) reused from cache (\(totalStored) videos cached locally)."
             settingsViewModel.statusMessage = finalSummary
@@ -1152,7 +1182,7 @@ final class AppContainer {
 
     func handleRebuildGuideAction() async {
         if isOAuthSignedIn {
-            let videosEmpty = ((try? await store.fetchAllVideos()) ?? []).isEmpty
+            let videosEmpty = ((try? await store.countVideos()) ?? 0) == 0
             if videosEmpty {
                 do {
                     try await syncSubscriptionsAndBuildGuide(forceSubscriptionSync: false)
@@ -1309,8 +1339,14 @@ final class AppContainer {
             onTakeoutImportCompleted: { [weak self] _ in
                 guard let self else { return }
                 Task {
-                    await self.watchHistoryViewModel.load()
+                    await self.reloadWatchHistoryIfActive()
+                    await self.settingsViewModel.load(preserveFeedback: true)
                     self.presentRecommendedThemes()
+                    // Automatically push newly imported Takeout watch history & cached video metadata to iCloud.
+                    let settings = (try? await self.store.fetchCurationSettings()) ?? CurationSettings()
+                    if settings.cloudKitSyncEnabled && !self.isUsingEphemeralFallbackDB {
+                        _ = try? await self.runICloudSyncNow()
+                    }
                 }
             },
             cloudSyncBackendName: cloudSyncBackendName,
@@ -1459,6 +1495,40 @@ final class AppContainer {
         syncNativeAudioEngineState()
     }
 
+    func setRecordWatchHistory(_ enabled: Bool) async {
+        await guideViewModel.setRecordWatchHistory(enabled)
+        settingsViewModel.settings = guideViewModel.settings
+        await syncHistorySyncServiceState()
+        syncActivityTracker.appendLog(
+            stage: "Watch History",
+            message: enabled
+                ? "Watch history recording resumed (Record Watch History)."
+                : "Watch history recording paused (Don't Record Watch History)."
+        )
+        hoverHUDController.revealHUDTemporarily()
+    }
+
+    func toggleRecordWatchHistory() async {
+        await setRecordWatchHistory(!guideViewModel.settings.recordWatchHistory)
+    }
+
+    func syncHistorySyncServiceState() async {
+        if guideViewModel.settings.recordWatchHistory {
+            await historySyncService.startPeriodicSync()
+        } else {
+            await historySyncService.stopPeriodicSync()
+        }
+        historySyncStatus = await historySyncService.status()
+    }
+
+    func markCurrentVideoAsWatchedAndSync() async {
+        await guideViewModel.markCurrentVideoAsWatched()
+        if guideViewModel.errorMessage == nil {
+            await reloadWatchHistoryIfActive()
+            markLocalScheduleMutationAndPublishSnapshot()
+        }
+    }
+
     func toggleCurrentChannelSubscription() async {
         guard let result = await guideViewModel.toggleCurrentChannelSubscription() else { return }
         playerDispatcher.send(.setChannelSubscribed(channelId: result.channelId, subscribed: result.subscribed))
@@ -1604,9 +1674,11 @@ final class AppContainer {
                     markLocalScheduleMutationAndPublishSnapshot()
                 }
             case .markAsWatched:
-                await guideViewModel.markVideoWatched(videoId: slot.video.videoId, watched: true)
-                await guideViewModel.rebuildGuide()
-                markLocalScheduleMutationAndPublishSnapshot()
+                await guideViewModel.markSlotAsWatched(slot)
+                if guideViewModel.errorMessage == nil {
+                    await reloadWatchHistoryIfActive()
+                    markLocalScheduleMutationAndPublishSnapshot()
+                }
             case .allowReplay:
                 await guideViewModel.setAllowReplay(videoId: slot.video.videoId, allowReplay: true)
             case .hideCreatorFromTheme:
@@ -1657,7 +1729,13 @@ final class AppContainer {
                 }
             }
             guard !Task.isCancelled, !self.isShutDown else { return }
-            await self.historySyncService.startPeriodicSync()
+            let settings = (try? await self.store.fetchCurationSettings()) ?? CurationSettings()
+            if settings.recordWatchHistory {
+                await self.historySyncService.startPeriodicSync()
+            } else {
+                await self.historySyncService.stopPeriodicSync()
+            }
+            self.historySyncStatus = await self.historySyncService.status()
         }
 
         // Prefetch SponsorBlock segments concurrently in the background for upcoming scheduled videos
@@ -1854,6 +1932,12 @@ final class AppContainer {
         }
     }
 
+    private func reloadWatchHistoryIfActive() async {
+        if selectedDestination == .watchHistory || !watchHistoryViewModel.items.isEmpty {
+            await watchHistoryViewModel.load()
+        }
+    }
+
     private func handleBackgroundWatchHistorySynced(syncedCount: Int) async {
         historySyncStatus = await historySyncService.status()
         syncActivityTracker.appendLog(
@@ -1868,7 +1952,7 @@ final class AppContainer {
             preservingActiveVideo: preserving
         )
         await guideViewModel.loadGuide(ensureSchedule: false)
-        await watchHistoryViewModel.load()
+        await reloadWatchHistoryIfActive()
         await settingsViewModel.load(preserveFeedback: true)
         markLocalScheduleMutationAndPublishSnapshot()
     }
@@ -2385,6 +2469,57 @@ private final class AppContainerRemoteAPIHandler: RemoteAPIControlHandler {
         )
     }
 
+    func setOrToggleRecordWatchHistory(_ enabled: Bool?) async -> RemoteAPICommandResult {
+        guard let container else {
+            return RemoteAPICommandResult(ok: false, action: "record-history", message: "App unavailable.")
+        }
+        let target = enabled ?? !container.guideViewModel.settings.recordWatchHistory
+        await container.setRecordWatchHistory(target)
+        return RemoteAPICommandResult(
+            action: "record-history",
+            message: target
+                ? "Watch history recording enabled (Record Watch History)."
+                : "Watch history recording paused (Don't Record Watch History).",
+            status: Self.buildStatus(from: container)
+        )
+    }
+
+    func markWatched(videoId: String?) async throws -> RemoteAPICommandResult {
+        guard let container else {
+            throw RemoteAPIActionError.conflict("TubeGuide app container is unavailable.")
+        }
+        let gm = container.guideViewModel
+        if let videoId {
+            if let slot = gm.slotsByTheme.values.lazy.flatMap({ $0 }).first(where: { $0.video.videoId == videoId }) {
+                await gm.markSlotAsWatched(slot)
+                if gm.errorMessage == nil {
+                    container.markLocalScheduleMutationAndPublishSnapshot()
+                }
+                return RemoteAPICommandResult(
+                    action: "mark-watched",
+                    message: "Marked \"\(slot.video.title)\" as watched (100%).",
+                    status: Self.buildStatus(from: container)
+                )
+            }
+            await gm.markVideoWatched(videoId: videoId, watched: true)
+            return RemoteAPICommandResult(
+                action: "mark-watched",
+                message: "Marked video '\(videoId)' as watched (100%).",
+                status: Self.buildStatus(from: container)
+            )
+        }
+
+        guard let active = gm.activeSlot else {
+            throw RemoteAPIActionError.conflict("No active video is currently playing to mark as watched.")
+        }
+        await container.markCurrentVideoAsWatchedAndSync()
+        return RemoteAPICommandResult(
+            action: "mark-watched",
+            message: "Marked \"\(active.video.title)\" as watched (100%).",
+            status: Self.buildStatus(from: container)
+        )
+    }
+
     // MARK: - Snapshot Builders
 
     private static func buildChannels(from container: AppContainer) -> [RemoteAPIChannelSummary] {
@@ -2455,6 +2590,7 @@ private final class AppContainerRemoteAPIHandler: RemoteAPIControlHandler {
             isCaptionsEnabled: gm.isCaptionsEnabled,
             volume: gm.playerVolume,
             isFullScreen: gm.isFullScreen,
+            recordWatchHistory: gm.settings.recordWatchHistory,
             audioNormalizationMode: gm.activeAudioMode.rawValue,
             speechEnhancementMode: gm.activeSpeechEnhancementMode.rawValue,
             activeChannel: activeChannel,

@@ -589,4 +589,108 @@ struct GuideSnapshotTests {
         let repairedChannel = try #require(try await mac2Store.fetchChannel(id: "UC_TECH_01"))
         #expect(repairedChannel.title == "Hardware Lab")
     }
+
+    @Test("Compressed CloudMediaCatalog syncs Takeout stub videos and rich API videos non-destructively across Macs alongside batched watchLedger pull")
+    func compressedMediaCatalogAndBatchedWatchLedgerSync() async throws {
+        let syncDir = try makeTempSyncDir()
+        defer { try? FileManager.default.removeItem(at: syncDir) }
+
+        let now = 1_766_090_000
+        let clock = FixedClock(nowUnix: now)
+
+        // Mac 1 has 150 Takeout stub videos (rawDurationSec == 0), 1 rich API video, and 150 watch_history entries
+        let mac1Store = try SQLiteDatabaseStore(inMemory: true)
+        let chTakeout = Channel(channelId: "takeout-ch-creator", title: "Takeout Creator", isSubscribed: false)
+        let chRich = Channel(channelId: "UC_RICH_01", title: "Rich Channel", handle: "@rich", isSubscribed: true)
+        try await mac1Store.upsertChannels([chTakeout, chRich])
+
+        var mac1Videos: [Video] = [
+            TestFixtures.video(
+                id: "vid_rich_01",
+                channelId: chRich.channelId,
+                title: "Deep Dive Documentary",
+                publishedAt: now - 3600,
+                rawDurationSec: 1800
+            )
+        ]
+        var mac1WatchEntries: [WatchHistoryEntry] = []
+        for idx in 0..<150 {
+            let vid = "takeout_vid_\(idx)"
+            mac1Videos.append(
+                Video(
+                    videoId: vid,
+                    channelId: chTakeout.channelId,
+                    title: "Takeout Video #\(idx)",
+                    publishedAt: now - 86_400 - idx,
+                    rawDurationSec: 0,
+                    effectiveDurationSec: 0,
+                    fetchedAt: now
+                )
+            )
+            mac1WatchEntries.append(
+                WatchHistoryEntry(
+                    videoId: vid,
+                    watchedAt: now - idx,
+                    progressSec: 0,
+                    percentWatched: 100,
+                    allowReplay: false,
+                    source: .takeout
+                )
+            )
+        }
+        try await mac1Store.upsertVideos(mac1Videos)
+        try await mac1Store.upsertWatchHistoryBatch(mac1WatchEntries)
+
+        let mac1Transport = ICloudDriveSyncTransport(customSyncDirectoryURL: syncDir, deviceId: "mac-studio")
+        let mac1CloudSync = CloudSyncService(store: mac1Store, transport: mac1Transport, clock: clock)
+        let mac1Coord = GuideSnapshotCoordinator(store: mac1Store, transport: mac1Transport, clock: clock)
+
+        _ = try await mac1CloudSync.pushLocalChanges()
+        let publishedCount = try await mac1Coord.publishMediaCatalogIfChanged(now: now)
+        #expect(publishedCount == 151)
+
+        // Second publish with no changes is a no-op (FNV-1a fingerprint match)
+        let noopCount = try await mac1Coord.publishMediaCatalogIfChanged(now: now + 5)
+        #expect(noopCount == 0)
+
+        // Mac 2 already has a RICHER copy of takeout_vid_0 (enriched via API) and empty watch_history
+        let mac2Store = try SQLiteDatabaseStore(inMemory: true)
+        try await mac2Store.upsertChannel(chTakeout)
+        try await mac2Store.upsertVideo(
+            Video(
+                videoId: "takeout_vid_0",
+                channelId: chTakeout.channelId,
+                title: "Enriched Takeout Video #0",
+                description: "Full API description",
+                publishedAt: now - 86_400,
+                rawDurationSec: 950,
+                effectiveDurationSec: 900,
+                viewCount: 120_000,
+                fetchedAt: now + 10
+            )
+        )
+
+        let mac2Transport = ICloudDriveSyncTransport(customSyncDirectoryURL: syncDir, deviceId: "mac-mini")
+        let mac2CloudSync = CloudSyncService(store: mac2Store, transport: mac2Transport, clock: clock)
+        let mac2Coord = GuideSnapshotCoordinator(store: mac2Store, transport: mac2Transport, clock: clock)
+
+        // 1. Batched watchLedger pull lands all 150 Takeout watch entries
+        _ = try await mac2CloudSync.pullRemoteChanges()
+        let pulledWatch = try await mac2Store.fetchAllWatchHistory()
+        #expect(pulledWatch.count == 150)
+
+        // 2. Compressed catalog merge brings Mac 2 to all 151 cached videos while preserving richer local copy of takeout_vid_0
+        let mergeOutcome = try await mac2Coord.mergeRemoteMediaCatalogs(preferRemote: false)
+        #expect(mergeOutcome.peersMerged == 1)
+        #expect(mergeOutcome.videosMerged >= 150)
+        #expect(try await mac2Store.countVideos() == 151)
+
+        let preservedRich = try #require(try await mac2Store.fetchVideo(id: "takeout_vid_0"))
+        #expect(preservedRich.rawDurationSec == 950)
+        #expect(preservedRich.description == "Full API description")
+
+        let syncedRich = try #require(try await mac2Store.fetchVideo(id: "vid_rich_01"))
+        #expect(syncedRich.title == "Deep Dive Documentary")
+        #expect(syncedRich.rawDurationSec == 1800)
+    }
 }

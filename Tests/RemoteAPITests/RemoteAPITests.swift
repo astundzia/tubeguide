@@ -10,6 +10,8 @@ struct RemoteAPITests {
         var isMuted = false
         var isCaptionsEnabled = false
         var isSubscribed = false
+        var recordWatchHistory = true
+        var lastMarkedWatchedVideoId: String?
         var volume = 0.8
         var activeThemeId = "t-science"
         var audioMode: AudioNormalizationMode = .standardBroadcast
@@ -27,6 +29,7 @@ struct RemoteAPITests {
                 isCaptionsEnabled: isCaptionsEnabled,
                 volume: volume,
                 isFullScreen: false,
+                recordWatchHistory: recordWatchHistory,
                 audioNormalizationMode: audioMode.rawValue,
                 speechEnhancementMode: speechMode.rawValue,
                 activeChannel: RemoteAPIChannelSummary(
@@ -160,6 +163,18 @@ struct RemoteAPITests {
             isSubscribed = subscribed ?? !isSubscribed
             lastAction = "subscribe"
             return RemoteAPICommandResult(action: "subscribe", message: "Subscription updated", status: await getStatus())
+        }
+
+        func setOrToggleRecordWatchHistory(_ enabled: Bool?) async -> RemoteAPICommandResult {
+            recordWatchHistory = enabled ?? !recordWatchHistory
+            lastAction = "record-history"
+            return RemoteAPICommandResult(action: "record-history", message: "Record history updated", status: await getStatus())
+        }
+
+        func markWatched(videoId: String?) async throws -> RemoteAPICommandResult {
+            lastMarkedWatchedVideoId = videoId ?? "vid_q1"
+            lastAction = "mark-watched"
+            return RemoteAPICommandResult(action: "mark-watched", message: "Marked watched", status: await getStatus())
         }
     }
 
@@ -415,5 +430,119 @@ struct RemoteAPITests {
         #expect(subResp.statusCode == 200)
         let subRes = try JSONDecoder().decode(RemoteAPICommandResult.self, from: subResp.body)
         #expect(subRes.status?.nowAiring?.isSubscribed == true)
+    }
+
+    @Test("KISS zero-body REST routes control next/previous/numbered channel, untune, skip presets, volume step, record-history, and mark-watched")
+    func kissZeroBodyEndpointsDispatchCleanly() async throws {
+        let token = "kiss-token-123"
+        let handler = MockControlHandler()
+        let headers = ["Authorization": "Bearer \(token)"]
+
+        // Next channel (delta: +1)
+        let nextResp = await RemoteAPIRouter.handle(
+            RemoteHTTPRequest(method: "POST", path: "/api/v1/player/channel/next", headers: headers),
+            expectedToken: token,
+            handler: handler
+        )
+        #expect(nextResp.statusCode == 200)
+        #expect(await handler.lastChannelRequest?.delta == 1)
+
+        // Previous channel (delta: -1) via both /previous and /prev
+        let prevResp = await RemoteAPIRouter.handle(
+            RemoteHTTPRequest(method: "POST", path: "/api/v1/player/channel/previous", headers: headers),
+            expectedToken: token,
+            handler: handler
+        )
+        #expect(prevResp.statusCode == 200)
+        #expect(await handler.lastChannelRequest?.delta == -1)
+
+        let prevAliasResp = await RemoteAPIRouter.handle(
+            RemoteHTTPRequest(method: "POST", path: "/api/v1/player/channel/prev", headers: headers),
+            expectedToken: token,
+            handler: handler
+        )
+        #expect(prevAliasResp.statusCode == 200)
+        #expect(await handler.lastChannelRequest?.delta == -1)
+
+        // Direct numbered channel route (/channel/2)
+        let directCh = await RemoteAPIRouter.handle(
+            RemoteHTTPRequest(method: "POST", path: "/api/v1/player/channel/2", headers: headers),
+            expectedToken: token,
+            handler: handler
+        )
+        #expect(directCh.statusCode == 200)
+        #expect(await handler.lastChannelRequest?.channelNumber == 2)
+        #expect(await handler.activeThemeId == "t-all")
+
+        // Untune
+        let untuneResp = await RemoteAPIRouter.handle(
+            RemoteHTTPRequest(method: "POST", path: "/api/v1/player/untune", headers: headers),
+            expectedToken: token,
+            handler: handler
+        )
+        #expect(untuneResp.statusCode == 200)
+        #expect(await handler.lastChannelRequest?.untune == true)
+
+        // Skip presets (/skip/30d and /skip/forever)
+        let skip30 = await RemoteAPIRouter.handle(
+            RemoteHTTPRequest(method: "POST", path: "/api/v1/player/skip/30d", headers: headers),
+            expectedToken: token,
+            handler: handler
+        )
+        #expect(skip30.statusCode == 200)
+        #expect(await handler.lastSkipScope == .thirtyDays)
+
+        let skipForever = await RemoteAPIRouter.handle(
+            RemoteHTTPRequest(method: "POST", path: "/api/v1/player/skip/forever", headers: headers),
+            expectedToken: token,
+            handler: handler
+        )
+        #expect(skipForever.statusCode == 200)
+        #expect(await handler.lastSkipScope == .forever)
+
+        // Volume step up / down
+        let volUp = await RemoteAPIRouter.handle(
+            RemoteHTTPRequest(method: "POST", path: "/api/v1/player/volume/up", headers: headers),
+            expectedToken: token,
+            handler: handler
+        )
+        #expect(volUp.statusCode == 200)
+        #expect(abs((await handler.volume) - 0.85) < 1e-6)
+
+        let volDown = await RemoteAPIRouter.handle(
+            RemoteHTTPRequest(method: "POST", path: "/api/v1/player/volume/down", headers: headers),
+            expectedToken: token,
+            handler: handler
+        )
+        #expect(volDown.statusCode == 200)
+        #expect(abs((await handler.volume) - 0.80) < 1e-6)
+
+        // Record Watch History off / on / toggle
+        let recOff = await RemoteAPIRouter.handle(
+            RemoteHTTPRequest(method: "POST", path: "/api/v1/player/record-history/off", headers: headers),
+            expectedToken: token,
+            handler: handler
+        )
+        #expect(recOff.statusCode == 200)
+        let recOffRes = try JSONDecoder().decode(RemoteAPICommandResult.self, from: recOff.body)
+        #expect(recOffRes.status?.recordWatchHistory == false)
+
+        let recToggle = await RemoteAPIRouter.handle(
+            RemoteHTTPRequest(method: "POST", path: "/api/v1/player/record-history", headers: headers),
+            expectedToken: token,
+            handler: handler
+        )
+        #expect(recToggle.statusCode == 200)
+        let recToggleRes = try JSONDecoder().decode(RemoteAPICommandResult.self, from: recToggle.body)
+        #expect(recToggleRes.status?.recordWatchHistory == true)
+
+        // Mark current video watched (100%)
+        let markWatched = await RemoteAPIRouter.handle(
+            RemoteHTTPRequest(method: "POST", path: "/api/v1/player/mark-watched", headers: headers),
+            expectedToken: token,
+            handler: handler
+        )
+        #expect(markWatched.statusCode == 200)
+        #expect(await handler.lastMarkedWatchedVideoId == "vid_q1")
     }
 }

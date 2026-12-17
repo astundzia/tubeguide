@@ -151,5 +151,40 @@ struct MacStudioAudioProcessorTests {
         #expect(abs((contentDb ?? 0) - (-30.9)) < 0.05)
         #expect(abs((telDb ?? 0) - (-30.9)) < 0.05)
     }
+
+    @Test("Full neural DSP chain processes 44.1 kHz DAC sample rate with finite audible non-clipping audio")
+    func processes44100HzUSBOutputCleanly() {
+        let processor = MacStudioAudioProcessor(sampleRate: 44_100.0, tapInputBufferOffset: 1)
+        #expect(processor.isSoundIsolationAvailable == true)
+        #expect(processor.isSpeechEQAvailable == true)
+        #expect(processor.isDynamicsAvailable == true)
+        #expect(processor.isPeakLimiterAvailable == true)
+
+        processor.setAudioMode(.standardBroadcast)
+        processor.setSpeechEnhancementMode(.dialogueClarity)
+        processor.setVolume(1.0)
+        processor.setMuted(false)
+
+        let frames = 4_410
+        let sampleRate = 44_100.0
+        let input: [Float] = (0..<frames).map { i in
+            let t = Double(i) / sampleRate
+            let speech = 0.08 * sin(2.0 * Double.pi * 900.0 * t)
+            let hum = 0.04 * sin(2.0 * Double.pi * 60.0 * t)
+            return Float(speech + hum)
+        }
+
+        var lastOut = (left: [Float](), right: [Float]())
+        for _ in 0..<8 {
+            lastOut = processor.processBuffers(left: input, right: input)
+        }
+
+        let maxPeak = lastOut.left.map { abs($0) }.max() ?? 0
+        #expect(lastOut.left.count == frames)
+        #expect(lastOut.left.allSatisfy { $0.isFinite })
+        #expect(lastOut.right.allSatisfy { $0.isFinite })
+        #expect(maxPeak > 0.001)
+        #expect(maxPeak <= 0.95)
+    }
 }
 #endif

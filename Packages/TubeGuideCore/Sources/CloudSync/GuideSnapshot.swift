@@ -122,15 +122,62 @@ public struct CloudGuideSnapshot: Sendable, Codable, Equatable {
     }
 }
 
+// MARK: - Cloud Media Catalog Model (Synced Cached Videos & Channels)
+
+/// Compressed per-device catalog of all cached YouTube & Takeout channels and videos
+/// (`video-catalogs/<deviceId>.json.zlib` in iCloud Drive), enabling multiple Macs to share
+/// Takeout video titles/creators and YouTube Data API enriched metadata without re-importing
+/// Takeout or burning duplicate API quota.
+public struct CloudMediaCatalog: Sendable, Codable, Equatable {
+    public static let currentSchemaVersion: Int = 1
+
+    public var schemaVersion: Int
+    public var deviceId: String
+    public var revision: UInt64
+    public var updatedAt: Int
+    public var channels: [Channel]
+    public var videos: [Video]
+
+    public init(
+        schemaVersion: Int = CloudMediaCatalog.currentSchemaVersion,
+        deviceId: String,
+        revision: UInt64,
+        updatedAt: Int,
+        channels: [Channel],
+        videos: [Video]
+    ) {
+        self.schemaVersion = schemaVersion
+        self.deviceId = deviceId
+        self.revision = revision
+        self.updatedAt = updatedAt
+        self.channels = channels
+        self.videos = videos
+    }
+}
+
+public struct CloudMediaCatalogMergeOutcome: Sendable, Equatable {
+    public let peersMerged: Int
+    public let channelsMerged: Int
+    public let videosMerged: Int
+
+    public init(peersMerged: Int = 0, channelsMerged: Int = 0, videosMerged: Int = 0) {
+        self.peersMerged = peersMerged
+        self.channelsMerged = channelsMerged
+        self.videosMerged = videosMerged
+    }
+}
+
 // MARK: - Snapshot Transport Protocol
 
-/// Abstraction for per-device conflict-free Guide Snapshot persistence (iCloud Drive / tests).
+/// Abstraction for per-device conflict-free Guide Snapshot & Media Catalog persistence (iCloud Drive / tests).
 public protocol GuideSnapshotTransporting: Sendable {
     func currentDeviceId() async -> String
     func checkAccountAvailability() async -> Bool
     func saveGuideSnapshot(_ snapshot: CloudGuideSnapshot) async throws
     func loadLatestGuideSnapshot(excludingOwnDevice: Bool) async -> CloudGuideSnapshot?
     func loadMergedChannelCatalog() async -> [Channel]
+    func saveMediaCatalog(_ catalog: CloudMediaCatalog) async throws
+    func loadPeerMediaCatalogs(excludingOwnDevice: Bool) async -> [CloudMediaCatalog]
 }
 
 public extension GuideSnapshotTransporting {
@@ -139,6 +186,12 @@ public extension GuideSnapshotTransporting {
             return []
         }
         return latest.channels
+    }
+
+    func saveMediaCatalog(_ catalog: CloudMediaCatalog) async throws {}
+
+    func loadPeerMediaCatalogs(excludingOwnDevice: Bool) async -> [CloudMediaCatalog] {
+        []
     }
 }
 
@@ -187,6 +240,8 @@ public enum GuideSnapshotMetadataKey {
     public static let lastAppliedAt = "cloud_guide_snapshot_last_applied_at"
     public static let lastLocalMutationAt = "cloud_guide_snapshot_last_local_mutation_at"
     public static let lastAppliedRevisionsByDevice = "cloud_guide_snapshot_last_applied_revisions_by_device"
+    public static let lastPublishedCatalogFingerprint = "cloud_media_catalog_last_published_fingerprint"
+    public static let seenCatalogRevisionsByDevice = "cloud_media_catalog_seen_revisions_by_device"
 }
 
 // MARK: - Race-Free Guide Snapshot Coordinator Actor
@@ -206,6 +261,7 @@ public actor GuideSnapshotCoordinator {
     private let clock: any ClockProviding
 
     private var localPublishRevision: UInt64 = 0
+    private var localCatalogPublishRevision: UInt64 = 0
     /// Internal FIFO serialization tail eliminating actor reentrancy across `await` boundaries.
     private var pendingTaskTail: Task<Void, Never>?
 
@@ -442,6 +498,253 @@ public actor GuideSnapshotCoordinator {
         try await runSerialized {
             try await self.performRepairPlaceholderChannelsFromCloud()
         }
+    }
+
+    /// Merges remote video metadata into a local video row non-destructively:
+    /// rich metadata (`rawDurationSec > 0`) always upgrades a Takeout stub (`rawDurationSec == 0`),
+    /// non-empty titles/descriptions/tags/thumbnails are preserved, and `isDismissed` / `isUnavailable`
+    /// flags are never cleared.
+    public static func mergeVideo(
+        existing: Video,
+        remote: Video,
+        validThemeIds: Set<String>
+    ) -> Video {
+        let existingDiscovery = existing.discoveryThemeId.flatMap { validThemeIds.contains($0) ? $0 : nil }
+        let remoteDiscovery = remote.discoveryThemeId.flatMap { validThemeIds.contains($0) ? $0 : nil }
+        let existingHasRich = existing.rawDurationSec > 0
+        let remoteHasRich = remote.rawDurationSec > 0
+
+        let resolvedTitle: String = {
+            if !existing.title.isEmpty && existing.title != existing.videoId {
+                return existing.title
+            }
+            return remote.title.isEmpty ? existing.title : remote.title
+        }()
+
+        let resolvedDescription: String? = (existing.description?.isEmpty == false)
+            ? existing.description
+            : remote.description
+
+        let resolvedChannelId: String = {
+            if existingHasRich || !remoteHasRich {
+                return existing.channelId
+            }
+            // Upgrade synthetic Takeout channel stub to real YouTube channel ID when rich metadata arrives.
+            if existing.channelId.hasPrefix("takeout-ch-") || existing.channelId.hasPrefix("history-ch-") {
+                return remote.channelId
+            }
+            return existing.channelId
+        }()
+
+        return Video(
+            videoId: existing.videoId,
+            channelId: resolvedChannelId,
+            title: resolvedTitle,
+            description: resolvedDescription,
+            publishedAt: existing.publishedAt > 0 ? existing.publishedAt : remote.publishedAt,
+            rawDurationSec: existingHasRich ? existing.rawDurationSec : remote.rawDurationSec,
+            effectiveDurationSec: existing.effectiveDurationSec > 0 ? existing.effectiveDurationSec : remote.effectiveDurationSec,
+            viewCount: max(existing.viewCount, remote.viewCount),
+            likeCount: max(existing.likeCount, remote.likeCount),
+            thumbnailURL: (existing.thumbnailURL?.isEmpty == false) ? existing.thumbnailURL : remote.thumbnailURL,
+            tags: existing.tags.isEmpty ? remote.tags : existing.tags,
+            categoryId: (existing.categoryId?.isEmpty == false) ? existing.categoryId : remote.categoryId,
+            isShort: existing.isShort || remote.isShort,
+            isLiveOrUpcoming: existingHasRich ? existing.isLiveOrUpcoming : remote.isLiveOrUpcoming,
+            isUnavailable: existing.isUnavailable || remote.isUnavailable,
+            isDismissed: existing.isDismissed || remote.isDismissed,
+            discoveryThemeId: existingDiscovery ?? remoteDiscovery,
+            fetchedAt: max(existing.fetchedAt, remote.fetchedAt)
+        )
+    }
+
+    /// Publishes this device's full cached channel & video catalog (including Takeout titles/creators
+    /// and enriched API metadata) as a compressed iCloud Drive catalog file whenever it changes.
+    @discardableResult
+    public func publishMediaCatalogIfChanged(now: Int? = nil, force: Bool = false) async throws -> Int {
+        try await runSerialized {
+            try await self.performPublishMediaCatalogIfChanged(now: now, force: force)
+        }
+    }
+
+    /// Pulls and merges all peer Macs' compressed video & channel catalogs into local SQLite
+    /// in fast single-transaction batches so Takeout video metadata and API-enriched video caches
+    /// stay identical across all of the user's Macs.
+    @discardableResult
+    public func mergeRemoteMediaCatalogs(preferRemote: Bool = false) async throws -> CloudMediaCatalogMergeOutcome {
+        try await runSerialized {
+            try await self.performMergeRemoteMediaCatalogs(preferRemote: preferRemote)
+        }
+    }
+
+    private func performPublishMediaCatalogIfChanged(now: Int?, force: Bool) async throws -> Int {
+        let settings = (try? await store.fetchCurationSettings()) ?? CurationSettings()
+        guard settings.cloudKitSyncEnabled else { return 0 }
+        guard await transport.checkAccountAvailability() else { return 0 }
+
+        let allChannels = try await store.fetchAllChannels()
+        let allVideos = try await store.fetchAllVideos()
+        guard !allVideos.isEmpty || !allChannels.isEmpty else { return 0 }
+
+        let fingerprint = Self.computeCatalogFingerprint(channels: allChannels, videos: allVideos)
+        if !force {
+            let lastFingerprint = await loadStringSetting(key: GuideSnapshotMetadataKey.lastPublishedCatalogFingerprint)
+            if lastFingerprint == fingerprint {
+                return 0
+            }
+        }
+
+        let currentNow = now ?? clock.nowUnix
+        let deviceId = await transport.currentDeviceId()
+        localCatalogPublishRevision += 1
+
+        let catalog = CloudMediaCatalog(
+            schemaVersion: CloudMediaCatalog.currentSchemaVersion,
+            deviceId: deviceId,
+            revision: localCatalogPublishRevision,
+            updatedAt: currentNow,
+            channels: allChannels.sorted { $0.channelId < $1.channelId },
+            videos: allVideos.sorted { $0.videoId < $1.videoId }
+        )
+        try await transport.saveMediaCatalog(catalog)
+        try await store.saveSetting(
+            key: GuideSnapshotMetadataKey.lastPublishedCatalogFingerprint,
+            valueJSON: fingerprint,
+            updatedAt: currentNow
+        )
+        return allVideos.count
+    }
+
+    private func performMergeRemoteMediaCatalogs(preferRemote: Bool) async throws -> CloudMediaCatalogMergeOutcome {
+        guard await transport.checkAccountAvailability() else {
+            return CloudMediaCatalogMergeOutcome()
+        }
+
+        let catalogs = await transport.loadPeerMediaCatalogs(excludingOwnDevice: !preferRemote)
+        guard !catalogs.isEmpty else {
+            return CloudMediaCatalogMergeOutcome()
+        }
+
+        var seenRevisions = await loadCatalogSeenRevisionsByDevice()
+        let eligibleCatalogs = catalogs.filter { catalog in
+            guard catalog.schemaVersion >= 1,
+                  catalog.schemaVersion <= CloudMediaCatalog.currentSchemaVersion,
+                  !catalog.videos.isEmpty || !catalog.channels.isEmpty else {
+                return false
+            }
+            if preferRemote {
+                return true
+            }
+            let seen = seenRevisions[catalog.deviceId] ?? 0
+            return catalog.revision > seen
+        }
+        guard !eligibleCatalogs.isEmpty else {
+            return CloudMediaCatalogMergeOutcome()
+        }
+
+        let localThemes = try await store.fetchAllThemes()
+        let validThemeIds = Set(localThemes.map(\.themeId))
+
+        let localChannels = try await store.fetchAllChannels()
+        var mergedChannelById = Dictionary(uniqueKeysWithValues: localChannels.map { ($0.channelId, $0) })
+
+        let localVideos = try await store.fetchAllVideos()
+        var mergedVideoById = Dictionary(uniqueKeysWithValues: localVideos.map { ($0.videoId, $0) })
+
+        var dirtyChannelIds: Set<String> = []
+        var dirtyVideoIds: Set<String> = []
+
+        // Merge oldest-to-newest so newer revisions refine earlier ones.
+        let orderedCatalogs = eligibleCatalogs.sorted { lhs, rhs in
+            if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt < rhs.updatedAt }
+            if lhs.revision != rhs.revision { return lhs.revision < rhs.revision }
+            return lhs.deviceId < rhs.deviceId
+        }
+
+        for catalog in orderedCatalogs {
+            for remoteCh in catalog.channels {
+                if let existing = mergedChannelById[remoteCh.channelId] {
+                    let merged = Self.mergeChannel(existing: existing, remote: remoteCh)
+                    if merged != existing {
+                        mergedChannelById[merged.channelId] = merged
+                        dirtyChannelIds.insert(merged.channelId)
+                    }
+                } else {
+                    mergedChannelById[remoteCh.channelId] = remoteCh
+                    dirtyChannelIds.insert(remoteCh.channelId)
+                }
+            }
+
+            for remoteVid in catalog.videos {
+                guard mergedChannelById[remoteVid.channelId] != nil else { continue }
+                if let existing = mergedVideoById[remoteVid.videoId] {
+                    let merged = Self.mergeVideo(existing: existing, remote: remoteVid, validThemeIds: validThemeIds)
+                    if merged != existing {
+                        mergedVideoById[merged.videoId] = merged
+                        dirtyVideoIds.insert(merged.videoId)
+                    }
+                } else {
+                    var sanitized = remoteVid
+                    sanitized.discoveryThemeId = remoteVid.discoveryThemeId.flatMap { validThemeIds.contains($0) ? $0 : nil }
+                    mergedVideoById[sanitized.videoId] = sanitized
+                    dirtyVideoIds.insert(sanitized.videoId)
+                }
+            }
+
+            seenRevisions[catalog.deviceId] = max(seenRevisions[catalog.deviceId] ?? 0, catalog.revision)
+        }
+
+        let channelsToUpsert = dirtyChannelIds.compactMap { mergedChannelById[$0] }
+        let videosToUpsert = dirtyVideoIds.compactMap { mergedVideoById[$0] }
+
+        if !channelsToUpsert.isEmpty {
+            try await store.upsertChannels(channelsToUpsert)
+        }
+        if !videosToUpsert.isEmpty {
+            try await store.upsertVideos(videosToUpsert)
+        }
+
+        try await saveCatalogSeenRevisionsByDevice(seenRevisions, updatedAt: clock.nowUnix)
+
+        return CloudMediaCatalogMergeOutcome(
+            peersMerged: orderedCatalogs.count,
+            channelsMerged: channelsToUpsert.count,
+            videosMerged: videosToUpsert.count
+        )
+    }
+
+    private static func computeCatalogFingerprint(channels: [Channel], videos: [Video]) -> String {
+        var richVideos = 0
+        var dismissedVideos = 0
+        var maxFetchedAt = 0
+        var videoXOR: UInt64 = 0
+        for v in videos {
+            if v.rawDurationSec > 0 { richVideos += 1 }
+            if v.isDismissed { dismissedVideos += 1 }
+            if v.fetchedAt > maxFetchedAt { maxFetchedAt = v.fetchedAt }
+            videoXOR ^= fnv1a64(v.videoId)
+        }
+
+        var subscribedChannels = 0
+        var blockedChannels = 0
+        var namedChannels = 0
+        var channelXOR: UInt64 = 0
+        for ch in channels {
+            if ch.isSubscribed { subscribedChannels += 1 }
+            if ch.isBlocked { blockedChannels += 1 }
+            if !isPlaceholderChannelTitle(ch.title, channelId: ch.channelId) { namedChannels += 1 }
+            channelXOR ^= fnv1a64(ch.channelId)
+        }
+        return "v1:\(channels.count):\(subscribedChannels):\(blockedChannels):\(namedChannels):\(channelXOR)|\(videos.count):\(richVideos):\(dismissedVideos):\(maxFetchedAt):\(videoXOR)"
+    }
+
+    private static func fnv1a64(_ string: String) -> UInt64 {
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for byte in string.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1_099_511_628_211
+        }
+        return hash
     }
 
     private func performRepairPlaceholderChannelsFromCloud() async throws -> Int {
@@ -781,6 +1084,29 @@ public actor GuideSnapshotCoordinator {
         }
         try await store.saveSetting(
             key: GuideSnapshotMetadataKey.lastAppliedRevisionsByDevice,
+            valueJSON: json,
+            updatedAt: updatedAt
+        )
+    }
+
+    private func loadCatalogSeenRevisionsByDevice() async -> [String: UInt64] {
+        guard let raw = try? await store.fetchSetting(key: GuideSnapshotMetadataKey.seenCatalogRevisionsByDevice)?.valueJSON,
+              let data = raw.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode([String: UInt64].self, from: data) else {
+            return [:]
+        }
+        return decoded
+    }
+
+    private func saveCatalogSeenRevisionsByDevice(_ map: [String: UInt64], updatedAt: Int) async throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = try encoder.encode(map)
+        guard let json = String(data: data, encoding: .utf8) else {
+            throw DomainError.syncError("Failed to encode cloud_media_catalog_seen_revisions_by_device.")
+        }
+        try await store.saveSetting(
+            key: GuideSnapshotMetadataKey.seenCatalogRevisionsByDevice,
             valueJSON: json,
             updatedAt: updatedAt
         )

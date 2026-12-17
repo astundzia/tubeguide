@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Observation
 import SwiftUI
@@ -153,6 +154,31 @@ public final class WatchHistoryViewModel {
         await setAllowReplay(videoId: videoId, allowReplay: !existing.entry.allowReplay)
     }
 
+    public func markAsFullyWatched(videoId: String) async {
+        errorMessage = nil
+        do {
+            let existing = try await store.fetchWatchHistory(videoId: videoId)
+            let video = try await store.fetchVideo(id: videoId)
+            let now = Int(Date().timeIntervalSince1970)
+            let progressSec = max(existing?.progressSec ?? 0, max(0, video?.rawDurationSec ?? 0))
+            let updated = WatchHistoryEntry(
+                videoId: videoId,
+                watchedAt: existing?.watchedAt ?? now,
+                progressSec: progressSec,
+                percentWatched: 100,
+                allowReplay: false,
+                source: .manual
+            )
+            try await store.upsertWatchHistory(updated)
+            await PausedWatchHistoryRegistry.remove(videoId: videoId, in: store, now: now)
+            if let index = items.firstIndex(where: { $0.entry.videoId == videoId }) {
+                items[index].entry = updated
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
     public func deleteEntry(videoId: String) async {
         errorMessage = nil
         do {
@@ -169,19 +195,26 @@ public final class WatchHistoryViewModel {
 /// Searchable, source-filterable Watch History ledger with one-click Allow Replay toggle and deletion.
 public struct WatchHistoryView: View {
     public let viewModel: WatchHistoryViewModel
+    public let isRecordingWatchHistory: Bool
+    public let onToggleRecordWatchHistory: (@MainActor () -> Void)?
     public let onSuggestThemes: (@MainActor () -> Void)?
 
     public init(
         viewModel: WatchHistoryViewModel,
+        isRecordingWatchHistory: Bool = true,
+        onToggleRecordWatchHistory: (@MainActor () -> Void)? = nil,
         onSuggestThemes: (@MainActor () -> Void)? = nil
     ) {
         self.viewModel = viewModel
+        self.isRecordingWatchHistory = isRecordingWatchHistory
+        self.onToggleRecordWatchHistory = onToggleRecordWatchHistory
         self.onSuggestThemes = onSuggestThemes
     }
 
     public var body: some View {
-        VStack(spacing: 0) {
-            headerBar
+        let filtered = viewModel.filteredItems
+        return VStack(spacing: 0) {
+            headerBar(filteredCount: filtered.count)
             Divider().overlay(BroadcastTheme.hairlineBorder)
             filterToolbar
             Divider().overlay(BroadcastTheme.hairlineBorder)
@@ -200,7 +233,7 @@ public struct WatchHistoryView: View {
                 .background(BroadcastTheme.liveRed.opacity(0.16))
             }
 
-            contentList
+            contentList(items: filtered)
         }
         .background(BroadcastTheme.surfaceBackground)
         .task {
@@ -212,7 +245,7 @@ public struct WatchHistoryView: View {
 
     // MARK: - Header & Filter Bar
 
-    private var headerBar: some View {
+    private func headerBar(filteredCount: Int) -> some View {
         HStack(spacing: 12) {
             Image(systemName: "clock.arrow.circlepath")
                 .font(.system(size: 16, weight: .semibold))
@@ -222,7 +255,7 @@ public struct WatchHistoryView: View {
                 Text("Watch History")
                     .font(.system(size: 16, weight: .bold))
                     .foregroundStyle(BroadcastTheme.textPrimary)
-                Text("\(viewModel.filteredItems.count) of \(viewModel.items.count) watched videos")
+                Text("\(filteredCount) of \(viewModel.items.count) watched videos")
                     .font(.system(size: 11))
                     .foregroundStyle(BroadcastTheme.textSecondary)
             }
@@ -232,6 +265,26 @@ public struct WatchHistoryView: View {
             if viewModel.isLoading {
                 ProgressView()
                     .controlSize(.small)
+            }
+
+            if let onToggleRecordWatchHistory {
+                Button {
+                    onToggleRecordWatchHistory()
+                } label: {
+                    Label(
+                        isRecordingWatchHistory ? "Recording History" : "History Paused",
+                        systemImage: isRecordingWatchHistory ? "record.circle" : "eye.slash.fill"
+                    )
+                    .font(.system(size: 12, weight: .semibold))
+                }
+                .buttonStyle(.bordered)
+                .tint(isRecordingWatchHistory ? Color(hex: "#2ECC71") : BroadcastTheme.premiumGold)
+                .controlSize(.small)
+                .help(
+                    isRecordingWatchHistory
+                        ? "Currently recording watch history. Click to switch to Don't Record Watch History."
+                        : "Watch history recording is paused. Click to resume recording watched videos."
+                )
             }
 
             if let onSuggestThemes {
@@ -331,8 +384,7 @@ public struct WatchHistoryView: View {
     // MARK: - List Rows
 
     @ViewBuilder
-    private var contentList: some View {
-        let items = viewModel.filteredItems
+    private func contentList(items: [WatchHistoryItem]) -> some View {
         if items.isEmpty {
             VStack(spacing: 10) {
                 Image(systemName: "film.stack")
@@ -424,11 +476,39 @@ public struct WatchHistoryView: View {
 
                     Text("\(item.entry.percentWatched)% (\(DurationFormatter.formatDuration(item.entry.progressSec)))")
                         .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(BroadcastTheme.textMuted)
+                        .foregroundStyle(
+                            item.entry.percentWatched >= 100
+                                ? Color(hex: "#2ECC71")
+                                : BroadcastTheme.textMuted
+                        )
                 }
             }
 
             Spacer(minLength: 8)
+
+            if item.entry.percentWatched < 100 {
+                Button {
+                    Task { await viewModel.markAsFullyWatched(videoId: item.entry.videoId) }
+                } label: {
+                    Label("Mark 100%", systemImage: "checkmark.circle")
+                        .font(.system(size: 11, weight: .semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Mark this video as 100% watched")
+            }
+
+            Button {
+                if let url = URL(string: "https://www.youtube.com/watch?v=\(item.entry.videoId)") {
+                    NSWorkspace.shared.open(url)
+                }
+            } label: {
+                Image(systemName: "play.circle")
+                    .font(.system(size: 12))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help("Open on YouTube")
 
             Toggle("Allow Replay", isOn: replayBinding)
                 .toggleStyle(.switch)

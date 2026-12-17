@@ -80,7 +80,7 @@ public final class SettingsViewModel {
             self.blockedChannels = try await store.fetchBlockedChannels()
             self.themeExclusions = try await loadFormattedThemeExclusions(allChannels: allChannels)
             self.cachedChannelCount = allChannels.count
-            self.cachedVideoCount = try await store.fetchAllVideos().count
+            self.cachedVideoCount = try await store.countVideos()
             self.quotaStatus = try await store.fetchQuotaStatus(
                 dateKey: Self.utcDateKey(from: clock.nowDate)
             )

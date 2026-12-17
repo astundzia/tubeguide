@@ -437,4 +437,98 @@ struct PlaybackAndSyncUXTests {
         #expect(historyEntry?.percentWatched == 100)
         #expect(vm.activeSlot?.video.videoId != watchedTarget.video.videoId)
     }
+
+    @MainActor
+    @Test("Don't Record Watch History pauses automatic watch tracking, logs ignored IDs, and still honors explicit Mark as Watched (100%)")
+    func pauseWatchHistoryRecordingAndExplicitMarkWatched() async throws {
+        let store = try SQLiteDatabaseStore(inMemory: true)
+        let now = 1_766_110_000
+        let clock = FixedClock(nowUnix: now)
+
+        let theme = TestFixtures.theme(id: "t-doc", channelNumber: 8, name: "Documentaries")
+        let channel = TestFixtures.channel(id: "UC_DOC_1", title: "Case Files", isSubscribed: true)
+        try await store.upsertTheme(theme)
+        try await store.upsertChannel(channel)
+        try await store.assignChannel(channel.channelId, toTheme: theme.themeId)
+
+        var videos: [Video] = []
+        var slots: [EPGSlot] = []
+        for idx in 0..<5 {
+            let v = TestFixtures.video(
+                id: "doc_vid_\(idx)",
+                channelId: channel.channelId,
+                title: "Case File #\(idx)",
+                publishedAt: now - 3600 * (idx + 1),
+                rawDurationSec: 1000
+            )
+            videos.append(v)
+            slots.append(
+                EPGSlot(
+                    themeId: theme.themeId,
+                    videoId: v.videoId,
+                    startTime: now + idx * 1000,
+                    endTime: now + (idx + 1) * 1000,
+                    curationScore: 95 - Double(idx)
+                )
+            )
+        }
+        try await store.upsertVideos(videos)
+        try await store.replaceAllSlots(forTheme: theme.themeId, with: slots)
+
+        let scheduler = EPGScheduler(store: store, segmentProvider: MockSegmentProvider(), prefetchSponsorBlockOnSchedule: false)
+        let vm = GuideViewModel(store: store, scheduler: scheduler, clock: clock, autoTuneOnLoad: false)
+        await vm.loadGuide(ensureSchedule: false)
+        await vm.selectTheme(theme.themeId)
+
+        // Turn OFF Record Watch History (Don't Record Watch History)
+        await vm.setRecordWatchHistory(false)
+        #expect(vm.settings.recordWatchHistory == false)
+        #expect(vm.isRecordingWatchHistory == false)
+
+        let pausedSlot = try #require(vm.activeSlot)
+        // Simulate watching 75% of the active video while history recording is paused
+        await vm.handleTelemetry(
+            PlayerTelemetry(
+                videoId: pausedSlot.video.videoId,
+                currentTimeSec: 750,
+                durationSec: 1000,
+                isPlaying: true
+            )
+        )
+
+        // MUST NOT write to watch_history, and MUST record video ID in PausedWatchHistoryRegistry
+        #expect(try await store.fetchWatchHistory(videoId: pausedSlot.video.videoId) == nil)
+        let ignoredSet = await PausedWatchHistoryRegistry.loadSet(from: store)
+        #expect(ignoredSet.contains(pausedSlot.video.videoId))
+
+        // Explicit "Mark as Watched (100%)" on an upcoming slot still records 100% and repairs that theme without interrupting playback
+        let upcomingSlot = try #require(vm.slotsByTheme[theme.themeId]?[1])
+        await vm.markSlotAsWatched(upcomingSlot)
+        let markedFuture = try #require(try await store.fetchWatchHistory(videoId: upcomingSlot.video.videoId))
+        #expect(markedFuture.percentWatched == 100)
+        #expect(vm.activeSlot?.video.videoId == pausedSlot.video.videoId)
+
+        // Explicit "Mark as Watched (100%)" on the active video records 100%, removes from ignored set, and advances
+        await vm.markCurrentVideoAsWatched()
+        let markedCurrent = try #require(try await store.fetchWatchHistory(videoId: pausedSlot.video.videoId))
+        #expect(markedCurrent.percentWatched == 100)
+        let ignoredAfterMark = await PausedWatchHistoryRegistry.loadSet(from: store)
+        #expect(!ignoredAfterMark.contains(pausedSlot.video.videoId))
+        #expect(vm.activeSlot?.video.videoId != pausedSlot.video.videoId)
+
+        // Resume Record Watch History -> telemetry past threshold records normally again
+        await vm.setRecordWatchHistory(true)
+        #expect(vm.isRecordingWatchHistory == true)
+        let nextActive = try #require(vm.activeSlot)
+        await vm.handleTelemetry(
+            PlayerTelemetry(
+                videoId: nextActive.video.videoId,
+                currentTimeSec: 400,
+                durationSec: 1000,
+                isPlaying: true
+            )
+        )
+        let recordedAfterResume = try #require(try await store.fetchWatchHistory(videoId: nextActive.video.videoId))
+        #expect(recordedAfterResume.percentWatched == 40)
+    }
 }

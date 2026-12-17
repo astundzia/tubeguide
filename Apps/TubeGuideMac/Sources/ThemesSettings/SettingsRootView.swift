@@ -841,7 +841,7 @@ public struct SettingsRootView: View {
 
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
-                        Text("Endpoints: GET /api/v1/status, /channels • POST /api/v1/player/{skip,block,channel,pause,play,toggle-play,mute,volume,audio-norm,captions,voice-enhance,subscribe}")
+                        Text("Endpoints: GET /api/v1/status, /channels • POST /api/v1/player/{channel/next, channel/previous, channel/<#>, untune, skip, skip/30d, skip/forever, mark-watched, record-history, pause, play, toggle-play, mute, volume/up, volume/down, captions, audio-norm, voice-enhance, subscribe, block}")
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(BroadcastTheme.textSecondary)
                             .lineLimit(2)
@@ -866,6 +866,7 @@ public struct SettingsRootView: View {
     // MARK: - Tab 2: Guide & Content Curation
 
     private var curationTabView: some View {
+        let recordHistoryBinding = settingBinding(\.recordWatchHistory)
         let doNotReplayBinding = settingBinding(\.doNotReplayWatched)
         let thresholdBinding = Binding<Int>(
             get: { min(95, max(5, viewModel.settings.watchedThresholdPct)) },
@@ -903,6 +904,20 @@ public struct SettingsRootView: View {
 
             settingsCard(title: "Watch History Protection", systemImage: "eye.slash") {
                 VStack(alignment: .leading, spacing: 12) {
+                    Toggle(isOn: recordHistoryBinding) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Record Watch History")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(BroadcastTheme.textPrimary)
+                            Text("Turn off (Don't Record Watch History) when leaving TubeGuide on unattended so background playback does not mark videos as watched.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(BroadcastTheme.textSecondary)
+                        }
+                    }
+                    .toggleStyle(.switch)
+
+                    Divider().overlay(BroadcastTheme.hairlineBorder)
+
                     Toggle("Do not re-play already watched content", isOn: doNotReplayBinding)
                         .toggleStyle(.switch)
                         .foregroundStyle(BroadcastTheme.textPrimary)

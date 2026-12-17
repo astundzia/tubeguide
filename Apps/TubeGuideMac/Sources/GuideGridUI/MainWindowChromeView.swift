@@ -20,6 +20,7 @@ public struct MainWindowChromeView<
     public let syncActivitySubtitle: String?
     public let onToggleFullScreen: (() -> Void)?
     public let onRebuildGuide: (() -> Void)?
+    public let onToggleRecordWatchHistory: (() -> Void)?
     public let onSelectSearchSlot: ((EnrichedEPGSlot) -> Void)?
     public let onSelectActiveTheme: ((Theme) -> Void)?
     public let onAccountBadgeTap: (() -> Void)?
@@ -50,6 +51,7 @@ public struct MainWindowChromeView<
         syncActivitySubtitle: String? = nil,
         onToggleFullScreen: (() -> Void)? = nil,
         onRebuildGuide: (() -> Void)? = nil,
+        onToggleRecordWatchHistory: (() -> Void)? = nil,
         onSelectSearchSlot: ((EnrichedEPGSlot) -> Void)? = nil,
         onSelectActiveTheme: ((Theme) -> Void)? = nil,
         onAccountBadgeTap: (() -> Void)? = nil,
@@ -69,6 +71,7 @@ public struct MainWindowChromeView<
         self.syncActivitySubtitle = syncActivitySubtitle
         self.onToggleFullScreen = onToggleFullScreen
         self.onRebuildGuide = onRebuildGuide
+        self.onToggleRecordWatchHistory = onToggleRecordWatchHistory
         self.onSelectSearchSlot = onSelectSearchSlot
         self.onSelectActiveTheme = onSelectActiveTheme
         self.onAccountBadgeTap = onAccountBadgeTap
@@ -308,6 +311,56 @@ public struct MainWindowChromeView<
                             : BroadcastTheme.hairlineBorder,
                         lineWidth: 1
                     )
+            )
+
+            // Watch History Recording Toggle (Record Watch History / Don't Record Watch History)
+            Button {
+                if let onToggleRecordWatchHistory {
+                    onToggleRecordWatchHistory()
+                } else {
+                    Task { await guideViewModel.toggleRecordWatchHistory() }
+                }
+            } label: {
+                let isRecording = guideViewModel.settings.recordWatchHistory
+                HStack(spacing: 6) {
+                    Image(systemName: isRecording ? "record.circle" : "eye.slash.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(isRecording ? Color(hex: "#2ECC71") : BroadcastTheme.premiumGold)
+
+                    Text(isRecording ? "Record History" : "History Paused")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(isRecording ? BroadcastTheme.textPrimary : BroadcastTheme.premiumGold)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(
+                            isRecording
+                                ? BroadcastTheme.elevatedPanel
+                                : BroadcastTheme.premiumGold.opacity(0.16)
+                        )
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(
+                            isRecording
+                                ? BroadcastTheme.hairlineBorder
+                                : BroadcastTheme.premiumGold.opacity(0.55),
+                            lineWidth: 1
+                        )
+                )
+            }
+            .buttonStyle(.plain)
+            .help(
+                guideViewModel.settings.recordWatchHistory
+                    ? "Recording watch history. Click to switch to Don't Record Watch History when leaving YouTube on unattended."
+                    : "Watch history recording is paused (Don't Record Watch History). Click to resume recording watched videos."
+            )
+            .accessibilityLabel(
+                guideViewModel.settings.recordWatchHistory
+                    ? "Record Watch History Enabled"
+                    : "Watch History Recording Paused"
             )
 
             // Rebuild Guide Action

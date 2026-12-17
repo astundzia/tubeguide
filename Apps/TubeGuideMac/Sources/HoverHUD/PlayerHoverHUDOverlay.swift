@@ -27,6 +27,7 @@ public struct PlayerHoverHUDOverlay: View {
     public let onToggleSubscribe: (() -> Void)?
     public let onRestartFromBeginning: (() -> Void)?
     public let onMarkAsWatched: (() -> Void)?
+    public let onToggleRecordWatchHistory: (() -> Void)?
     public let onToggleAllowReplay: ((String, Bool) -> Void)?
     public let onOpenOnYouTube: ((URL) -> Void)?
     public let onCopyVideoURL: ((String) -> Void)?
@@ -91,6 +92,7 @@ public struct PlayerHoverHUDOverlay: View {
         onToggleSubscribe: (() -> Void)? = nil,
         onRestartFromBeginning: (() -> Void)? = nil,
         onMarkAsWatched: (() -> Void)? = nil,
+        onToggleRecordWatchHistory: (() -> Void)? = nil,
         onToggleAllowReplay: ((String, Bool) -> Void)? = nil,
         onOpenOnYouTube: ((URL) -> Void)? = nil,
         onCopyVideoURL: ((String) -> Void)? = nil,
@@ -116,6 +118,7 @@ public struct PlayerHoverHUDOverlay: View {
         self.onToggleSubscribe = onToggleSubscribe
         self.onRestartFromBeginning = onRestartFromBeginning
         self.onMarkAsWatched = onMarkAsWatched
+        self.onToggleRecordWatchHistory = onToggleRecordWatchHistory
         self.onToggleAllowReplay = onToggleAllowReplay
         self.onOpenOnYouTube = onOpenOnYouTube
         self.onCopyVideoURL = onCopyVideoURL
@@ -435,6 +438,36 @@ public struct PlayerHoverHUDOverlay: View {
                 ChannelBadgeView(theme: activeTheme, size: .compact, showName: false)
             }
 
+            if !guideViewModel.settings.recordWatchHistory {
+                Button {
+                    if let onToggleRecordWatchHistory {
+                        onToggleRecordWatchHistory()
+                    } else {
+                        Task { await guideViewModel.toggleRecordWatchHistory() }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "eye.slash.fill")
+                            .font(.system(size: 10, weight: .bold))
+                        Text("History Paused")
+                            .font(.system(size: 10, weight: .bold))
+                    }
+                    .foregroundStyle(BroadcastTheme.premiumGold)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(BroadcastTheme.panelBackground.opacity(0.9))
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(BroadcastTheme.premiumGold.opacity(0.65), lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+                .help("Watch history recording is paused. Click to resume recording watched videos.")
+            }
+
             Spacer(minLength: 8)
 
             HStack(spacing: 6) {
@@ -544,7 +577,46 @@ public struct PlayerHoverHUDOverlay: View {
                 tint: BroadcastTheme.liveRed
             )
 
-            Text("Only affects TubeGuide scheduling — never changes your YouTube account.")
+            Divider()
+                .overlay(BroadcastTheme.hairlineBorder)
+                .padding(.vertical, 2)
+
+            Button {
+                controller.setSkipMenuPresented(false)
+                if let onMarkAsWatched {
+                    onMarkAsWatched()
+                } else {
+                    Task { await guideViewModel.markCurrentVideoAsWatched() }
+                }
+            } label: {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Color(hex: "#2ECC71"))
+                        .frame(width: 18)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Mark as Watched (100%)")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Color(hex: "#2ECC71"))
+                        Text("Record 100% viewed in watch history and jump to the next video.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(BroadcastTheme.textSecondary)
+                            .multilineTextAlignment(.leading)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color(hex: "#2ECC71").opacity(0.10))
+                )
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Text("Only affects TubeGuide scheduling, never changes your YouTube account.")
                 .font(.system(size: 10))
                 .foregroundStyle(BroadcastTheme.textMuted)
                 .padding(.horizontal, 8)
@@ -737,8 +809,9 @@ public struct PlayerHoverHUDOverlay: View {
             }
 
             overflowRowButton(
-                title: "Mark as Watched",
-                systemImage: "checkmark.circle",
+                title: "Mark as Watched (100%)",
+                systemImage: "checkmark.circle.fill",
+                tint: Color(hex: "#2ECC71"),
                 disabled: activeVideoId == nil
             ) {
                 controller.setOverflowMenuPresented(false)
@@ -746,6 +819,26 @@ public struct PlayerHoverHUDOverlay: View {
                     onMarkAsWatched()
                 } else {
                     Task { await guideViewModel.markCurrentVideoAsWatched() }
+                }
+            }
+
+            overflowRowButton(
+                title: guideViewModel.settings.recordWatchHistory
+                    ? "Don't Record Watch History"
+                    : "Record Watch History (Paused)",
+                systemImage: guideViewModel.settings.recordWatchHistory
+                    ? "eye.slash"
+                    : "record.circle.fill",
+                tint: guideViewModel.settings.recordWatchHistory
+                    ? BroadcastTheme.textPrimary
+                    : BroadcastTheme.premiumGold,
+                disabled: false
+            ) {
+                controller.setOverflowMenuPresented(false)
+                if let onToggleRecordWatchHistory {
+                    onToggleRecordWatchHistory()
+                } else {
+                    Task { await guideViewModel.toggleRecordWatchHistory() }
                 }
             }
 

@@ -51,10 +51,17 @@ public protocol VideoRepository: Sendable {
     func fetchVideo(id: String) async throws -> Video?
     func fetchVideos(ids: [String]) async throws -> [Video]
     func fetchAllVideos() async throws -> [Video]
+    func countVideos() async throws -> Int
     func fetchCandidateVideos() async throws -> [Video]
     func updateEffectiveDuration(videoId: String, effectiveDurationSec: Int) async throws
     func setVideoDismissed(videoId: String, isDismissed: Bool) async throws
     func setVideoUnavailable(videoId: String, isUnavailable: Bool) async throws
+}
+
+public extension VideoRepository {
+    func countVideos() async throws -> Int {
+        try await fetchAllVideos().count
+    }
 }
 
 public protocol SponsorSegmentRepository: Sendable {

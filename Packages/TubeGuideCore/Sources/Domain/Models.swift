@@ -682,6 +682,7 @@ public enum ChannelTuningMode: String, Sendable, Codable, CaseIterable, Hashable
 
 public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
     public var doNotReplayWatched: Bool
+    public var recordWatchHistory: Bool
     public var watchedThresholdPct: Int
     public var viewPriority: ViewPriorityLevel
     public var preferSubscribedRatio: Double
@@ -715,6 +716,7 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
 
     public init(
         doNotReplayWatched: Bool = true,
+        recordWatchHistory: Bool = true,
         watchedThresholdPct: Int = ConfigConstants.watchedProgressThresholdPct,
         viewPriority: ViewPriorityLevel = .high,
         preferSubscribedRatio: Double = 0.80,
@@ -736,6 +738,7 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
         syncAuthSessionsViaICloud: Bool = true
     ) {
         self.doNotReplayWatched = doNotReplayWatched
+        self.recordWatchHistory = recordWatchHistory
         self.watchedThresholdPct = watchedThresholdPct
         self.viewPriority = viewPriority
         self.preferSubscribedRatio = min(1.0, max(0.0, preferSubscribedRatio))
@@ -759,6 +762,7 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
 
     private enum CodingKeys: String, CodingKey {
         case doNotReplayWatched
+        case recordWatchHistory
         case watchedThresholdPct
         case viewPriority
         case preferSubscribedRatio
@@ -784,6 +788,7 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let defaults = CurationSettings()
         self.doNotReplayWatched = try container.decodeIfPresent(Bool.self, forKey: .doNotReplayWatched) ?? defaults.doNotReplayWatched
+        self.recordWatchHistory = try container.decodeIfPresent(Bool.self, forKey: .recordWatchHistory) ?? defaults.recordWatchHistory
         self.watchedThresholdPct = try container.decodeIfPresent(Int.self, forKey: .watchedThresholdPct) ?? defaults.watchedThresholdPct
         self.viewPriority = try container.decodeIfPresent(ViewPriorityLevel.self, forKey: .viewPriority) ?? defaults.viewPriority
         let ratio = try container.decodeIfPresent(Double.self, forKey: .preferSubscribedRatio) ?? defaults.preferSubscribedRatio
@@ -825,6 +830,62 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
         return SponsorCategory.allCases.filter { category in
             (sponsorBlockCategoryRules[category] ?? .off) != .off
         }
+    }
+}
+
+/// Persisted registry of video IDs played in TubeGuide while "Don't Record Watch History"
+/// is active, so background YouTube `/feed/history` sync does not retroactively count those
+/// unattended plays as watched once watch history recording is resumed.
+public enum PausedWatchHistoryRegistry {
+    public static let settingKey = "paused_watch_ignored_video_ids"
+    public static let maxStoredEntries = 2_000
+
+    public static func load(from store: any SettingsRepository) async -> [String] {
+        guard let row = try? await store.fetchSetting(key: settingKey),
+              let data = row.valueJSON.data(using: .utf8),
+              let ids = try? JSONDecoder().decode([String].self, from: data) else {
+            return []
+        }
+        return ids
+    }
+
+    public static func loadSet(from store: any SettingsRepository) async -> Set<String> {
+        Set(await load(from: store))
+    }
+
+    @discardableResult
+    public static func add(videoId: String, in store: any SettingsRepository, now: Int) async -> Set<String> {
+        let trimmed = videoId.trimmingCharacters(in: .whitespacesAndNewlines)
+        var ids = await load(from: store)
+        guard !trimmed.isEmpty else { return Set(ids) }
+        if !ids.contains(trimmed) {
+            ids.append(trimmed)
+            if ids.count > maxStoredEntries {
+                ids.removeFirst(ids.count - maxStoredEntries)
+            }
+            await persist(ids, in: store, now: now)
+        }
+        return Set(ids)
+    }
+
+    @discardableResult
+    public static func remove(videoId: String, in store: any SettingsRepository, now: Int) async -> Set<String> {
+        let trimmed = videoId.trimmingCharacters(in: .whitespacesAndNewlines)
+        var ids = await load(from: store)
+        let before = ids.count
+        ids.removeAll { $0 == trimmed }
+        if ids.count != before {
+            await persist(ids, in: store, now: now)
+        }
+        return Set(ids)
+    }
+
+    private static func persist(_ ids: [String], in store: any SettingsRepository, now: Int) async {
+        guard let data = try? JSONEncoder().encode(ids),
+              let json = String(data: data, encoding: .utf8) else {
+            return
+        }
+        try? await store.saveSetting(key: settingKey, valueJSON: json, updatedAt: now)
     }
 }
 

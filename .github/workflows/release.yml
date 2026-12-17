@@ -1,9 +1,6 @@
 name: TubeGuide macOS Release
 
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
     inputs:
       version:
@@ -22,10 +19,10 @@ permissions:
 jobs:
   release-macos:
     name: Build, Package & Release (macOS)
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Resolve release version and tag
         id: meta

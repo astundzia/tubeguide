@@ -50,6 +50,7 @@ public struct LiveGuideSplitDeckView<PlayerSurface: View>: View {
     public let guideViewModel: GuideViewModel
     public let onSeek: (Double) -> Void
     public let onToggleAudioNormalization: (() -> Void)?
+    public let onMarkCurrentAsWatched: (() -> Void)?
     public let onSlotAction: ((EPGSlotContextAction, EnrichedEPGSlot) -> Void)?
     public let onOpenSetup: (() -> Void)?
     public let timeZone: TimeZone
@@ -108,6 +109,7 @@ public struct LiveGuideSplitDeckView<PlayerSurface: View>: View {
         timeZone: TimeZone = .current,
         onSeek: @escaping (Double) -> Void = { _ in },
         onToggleAudioNormalization: (() -> Void)? = nil,
+        onMarkCurrentAsWatched: (() -> Void)? = nil,
         onSlotAction: ((EPGSlotContextAction, EnrichedEPGSlot) -> Void)? = nil,
         onOpenSetup: (() -> Void)? = nil,
         @ViewBuilder playerSurface: @escaping () -> PlayerSurface
@@ -116,6 +118,7 @@ public struct LiveGuideSplitDeckView<PlayerSurface: View>: View {
         self.timeZone = timeZone
         self.onSeek = onSeek
         self.onToggleAudioNormalization = onToggleAudioNormalization
+        self.onMarkCurrentAsWatched = onMarkCurrentAsWatched
         self.onSlotAction = onSlotAction
         self.onOpenSetup = onOpenSetup
         self.playerSurface = playerSurface
@@ -136,6 +139,7 @@ public struct LiveGuideSplitDeckView<PlayerSurface: View>: View {
                     availableWidth: geometry.size.width,
                     onSeek: onSeek,
                     onToggleAudioNormalization: handleToggleAudioNormalization,
+                    onMarkCurrentAsWatched: handleMarkCurrentAsWatched,
                     onSwapSlot: { slot in
                         dispatchSlotAction(.swapWithCurrent, slot: slot)
                     },
@@ -726,7 +730,7 @@ public struct LiveGuideSplitDeckView<PlayerSurface: View>: View {
             Button {
                 dispatchSlotAction(.markAsWatched, slot: enriched)
             } label: {
-                Label("Mark as Watched", systemImage: "checkmark.circle")
+                Label("Mark as Watched (100%)", systemImage: "checkmark.circle.fill")
             }
 
             Button {
@@ -878,6 +882,16 @@ public struct LiveGuideSplitDeckView<PlayerSurface: View>: View {
         }
     }
 
+    private func handleMarkCurrentAsWatched() {
+        if let onMarkCurrentAsWatched {
+            onMarkCurrentAsWatched()
+        } else {
+            Task {
+                await guideViewModel.markCurrentVideoAsWatched()
+            }
+        }
+    }
+
     private func dispatchSlotAction(_ action: EPGSlotContextAction, slot: EnrichedEPGSlot) {
         if let onSlotAction {
             onSlotAction(action, slot)
@@ -905,7 +919,7 @@ public struct LiveGuideSplitDeckView<PlayerSurface: View>: View {
                 await guideViewModel.skipSlot(slot, scope: .forever)
 
             case .markAsWatched:
-                await guideViewModel.markVideoWatched(videoId: slot.video.videoId, watched: true)
+                await guideViewModel.markSlotAsWatched(slot)
 
             case .allowReplay:
                 await guideViewModel.setAllowReplay(videoId: slot.video.videoId, allowReplay: true)
@@ -1058,6 +1072,7 @@ private struct LiveGuideTopDeckView<PlayerSurface: View>: View {
     let availableWidth: CGFloat
     let onSeek: (Double) -> Void
     let onToggleAudioNormalization: () -> Void
+    let onMarkCurrentAsWatched: () -> Void
     let onSwapSlot: (EnrichedEPGSlot) -> Void
     let playerSurface: () -> PlayerSurface
 
@@ -1153,6 +1168,23 @@ private struct LiveGuideTopDeckView<PlayerSurface: View>: View {
                 Spacer(minLength: 6)
 
                 if activeSlot != nil {
+                    Button(action: onMarkCurrentAsWatched) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(Color(hex: "#2ECC71"))
+                            Text("Watched 100%")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .foregroundStyle(BroadcastTheme.textPrimary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(Color(hex: "#2ECC71").opacity(0.14)))
+                        .overlay(Capsule().strokeBorder(Color(hex: "#2ECC71").opacity(0.45), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Mark the current video as 100% watched and advance to the next video")
+
                     Button {
                         guideViewModel.untuneChannel()
                     } label: {

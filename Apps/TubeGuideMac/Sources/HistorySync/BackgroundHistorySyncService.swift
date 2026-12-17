@@ -148,6 +148,7 @@ public actor BackgroundHistorySyncService: SessionHistorySyncing {
             let existingHistoryByVideoId = Dictionary(
                 uniqueKeysWithValues: existingHistoryRows.map { ($0.videoId, $0) }
             )
+            let pausedIgnoredVideoIds = await PausedWatchHistoryRegistry.loadSet(from: store)
 
             var mergedBatch: [WatchHistoryEntry] = []
             mergedBatch.reserveCapacity(parsedItems.count)
@@ -155,6 +156,11 @@ public actor BackgroundHistorySyncService: SessionHistorySyncing {
             for item in parsedItems {
                 try Task.checkCancellation()
                 let existing = existingHistoryByVideoId[item.entry.videoId]
+                // Skip videos that were played in TubeGuide while "Don't Record Watch History"
+                // was active and were not previously watched.
+                if existing == nil && pausedIgnoredVideoIds.contains(item.entry.videoId) {
+                    continue
+                }
                 mergedBatch.append(Self.merge(incoming: item.entry, existing: existing))
             }
 
@@ -262,12 +268,14 @@ public actor BackgroundHistorySyncService: SessionHistorySyncing {
                 // Scope strong `self` strictly to the sync step so deinit is never blocked across sleep.
                 let shouldContinue: Bool = await {
                     guard let service = self else { return false }
-                    do {
-                        _ = try await service.syncWatchHistoryNow()
-                    } catch is CancellationError {
-                        return false
-                    } catch {
-                        // syncWatchHistoryNow() already recorded lastError; keep polling.
+                    if await service.shouldRunPeriodicSync() {
+                        do {
+                            _ = try await service.syncWatchHistoryNow()
+                        } catch is CancellationError {
+                            return false
+                        } catch {
+                            // syncWatchHistoryNow() already recorded lastError; keep polling.
+                        }
                     }
                     return true
                 }()
@@ -302,6 +310,11 @@ public actor BackgroundHistorySyncService: SessionHistorySyncing {
     }
 
     // MARK: - Internal Helpers
+
+    private func shouldRunPeriodicSync() async -> Bool {
+        let settings = (try? await store.fetchCurationSettings()) ?? CurationSettings()
+        return settings.recordWatchHistory
+    }
 
     private func clearPeriodicTaskIfMatching(_ token: UUID) {
         if periodicTaskToken == token {

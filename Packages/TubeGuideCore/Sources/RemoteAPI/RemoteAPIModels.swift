@@ -245,6 +245,22 @@ public struct RemoteAPISubscribeRequest: Sendable, Codable, Equatable {
     }
 }
 
+public struct RemoteAPIRecordHistoryRequest: Sendable, Codable, Equatable {
+    public var enabled: Bool?
+
+    public init(enabled: Bool? = nil) {
+        self.enabled = enabled
+    }
+}
+
+public struct RemoteAPIMarkWatchedRequest: Sendable, Codable, Equatable {
+    public var videoId: String?
+
+    public init(videoId: String? = nil) {
+        self.videoId = videoId
+    }
+}
+
 public struct RemoteAPIChannelSummary: Sendable, Codable, Equatable {
     public var themeId: String
     public var channelNumber: Int
@@ -306,6 +322,7 @@ public struct RemoteAPIStatusResponse: Sendable, Codable, Equatable {
     public var volume: Double
     public var volumePercent: Int
     public var isFullScreen: Bool
+    public var recordWatchHistory: Bool
     public var audioNormalizationMode: String
     public var speechEnhancementMode: String
     public var activeChannel: RemoteAPIChannelSummary?
@@ -319,6 +336,7 @@ public struct RemoteAPIStatusResponse: Sendable, Codable, Equatable {
         isCaptionsEnabled: Bool = false,
         volume: Double,
         isFullScreen: Bool,
+        recordWatchHistory: Bool = true,
         audioNormalizationMode: String,
         speechEnhancementMode: String = SpeechEnhancementMode.off.rawValue,
         activeChannel: RemoteAPIChannelSummary?,
@@ -333,6 +351,7 @@ public struct RemoteAPIStatusResponse: Sendable, Codable, Equatable {
         self.volume = (clamped * 1000.0).rounded() / 1000.0
         self.volumePercent = Int((clamped * 100.0).rounded())
         self.isFullScreen = isFullScreen
+        self.recordWatchHistory = recordWatchHistory
         self.audioNormalizationMode = audioNormalizationMode
         self.speechEnhancementMode = speechEnhancementMode
         self.activeChannel = activeChannel
