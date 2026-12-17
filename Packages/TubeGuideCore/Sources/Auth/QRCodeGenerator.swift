@@ -66,12 +66,24 @@ public enum QRCodeGenerator: Sendable {
     // MARK: - CoreImage Crisp Monochrome Rendering
 
     #if canImport(CoreImage)
-    private static let sharedCIContext = CIContext(
-        options: [
-            .workingColorSpace: NSNull(),
-            .cacheIntermediates: false
-        ]
+    private struct ThreadSafeCIContext: @unchecked Sendable {
+        let context: CIContext
+    }
+
+    // `CIContext` is documented by Apple as thread-safe for concurrent rendering;
+    // wrapping avoids Swift 6.1 / macOS 15 SDK missing `Sendable` conformance on `CIContext`.
+    private static let sharedCIContextBox = ThreadSafeCIContext(
+        context: CIContext(
+            options: [
+                .workingColorSpace: NSNull(),
+                .cacheIntermediates: false
+            ]
+        )
     )
+
+    private static var sharedCIContext: CIContext {
+        sharedCIContextBox.context
+    }
 
     /// Generates a crisp monochrome `CGImage` for `string` using nearest-neighbor upscaling
     /// (`interpolationQuality = .none`) and a white quiet zone with zero blur.
