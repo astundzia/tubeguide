@@ -398,9 +398,9 @@ struct GuideGridViewsTests {
         _ = emptyDeck.body
     }
 
-    @Test("ProgramHoverDelayController defaults to 1.5s dwell, cancels early exit, and ignores stale exit after switching cells")
+    @Test("ProgramHoverDelayController defaults to 1.0s dwell, cancels early exit, and ignores stale exit after switching cells")
     func programHoverDelayControllerBehavior() async {
-        #expect(ProgramHoverDelayController.defaultHoverDelaySec == 1.5)
+        #expect(ProgramHoverDelayController.defaultHoverDelaySec == 1.0)
 
         let vm = makePopulatedGuideViewModel()
         guard let theme = vm.themes.first,

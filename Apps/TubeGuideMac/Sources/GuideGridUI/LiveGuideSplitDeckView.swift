@@ -32,11 +32,11 @@ private struct EPGHorizontalOffsetKey: PreferenceKey {
 // MARK: - Program Hover Dwell Controller
 
 /// Delays showing the timeline program description popover until the pointer dwells on a
-/// program cell for ~1.5 seconds, avoiding flashing popovers while sweeping across the guide.
+/// program cell for ~1 second, avoiding flashing popovers while sweeping across the guide.
 @MainActor
 @Observable
 public final class ProgramHoverDelayController {
-    public static let defaultHoverDelaySec: Double = 1.5
+    public static let defaultHoverDelaySec: Double = 1.0
 
     public struct HoveredPreview: Equatable {
         public let slot: EnrichedEPGSlot
