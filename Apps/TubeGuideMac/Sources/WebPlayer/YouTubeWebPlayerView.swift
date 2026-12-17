@@ -36,7 +36,14 @@ public final class WebPlayerCommandDispatcher {
         if let coordinator {
             coordinator.execute(command)
         } else {
-            pendingCommands.append(command)
+            // Do not queue stale state-mirroring or transient commands while unmounted;
+            // Coordinator initializes and replays fresh props automatically on mount / `.ready`.
+            switch command {
+            case .loadVideo, .setChannelSubscribed:
+                pendingCommands.append(command)
+            default:
+                break
+            }
         }
     }
 
@@ -63,6 +70,7 @@ public final class WebPlayerCommandDispatcher {
     internal func detach(from coordinator: YouTubeWebPlayerView.Coordinator) {
         if self.coordinator === coordinator {
             self.coordinator = nil
+            self.pendingCommands.removeAll()
         }
     }
 }
@@ -202,7 +210,7 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
     public static func makeWebViewConfiguration(
         sessionStore: WebPlayerSessionStore = .shared,
         quality: VideoQualityPreference = .hd1080Premium,
-        audioMode: AudioNormalizationMode = .standardBroadcast,
+        audioMode: AudioNormalizationMode = .off,
         audioDSPProvider: any AudioDSPProviding = WebAudioDSPProvider(),
         messageHandler: any WKScriptMessageHandler
     ) -> WKWebViewConfiguration {
@@ -549,8 +557,8 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
                 didReloadAfterProcessTerminationForCurrentVideo = false
                 execute(.setQuality(lastAppliedQuality))
                 execute(.setAudioMode(lastAppliedAudioMode))
-                execute(.setNativeAudioEngineActive(lastAppliedNativeAudioActive))
                 execute(.setVolume(lastAppliedVolume))
+                execute(.setNativeAudioEngineActive(lastAppliedNativeAudioActive))
                 if !skipController.didInitiateMute {
                     execute(.setMuted(lastAppliedMuted))
                 }
@@ -641,6 +649,7 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
         }
 
         private func performTemporarySponsorMute(_ muted: Bool, on targetWebView: WKWebView? = nil) {
+            if !muted && lastAppliedMuted { return }
             let script = WebPlayerScripts.makeTemporaryMuteJavaScript(muted: muted)
             (targetWebView ?? webView)?.evaluateJavaScript(script, completionHandler: nil)
         }

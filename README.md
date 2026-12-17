@@ -229,8 +229,8 @@ cd tubeguide
 ./Scripts/test.sh
 
 # Build TubeGuide.app and a local DMG
-./Scripts/Release/build_app_bundle.sh --version 1.0.2
-./Scripts/Release/package_dmg.sh --version 1.0.2 --skip-notarize
+./Scripts/Release/build_app_bundle.sh --version 1.0.3
+./Scripts/Release/package_dmg.sh --version 1.0.3 --skip-notarize
 open dist/TubeGuide.app
 ```
 

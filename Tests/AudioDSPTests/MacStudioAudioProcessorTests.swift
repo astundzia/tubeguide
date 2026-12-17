@@ -1,4 +1,5 @@
 #if os(macOS)
+import CoreAudio
 import Foundation
 import JavaScriptCore
 import Testing
@@ -185,6 +186,143 @@ struct MacStudioAudioProcessorTests {
         #expect(lastOut.right.allSatisfy { $0.isFinite })
         #expect(maxPeak > 0.001)
         #expect(maxPeak <= 0.95)
+    }
+
+    @Test("filterWebKitAudioProcesses strictly excludes ownerPID even when responsiblePID == ownerPID")
+    func processFilterExcludesOwnerPIDAndNonWebKit() {
+        let ownerPID: pid_t = 6330
+        let candidates = [
+            // TubeGuide itself — MUST NEVER be tapped/muted even though resp == ownerPID!
+            AudioProcessCandidate(objectID: 100, pid: ownerPID, responsiblePID: ownerPID, bundleID: "com.astundzia.tubeguide", isRunningOutput: true),
+            // TubeGuide's WebKit GPU helper — MUST be matched!
+            AudioProcessCandidate(objectID: 101, pid: 6336, responsiblePID: ownerPID, bundleID: "com.apple.WebKit.GPU", isRunningOutput: true),
+            // TubeGuide's WebKit Networking helper — MUST NOT be matched!
+            AudioProcessCandidate(objectID: 102, pid: 6335, responsiblePID: ownerPID, bundleID: "com.apple.WebKit.Networking", isRunningOutput: false),
+            // Safari's WebKit GPU helper (different responsiblePID) — MUST NOT be matched!
+            AudioProcessCandidate(objectID: 103, pid: 9001, responsiblePID: 9000, bundleID: "com.apple.WebKit.GPU", isRunningOutput: true)
+        ]
+
+        let matched = MacAudioProcessTapEngine.filterWebKitAudioProcesses(
+            candidates: candidates,
+            ownerPID: ownerPID,
+            ownerResponsiblePID: ownerPID
+        )
+        #expect(matched.map(\.objectID) == [101])
+        #expect(!matched.contains { $0.pid == ownerPID })
+    }
+
+    @Test("processAudioBufferLists handles interleaved stereo, mic-buffer offset skipping, out-of-range offset, and truncated byte size")
+    func audioBufferListFormatsAndBoundsSafety() {
+        let frames = 256
+        let proc = MacStudioAudioProcessor(
+            sampleRate: 44_100.0,
+            tapInputBufferOffset: 1,
+            initialAudioMode: .off,
+            initialSpeechMode: .off,
+            initialVolume: 1.0,
+            initialMuted: false,
+            initialOutputEnabled: true
+        )
+
+        // Input ABL has 2 buffers:
+        // [0] = live hardware mic with loud 0.9 DC (MUST be skipped!)
+        // [1] = interleaved stereo tap with 0.25 Left, -0.25 Right
+        var micBuf = [Float](repeating: 0.9, count: frames)
+        var tapInterleaved = [Float](repeating: 0, count: frames * 2)
+        for i in 0..<frames {
+            tapInterleaved[i * 2] = 0.25
+            tapInterleaved[i * 2 + 1] = -0.25
+        }
+        var outMain = [Float](repeating: 0.77, count: frames * 2)
+        var outExtra = [Float](repeating: 0.88, count: frames * 2)
+
+        let inABL = AudioBufferList.allocate(maximumBuffers: 2)
+        let outABL = AudioBufferList.allocate(maximumBuffers: 2)
+        defer {
+            free(inABL.unsafeMutablePointer)
+            free(outABL.unsafeMutablePointer)
+        }
+
+        micBuf.withUnsafeMutableBufferPointer { micPtr in
+            tapInterleaved.withUnsafeMutableBufferPointer { tapPtr in
+                outMain.withUnsafeMutableBufferPointer { out0Ptr in
+                    outExtra.withUnsafeMutableBufferPointer { out1Ptr in
+                        inABL[0] = AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(frames * 4), mData: UnsafeMutableRawPointer(micPtr.baseAddress))
+                        inABL[1] = AudioBuffer(mNumberChannels: 2, mDataByteSize: UInt32(frames * 2 * 4), mData: UnsafeMutableRawPointer(tapPtr.baseAddress))
+                        outABL[0] = AudioBuffer(mNumberChannels: 2, mDataByteSize: UInt32(frames * 2 * 4), mData: UnsafeMutableRawPointer(out0Ptr.baseAddress))
+                        outABL[1] = AudioBuffer(mNumberChannels: 2, mDataByteSize: UInt32(frames * 2 * 4), mData: UnsafeMutableRawPointer(out1Ptr.baseAddress))
+
+                        proc.processAudioBufferLists(inputList: inABL.unsafePointer, outputList: outABL.unsafeMutablePointer)
+                    }
+                }
+            }
+        }
+
+        // Output buffer 0 must carry the tap (+0.25 / -0.25), NOT the mic (0.9), and buffer 1 must be zeroed!
+        #expect(abs(outMain[0] - 0.25) < 0.01)
+        #expect(abs(outMain[1] - (-0.25)) < 0.01)
+        #expect(outExtra.allSatisfy { $0 == 0.0 })
+
+        // Out-of-range offset (only 1 input buffer when tapInputBufferOffset == 1) MUST output silence (NEVER wrap to mic buffer 0!)
+        let smallInABL = AudioBufferList.allocate(maximumBuffers: 1)
+        defer { free(smallInABL.unsafeMutablePointer) }
+        micBuf.withUnsafeMutableBufferPointer { micPtr in
+            outMain.withUnsafeMutableBufferPointer { out0Ptr in
+                smallInABL[0] = AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(frames * 4), mData: UnsafeMutableRawPointer(micPtr.baseAddress))
+                outABL[0] = AudioBuffer(mNumberChannels: 2, mDataByteSize: UInt32(frames * 2 * 4), mData: UnsafeMutableRawPointer(out0Ptr.baseAddress))
+                proc.processAudioBufferLists(inputList: smallInABL.unsafePointer, outputList: outABL.unsafeMutablePointer)
+            }
+        }
+        #expect(outMain.allSatisfy { $0 == 0.0 })
+    }
+
+    @Test("NaN/Inf inputs are sanitized before AUSoundIsolation, startup muted has zero blast, and Late Night Boost exceeds Standard Broadcast")
+    func nanSanitizationZeroBlastAndLoudnessOrdering() {
+        // 1. Muted/probe startup has exact 0.0 output on sample 0 while still detecting real input signal
+        let probeProc = MacStudioAudioProcessor(
+            sampleRate: 48_000.0,
+            initialAudioMode: .standardBroadcast,
+            initialSpeechMode: .dialogueClarity,
+            initialVolume: 0.8,
+            initialMuted: false,
+            initialOutputEnabled: false
+        )
+        let tone = makeSine(frequencyHz: 800.0, amplitude: 0.15, frames: 512)
+        for _ in 0..<6 {
+            let out = probeProc.processBuffers(left: tone, right: tone)
+            #expect(out.left.allSatisfy { $0 == 0.0 })
+        }
+        let snap = probeProc.currentMeasuredSnapshot()
+        #expect(snap.hasReceivedSignal == true)
+        #expect(snap.consecutiveAudibleInputBlocks >= 5)
+
+        // 2. NaN & +Inf injection does not black out AUSoundIsolation or wedge processor
+        probeProc.setOutputEnabled(true)
+        var dirty = tone
+        dirty[10] = .nan
+        dirty[20] = .infinity
+        dirty[30] = -.infinity
+        let afterDirty = probeProc.processBuffers(left: dirty, right: dirty)
+        #expect(afterDirty.left.allSatisfy { $0.isFinite })
+        var cleanAfter: [Float] = []
+        for _ in 0..<12 {
+            cleanAfter = probeProc.processBuffers(left: tone, right: tone).left
+        }
+        #expect(cleanAfter.allSatisfy { $0.isFinite })
+        #expect(rms(cleanAfter) > 0.01)
+
+        // 3. Late Night Boost (-14 LUFS) renders louder than Standard Broadcast (-16 LUFS) on speech-like audio
+        // Input at -20 dBFS sits above AUDynamicsProcessor's -28 dB threshold and settles within 8s at 1.5 dB/sec slew.
+        let stdProc = MacStudioAudioProcessor(sampleRate: 48_000.0, initialAudioMode: .standardBroadcast, initialSpeechMode: .off)
+        let nightProc = MacStudioAudioProcessor(sampleRate: 48_000.0, initialAudioMode: .lateNightBoost, initialSpeechMode: .off)
+        let speechChunk = makeSine(frequencyHz: 440.0, amplitude: 0.14, frames: 4_800)
+        var stdOut: [Float] = []
+        var nightOut: [Float] = []
+        for _ in 0..<85 {
+            stdOut = stdProc.processBuffers(left: speechChunk, right: speechChunk).left
+            nightOut = nightProc.processBuffers(left: speechChunk, right: speechChunk).left
+        }
+        #expect(rms(nightOut) > rms(stdOut) * 1.15)
     }
 }
 #endif

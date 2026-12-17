@@ -28,6 +28,7 @@ public struct SponsorBlockSkipController: Sendable, Equatable {
     public private(set) var activeMuteSegment: SponsorSegment?
     /// Whether TubeGuide initiated the current SponsorBlock mute (vs the player already being user-muted).
     public private(set) var didInitiateMute: Bool = false
+    private var isUserManuallyMuted: Bool = false
     public private(set) var skippedSegmentUUIDs: Set<String> = []
     public private(set) var lastObservedTimeSec: Double?
 
@@ -182,7 +183,7 @@ public struct SponsorBlockSkipController: Sendable, Equatable {
         if let muteSegment = matchingMute {
             if activeMuteSegment == nil {
                 activeMuteSegment = muteSegment
-                if !telemetry.isMuted {
+                if !(telemetry.isMuted || isUserManuallyMuted) {
                     didInitiateMute = true
                     decisions.append(.setMuted(true, segment: muteSegment))
                 } else {
@@ -195,7 +196,7 @@ public struct SponsorBlockSkipController: Sendable, Equatable {
                 }
             }
         } else if activeMuteSegment != nil {
-            let shouldRestoreUnmute = didInitiateMute
+            let shouldRestoreUnmute = didInitiateMute && !isUserManuallyMuted
             activeMuteSegment = nil
             didInitiateMute = false
             if shouldRestoreUnmute {
@@ -232,7 +233,7 @@ public struct SponsorBlockSkipController: Sendable, Equatable {
     /// Records an explicit user mute/unmute command so exiting a SponsorBlock mute segment
     /// will not overwrite the user's chosen mute state.
     public mutating func recordManualMute(isMuted: Bool) {
-        _ = isMuted
+        isUserManuallyMuted = isMuted
         didInitiateMute = false
     }
 

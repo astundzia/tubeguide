@@ -362,6 +362,8 @@ public struct WebPlayerScripts: Sendable {
           var lastErrorMessage = null;
           var desiredVolume = 1.0;
           var nativeAudioEngineActive = false;
+          var userMuted = false;
+          var temporarySponsorMuted = false;
 
           function postBridgeMessage(payload) {
             try {
@@ -508,20 +510,56 @@ public struct WebPlayerScripts: Sendable {
             return false;
           }
 
+          function applyEffectiveMuteState(player, video, syncPersistedPlayer) {
+            var shouldMuteVideo = Boolean(userMuted || temporarySponsorMuted);
+            try {
+              if (player && syncPersistedPlayer) {
+                if (userMuted && typeof player.mute === 'function') {
+                  player.mute();
+                } else if (!userMuted && typeof player.unMute === 'function') {
+                  player.unMute();
+                }
+              } else if (player && userMuted && typeof player.mute === 'function') {
+                player.mute();
+              }
+              if (video) {
+                video.muted = shouldMuteVideo;
+              }
+            } catch (_) {}
+          }
+
           function applyEffectiveVolume() {
             var player = findPlayer();
             var video = findVideo();
             var audio = window.__tubeguideAudio;
             var effective = nativeAudioEngineActive ? 1.0 : desiredVolume;
+            var webAudioActive = false;
+            if (!nativeAudioEngineActive && audio && typeof audio.isGraphAttached === 'function' && audio.isGraphAttached()) {
+              var audioMode = null;
+              try {
+                if (typeof audio.getTelemetry === 'function') {
+                  var t = audio.getTelemetry();
+                  audioMode = t && t.mode ? String(t.mode) : null;
+                }
+              } catch (_) {}
+              webAudioActive = Boolean(audioMode && audioMode !== 'off');
+            }
             if (audio && typeof audio.setOutputVolume === 'function') {
               audio.setOutputVolume(effective);
             }
             try {
+              var elementVolume = webAudioActive ? 1.0 : effective;
               if (player && typeof player.setVolume === 'function') {
-                player.setVolume(Math.round(effective * 100));
+                player.setVolume(Math.round(elementVolume * 100));
               }
               if (video) {
-                video.volume = effective;
+                video.volume = elementVolume;
+              }
+              // YouTube's player.setVolume(>0) implicitly unmutes; immediately re-enforce
+              // explicit user mute and active SponsorBlock temporary mute without touching
+              // YouTube's persisted mute preference unless the user explicitly muted!
+              if (userMuted || temporarySponsorMuted) {
+                applyEffectiveMuteState(player, video, false);
               }
               return true;
             } catch (_) {}
@@ -696,7 +734,8 @@ public struct WebPlayerScripts: Sendable {
             }
 
             if (video && typeof video.paused === 'boolean') {
-              isPlaying = !video.paused && !video.ended;
+              var readyForPlayback = (typeof video.readyState !== 'number') || (video.readyState >= 3);
+              isPlaying = !video.paused && !video.ended && readyForPlayback;
             } else if (playerState !== null) {
               isPlaying = (playerState === 1);
             }
@@ -901,23 +940,11 @@ public struct WebPlayerScripts: Sendable {
               return false;
             },
             setMuted: function(muted) {
-              var shouldMute = Boolean(muted);
+              userMuted = Boolean(muted);
               var player = findPlayer();
               var video = findVideo();
-              try {
-                if (player) {
-                  if (shouldMute && typeof player.mute === 'function') {
-                    player.mute();
-                  } else if (!shouldMute && typeof player.unMute === 'function') {
-                    player.unMute();
-                  }
-                }
-                if (video) {
-                  video.muted = shouldMute;
-                }
-                return true;
-              } catch (_) {}
-              return false;
+              applyEffectiveMuteState(player, video, true);
+              return Boolean(player || video);
             },
             setVolume: function(level) {
               var parsed = Number(level);
@@ -1044,15 +1071,11 @@ public struct WebPlayerScripts: Sendable {
               return false;
             },
             setTemporaryMuted: function(muted) {
-              var shouldMute = Boolean(muted);
+              temporarySponsorMuted = Boolean(muted);
+              var player = findPlayer();
               var video = findVideo();
-              try {
-                if (video) {
-                  video.muted = shouldMute;
-                  return true;
-                }
-              } catch (_) {}
-              return false;
+              applyEffectiveMuteState(player, video, false);
+              return Boolean(video);
             },
             setQuality: function(token, preferEnhanced) {
               if (window.__tubeguideQuality && typeof window.__tubeguideQuality.apply === 'function') {

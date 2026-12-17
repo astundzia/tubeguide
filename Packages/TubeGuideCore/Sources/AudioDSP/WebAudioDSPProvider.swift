@@ -883,6 +883,7 @@ public struct WebAudioDSPProvider: AudioDSPProviding, Sendable {
               const target = document.documentElement || document.body || document;
               if (target) {
                 mutationObserver = new MutationObserver(function() {
+                  if (!profile.enabled) return;
                   const candidate = findMainVideo();
                   if (candidate && candidate !== activeVideo) {
                     attachToVideo(candidate);

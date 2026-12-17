@@ -91,15 +91,20 @@ public struct LoudnessEnvelopeProcessor: Sendable {
         momentaryRmsDbfs: Double,
         shortTermRmsDbfs: Double,
         deltaTimeSec: Double,
-        mode: AudioNormalizationMode
+        mode: AudioNormalizationMode,
+        minGainDb: Double? = nil,
+        maxGainDb: Double? = nil
     ) -> Double {
         let profile = AudioDSPProfile.profile(for: mode)
         guard profile.enabled else {
             return 0.0
         }
 
-        let upperBound = profile.allowBoost ? profile.maxMakeupGainDb : 0.0
-        let lowerBound = profile.minGainDb
+        let defaultUpper = profile.allowBoost ? profile.maxMakeupGainDb : 0.0
+        let rawUpper = maxGainDb ?? defaultUpper
+        let rawLower = minGainDb ?? profile.minGainDb
+        let lowerBound = min(rawLower, rawUpper)
+        let upperBound = max(rawLower, rawUpper)
         let safeCurrent = currentGainDb.isFinite ? currentGainDb : 0.0
 
         guard deltaTimeSec > 0.0, deltaTimeSec.isFinite else {

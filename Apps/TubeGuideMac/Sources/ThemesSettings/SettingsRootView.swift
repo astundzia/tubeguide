@@ -201,6 +201,10 @@ public struct SettingsAccountContext {
     public var onUpdateRemoteAPIConfig: (@MainActor (_ isEnabled: Bool, _ port: Int, _ allowLAN: Bool) async -> Void)?
     public var onRegenerateRemoteAPIToken: (@MainActor () async -> Void)?
     public var nativeAudioEngineStatusLabel: String?
+    public var nativeAudioEngineDetailMessage: String?
+    public var nativeAudioEngineDiagnosticsLine: String?
+    public var nativeAudioEngineIsHealthyActive: Bool
+    public var nativeAudioEngineIsUnavailable: Bool
     public var nativeAudioEngineNeedsPermission: Bool
     public var onRetryNativeAudioEngine: (@MainActor () -> Void)?
 
@@ -235,6 +239,10 @@ public struct SettingsAccountContext {
         onUpdateRemoteAPIConfig: (@MainActor (_ isEnabled: Bool, _ port: Int, _ allowLAN: Bool) async -> Void)? = nil,
         onRegenerateRemoteAPIToken: (@MainActor () async -> Void)? = nil,
         nativeAudioEngineStatusLabel: String? = nil,
+        nativeAudioEngineDetailMessage: String? = nil,
+        nativeAudioEngineDiagnosticsLine: String? = nil,
+        nativeAudioEngineIsHealthyActive: Bool = false,
+        nativeAudioEngineIsUnavailable: Bool = false,
         nativeAudioEngineNeedsPermission: Bool = false,
         onRetryNativeAudioEngine: (@MainActor () -> Void)? = nil
     ) {
@@ -268,6 +276,10 @@ public struct SettingsAccountContext {
         self.onUpdateRemoteAPIConfig = onUpdateRemoteAPIConfig
         self.onRegenerateRemoteAPIToken = onRegenerateRemoteAPIToken
         self.nativeAudioEngineStatusLabel = nativeAudioEngineStatusLabel
+        self.nativeAudioEngineDetailMessage = nativeAudioEngineDetailMessage
+        self.nativeAudioEngineDiagnosticsLine = nativeAudioEngineDiagnosticsLine
+        self.nativeAudioEngineIsHealthyActive = nativeAudioEngineIsHealthyActive
+        self.nativeAudioEngineIsUnavailable = nativeAudioEngineIsUnavailable
         self.nativeAudioEngineNeedsPermission = nativeAudioEngineNeedsPermission
         self.onRetryNativeAudioEngine = onRetryNativeAudioEngine
     }
@@ -1258,32 +1270,57 @@ public struct SettingsRootView: View {
 
                     if let statusLabel = accountContext.nativeAudioEngineStatusLabel {
                         Divider().overlay(BroadcastTheme.hairlineBorder)
-                        HStack(spacing: 8) {
-                            Circle()
-                                .fill(
-                                    accountContext.nativeAudioEngineNeedsPermission
-                                        ? BroadcastTheme.premiumGold
-                                        : Color(hex: "#2ECC71")
-                                )
-                                .frame(width: 7, height: 7)
-                            Text("CoreAudio Studio Engine: \(statusLabel)")
-                                .font(.system(size: 11, weight: .medium, design: .monospaced))
-                                .foregroundStyle(BroadcastTheme.textPrimary)
-                            Spacer()
-                            if accountContext.nativeAudioEngineNeedsPermission {
-                                Button("Open Privacy Settings") {
-                                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture") {
-                                        NSWorkspace.shared.open(url)
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 8) {
+                                Circle()
+                                    .fill(
+                                        accountContext.nativeAudioEngineIsHealthyActive
+                                            ? Color(hex: "#2ECC71")
+                                            : (accountContext.nativeAudioEngineIsUnavailable
+                                                ? BroadcastTheme.liveRed
+                                                : (accountContext.nativeAudioEngineNeedsPermission
+                                                    ? BroadcastTheme.premiumGold
+                                                    : BroadcastTheme.textMuted))
+                                    )
+                                    .frame(width: 7, height: 7)
+                                Text("CoreAudio Studio Engine: \(statusLabel)")
+                                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(BroadcastTheme.textPrimary)
+                                Spacer()
+                                if accountContext.nativeAudioEngineNeedsPermission {
+                                    Button("Open Privacy Settings") {
+                                        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture") {
+                                            NSWorkspace.shared.open(url)
+                                        }
                                     }
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
 
-                                Button("Retry") {
-                                    accountContext.onRetryNativeAudioEngine?()
+                                    Button("Retry") {
+                                        accountContext.onRetryNativeAudioEngine?()
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
                                 }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
+                            }
+
+                            if let detail = accountContext.nativeAudioEngineDetailMessage, !detail.isEmpty {
+                                Text(detail)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(
+                                        accountContext.nativeAudioEngineIsUnavailable
+                                            ? BroadcastTheme.liveRed
+                                            : BroadcastTheme.premiumGold
+                                    )
+                                    .textSelection(.enabled)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+
+                            if let diag = accountContext.nativeAudioEngineDiagnosticsLine, !diag.isEmpty {
+                                Text(diag)
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(BroadcastTheme.textMuted)
+                                    .textSelection(.enabled)
                             }
                         }
                     }

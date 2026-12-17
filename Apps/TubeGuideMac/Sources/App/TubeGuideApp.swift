@@ -306,9 +306,26 @@ struct TubeGuideRootView: View {
             await container.bootstrap()
         }
         .onChange(of: container.guideViewModel.isFullScreen) { _, isFullScreen in
+            container.hoverHUDController.setVolumeDragging(false)
             container.syncNativeWindowFullScreen(to: isFullScreen)
+            container.syncNativeAudioEngineState()
+        }
+        .onChange(of: container.selectedDestination) { _, _ in
+            container.syncNativeAudioEngineState()
+        }
+        .onChange(of: container.startupAuthStep) { _, _ in
+            container.syncNativeAudioEngineState()
         }
         .onChange(of: container.guideViewModel.activeSlot?.video.videoId) { _, _ in
+            container.syncNativeAudioEngineState()
+        }
+        .onChange(of: container.guideViewModel.activeThemeId) { _, _ in
+            container.syncNativeAudioEngineState()
+        }
+        .onChange(of: container.guideViewModel.activeAudioMode) { _, _ in
+            container.syncNativeAudioEngineState()
+        }
+        .onChange(of: container.guideViewModel.activeSpeechEnhancementMode) { _, _ in
             container.syncNativeAudioEngineState()
         }
         .sheet(isPresented: $bindableContainer.isPresentingRecommendedThemes) {
@@ -493,7 +510,7 @@ struct TubeGuideRootView: View {
                 quality: container.guideViewModel.settings.defaultQuality,
                 audioMode: container.guideViewModel.activeAudioMode,
                 useNativeCoreAudioDSP: true,
-                isNativeAudioEngineActive: container.macAudioEngine.isActivelyProcessingAudio,
+                isNativeAudioEngineActive: container.macAudioEngineSnapshot.status.isActive && container.macAudioEngineSnapshot.hasReceivedSignal,
                 volume: container.guideViewModel.playerVolume,
                 isMuted: container.guideViewModel.isPlayerMuted,
                 sponsorSegments: activeSlot.segments,

@@ -1267,6 +1267,12 @@ public struct PlayerVolumeControlPill: View {
                 .strokeBorder(BroadcastTheme.hairlineBorder.opacity(0.95), lineWidth: 1)
         )
         .shadow(color: Color.black.opacity(0.45), radius: 10, y: 4)
+        .onDisappear {
+            if isDragging {
+                isDragging = false
+                onDraggingChanged?(false)
+            }
+        }
     }
 }
 

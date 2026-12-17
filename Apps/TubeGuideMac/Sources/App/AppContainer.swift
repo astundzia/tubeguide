@@ -250,13 +250,24 @@ final class AppContainer {
             self.syncNativeAudioEngineState()
             self.markLocalScheduleMutationAndPublishSnapshot()
         }
+        macAudioEngine.onWillTeardownActiveTap = { [weak self] in
+            guard let self else { return }
+            if self.lastSentNativeAudioActive {
+                self.lastSentNativeAudioActive = false
+                self.playerDispatcher.send(.setVolume(self.guideViewModel.playerVolume))
+                self.playerDispatcher.send(.setNativeAudioEngineActive(false))
+                self.playerDispatcher.send(.setMuted(self.guideViewModel.isPlayerMuted))
+            }
+        }
         macAudioEngine.onSnapshotChanged = { [weak self] snapshot in
             guard let self else { return }
             self.macAudioEngineSnapshot = snapshot
-            let active = snapshot.status.isActive && snapshot.hasReceivedSignal
+            let active = self.macAudioEngine.isActivelyProcessingAudio
             if active != self.lastSentNativeAudioActive {
                 self.lastSentNativeAudioActive = active
+                self.playerDispatcher.send(.setVolume(self.guideViewModel.playerVolume))
                 self.playerDispatcher.send(.setNativeAudioEngineActive(active))
+                self.playerDispatcher.send(.setMuted(self.guideViewModel.isPlayerMuted))
             }
         }
     }
@@ -378,6 +389,7 @@ final class AppContainer {
 
             await self.settingsViewModel.load(preserveFeedback: true)
             guard !Task.isCancelled, !self.isShutDown else { return }
+            self.syncNativeAudioEngineState()
             await self.themeEditorViewModel.load()
             guard !Task.isCancelled, !self.isShutDown else { return }
 
@@ -720,6 +732,7 @@ final class AppContainer {
                 self.availableCloudBackup = await self.cloudTransport.inspectBackupSummary()
 
                 await self.settingsViewModel.load(preserveFeedback: true)
+                self.syncNativeAudioEngineState()
                 await self.themeEditorViewModel.load()
                 await self.reloadWatchHistoryIfActive()
                 await self.guideViewModel.loadGuide(ensureSchedule: false)
@@ -798,6 +811,7 @@ final class AppContainer {
             self.didRestoreFromICloudInOnboarding = true
 
             await self.settingsViewModel.load(preserveFeedback: true)
+            self.syncNativeAudioEngineState()
             await self.themeEditorViewModel.load()
             await self.reloadWatchHistoryIfActive()
             // Preserve the restored snapshot slots verbatim; only run local schedule top-up if no snapshot applied.
@@ -1381,6 +1395,7 @@ final class AppContainer {
             onGuideDidChange: { [weak self] in
                 guard let self else { return }
                 await self.guideViewModel.loadGuide(ensureSchedule: false)
+                self.syncNativeAudioEngineState()
                 self.markLocalScheduleMutationAndPublishSnapshot()
             },
             onMediaSessionHealthChanged: { [weak self] health in
@@ -1407,6 +1422,21 @@ final class AppContainer {
                 await self?.regenerateRemoteAPIToken()
             },
             nativeAudioEngineStatusLabel: macAudioEngineSnapshot.status.displayLabel,
+            nativeAudioEngineDetailMessage: macAudioEngineSnapshot.status.detailMessage,
+            nativeAudioEngineDiagnosticsLine: {
+                let s = macAudioEngineSnapshot
+                let dev = s.outputDeviceName ?? "Default Output"
+                let rateStr = s.sampleRate > 0 ? String(format: "%.1f kHz", s.sampleRate / 1000.0) : "n/a"
+                let pids = s.tappedProcessPIDs.isEmpty ? "none" : s.tappedProcessPIDs.map(String.init).joined(separator: ",")
+                let inDb = String(format: "%.1f dBFS", s.lastInputPeakDbfs)
+                let outDb = String(format: "%.1f dBFS", s.lastOutputPeakDbfs)
+                return "Output: \(dev) (\(rateStr)) • Tapped WebKit PIDs: [\(pids)] • Callbacks: \(s.ioProcCallbackCount) • In: \(inDb) / Out: \(outDb)"
+            }(),
+            nativeAudioEngineIsHealthyActive: macAudioEngineSnapshot.status.isActive && macAudioEngineSnapshot.hasReceivedSignal,
+            nativeAudioEngineIsUnavailable: {
+                if case .unavailable = macAudioEngineSnapshot.status { return true }
+                return false
+            }(),
             nativeAudioEngineNeedsPermission: {
                 if case .permissionRequired = macAudioEngineSnapshot.status { return true }
                 return false
@@ -1545,15 +1575,28 @@ final class AppContainer {
         )
     }
 
+    var isPlayerSurfaceMounted: Bool {
+        !isShutDown
+            && startupAuthStep == .ready
+            && guideViewModel.activeSlot != nil
+            && (guideViewModel.isFullScreen || selectedDestination == .liveGuide)
+    }
+
     func syncNativeAudioEngineState() {
-        let currentVideoId = guideViewModel.activeSlot?.video.videoId
+        let mounted = isPlayerSurfaceMounted
+        let currentVideoId = mounted ? guideViewModel.activeSlot?.video.videoId : nil
         if currentVideoId != lastAudioEngineVideoId {
             lastAudioEngineVideoId = currentVideoId
             macAudioEngine.resetForNewVideo()
         }
+        if !mounted {
+            macAudioEngine.setVideoPlaying(false)
+            macAudioEngine.setSponsorMuted(false)
+            macAudioEngine.setWebElementMuted(false)
+        }
         macAudioEngine.configure(
-            isPlaybackActive: guideViewModel.activeSlot != nil,
-            isVideoPlaying: guideViewModel.activeSlot != nil && guideViewModel.telemetry.isPlaying,
+            isPlaybackActive: mounted,
+            isVideoPlaying: mounted && guideViewModel.telemetry.isPlaying,
             audioMode: guideViewModel.activeAudioMode,
             speechEnhancementMode: guideViewModel.activeSpeechEnhancementMode,
             volume: guideViewModel.playerVolume,
@@ -1562,13 +1605,23 @@ final class AppContainer {
     }
 
     func handlePlayerTelemetry(_ telemetry: PlayerTelemetry) async {
+        guard isPlayerSurfaceMounted,
+              let activeId = guideViewModel.activeSlot?.video.videoId,
+              telemetry.videoId.isEmpty || telemetry.videoId == activeId else {
+            await guideViewModel.handleTelemetry(telemetry)
+            return
+        }
+
+        // Sync engine state FIRST so resetForNewVideo() doesn't wipe fresh contentLoudnessDb
+        // or overwrite desiredVideoPlaying with stale telemetry.
+        if lastAudioEngineVideoId != activeId {
+            syncNativeAudioEngineState()
+        }
         if let contentDb = telemetry.contentLoudnessDb {
             macAudioEngine.updateContentLoudnessDb(contentDb)
         }
         macAudioEngine.setVideoPlaying(telemetry.isPlaying)
-        if lastAudioEngineVideoId != guideViewModel.activeSlot?.video.videoId {
-            syncNativeAudioEngineState()
-        }
+        macAudioEngine.setWebElementMuted(telemetry.isMuted)
 
         var merged = telemetry
         if macAudioEngine.isActivelyProcessingAudio {
@@ -1639,8 +1692,8 @@ final class AppContainer {
             guideViewModel.pendingSponsorPrompt = segment
         case .clearPrompt:
             guideViewModel.pendingSponsorPrompt = nil
-        case .setMuted:
-            break
+        case .setMuted(let muted, _):
+            macAudioEngine.setSponsorMuted(muted)
         case .confirmUnplayable(let videoId):
             Task {
                 await guideViewModel.handleUnplayableVideo(videoId: videoId)
