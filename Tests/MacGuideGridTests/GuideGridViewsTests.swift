@@ -397,4 +397,46 @@ struct GuideGridViewsTests {
         #expect(emptyDeck.guideViewModel.themes.isEmpty)
         _ = emptyDeck.body
     }
+
+    @Test("ProgramHoverDelayController defaults to 1.5s dwell, cancels early exit, and ignores stale exit after switching cells")
+    func programHoverDelayControllerBehavior() async {
+        #expect(ProgramHoverDelayController.defaultHoverDelaySec == 1.5)
+
+        let vm = makePopulatedGuideViewModel()
+        guard let theme = vm.themes.first,
+              let slots = vm.slotsByTheme[theme.themeId],
+              slots.count >= 2 else {
+            Issue.record("Expected populated guide slots")
+            return
+        }
+        let slotA = slots[0]
+        let slotB = slots[1]
+
+        let controller = ProgramHoverDelayController(hoverDelaySec: 0.25)
+
+        // 1. Brief hover followed by early exit must NEVER reveal the popover.
+        controller.beginHover(slot: slotA, theme: theme, cellFrame: CGRect(x: 10, y: 10, width: 120, height: 60))
+        #expect(controller.activePreview == nil)
+        try? await Task.sleep(for: .milliseconds(80))
+        #expect(controller.activePreview == nil)
+        controller.endHover(for: slotA)
+        try? await Task.sleep(for: .milliseconds(240))
+        #expect(controller.activePreview == nil)
+
+        // 2. Switching from slotA to slotB with out-of-order endHover(slotA) must still reveal slotB after dwell.
+        controller.beginHover(slot: slotA, theme: theme, cellFrame: CGRect(x: 10, y: 10, width: 120, height: 60))
+        controller.beginHover(slot: slotB, theme: theme, cellFrame: CGRect(x: 140, y: 10, width: 120, height: 60))
+        controller.endHover(for: slotA)
+        #expect(controller.activePreview == nil)
+
+        let deadline = ContinuousClock.now + .milliseconds(3000)
+        while controller.activePreview == nil && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(controller.activePreview?.slot.video.videoId == slotB.video.videoId)
+
+        // 3. cancelAll hides the popover immediately.
+        controller.cancelAll()
+        #expect(controller.activePreview == nil)
+    }
 }

@@ -29,6 +29,95 @@ private struct EPGHorizontalOffsetKey: PreferenceKey {
     }
 }
 
+// MARK: - Program Hover Dwell Controller
+
+/// Delays showing the timeline program description popover until the pointer dwells on a
+/// program cell for ~1.5 seconds, avoiding flashing popovers while sweeping across the guide.
+@MainActor
+@Observable
+public final class ProgramHoverDelayController {
+    public static let defaultHoverDelaySec: Double = 1.5
+
+    public struct HoveredPreview: Equatable {
+        public let slot: EnrichedEPGSlot
+        public let theme: Theme
+        public let cellFrame: CGRect
+
+        public init(slot: EnrichedEPGSlot, theme: Theme, cellFrame: CGRect) {
+            self.slot = slot
+            self.theme = theme
+            self.cellFrame = cellFrame
+        }
+    }
+
+    public private(set) var activePreview: HoveredPreview?
+
+    @ObservationIgnored private let hoverDelaySec: Double
+    @ObservationIgnored private var pendingKey: String?
+    @ObservationIgnored private var pendingTask: Task<Void, Never>?
+
+    public init(hoverDelaySec: Double = ProgramHoverDelayController.defaultHoverDelaySec) {
+        self.hoverDelaySec = max(0, hoverDelaySec)
+    }
+
+    deinit {
+        pendingTask?.cancel()
+    }
+
+    public func beginHover(slot: EnrichedEPGSlot, theme: Theme, cellFrame: CGRect) {
+        let key = Self.key(for: slot)
+        if activePreview.map({ Self.key(for: $0.slot) }) == key {
+            return
+        }
+        pendingTask?.cancel()
+        pendingTask = nil
+        if activePreview != nil {
+            activePreview = nil
+        }
+        pendingKey = key
+        let delaySec = hoverDelaySec
+        let preview = HoveredPreview(slot: slot, theme: theme, cellFrame: cellFrame)
+        if delaySec <= 0 {
+            activePreview = preview
+            return
+        }
+        pendingTask = Task { [weak self] in
+            let nanos = UInt64((delaySec * 1_000_000_000).rounded())
+            try? await Task.sleep(nanoseconds: nanos)
+            guard !Task.isCancelled, let self, self.pendingKey == key else { return }
+            self.pendingTask = nil
+            withAnimation(.easeOut(duration: 0.12)) {
+                self.activePreview = preview
+            }
+        }
+    }
+
+    public func endHover(for slot: EnrichedEPGSlot) {
+        let key = Self.key(for: slot)
+        if pendingKey == key {
+            pendingKey = nil
+            pendingTask?.cancel()
+            pendingTask = nil
+        }
+        if activePreview.map({ Self.key(for: $0.slot) }) == key {
+            activePreview = nil
+        }
+    }
+
+    public func cancelAll() {
+        pendingKey = nil
+        pendingTask?.cancel()
+        pendingTask = nil
+        if activePreview != nil {
+            activePreview = nil
+        }
+    }
+
+    private static func key(for slot: EnrichedEPGSlot) -> String {
+        "\(slot.slot.themeId)|\(slot.video.videoId)|\(slot.slot.startTime)"
+    }
+}
+
 // MARK: - Live Guide Split-Deck View (Section 7.2)
 
 /// macOS Split-Deck Live Guide (Section 7.2):
@@ -62,17 +151,11 @@ public struct LiveGuideSplitDeckView<PlayerSurface: View>: View {
         let slot: EnrichedEPGSlot
     }
 
-    private struct HoveredProgramPreview: Equatable {
-        let slot: EnrichedEPGSlot
-        let theme: Theme
-        let cellFrame: CGRect
-    }
-
     // Explicit `DynamicProperty` storage avoids SwiftUI macro dependencies under CLT SDKs.
     private var scrollTrackerState = State<EPGScrollTracker>(initialValue: EPGScrollTracker())
     private var didInitialLiveScrollState = State<Bool>(initialValue: false)
     private var pendingSlotModerationState = State<PendingSlotModeration?>(initialValue: nil)
-    private var hoveredProgramState = State<HoveredProgramPreview?>(initialValue: nil)
+    private var hoverControllerState = State<ProgramHoverDelayController>(initialValue: ProgramHoverDelayController())
 
     private var scrollTracker: EPGScrollTracker {
         scrollTrackerState.wrappedValue
@@ -88,9 +171,8 @@ public struct LiveGuideSplitDeckView<PlayerSurface: View>: View {
         nonmutating set { pendingSlotModerationState.wrappedValue = newValue }
     }
 
-    private var hoveredProgram: HoveredProgramPreview? {
-        get { hoveredProgramState.wrappedValue }
-        nonmutating set { hoveredProgramState.wrappedValue = newValue }
+    private var hoverController: ProgramHoverDelayController {
+        hoverControllerState.wrappedValue
     }
 
     private var slotModerationAlertBinding: Binding<Bool> {
@@ -183,7 +265,7 @@ public struct LiveGuideSplitDeckView<PlayerSurface: View>: View {
                 }
             }
             .overlay(alignment: .topLeading) {
-                if let hovered = hoveredProgram {
+                if let hovered = hoverController.activePreview {
                     let cardWidth: CGFloat = 370
                     let estimatedHeight: CGFloat = 158
                     let margin: CGFloat = 12
@@ -204,6 +286,9 @@ public struct LiveGuideSplitDeckView<PlayerSurface: View>: View {
                         .transition(.opacity)
                         .zIndex(35)
                 }
+            }
+            .onDisappear {
+                hoverController.cancelAll()
             }
         }
         .background(BroadcastTheme.surfaceBackground)
@@ -432,7 +517,11 @@ public struct LiveGuideSplitDeckView<PlayerSurface: View>: View {
                             }
                             .coordinateSpace(name: Self.horizontalSpaceName)
                             .onPreferenceChange(EPGHorizontalOffsetKey.self) { minX in
+                                let scrolled = abs(scrollTracker.rulerOffsetX - minX.rounded()) > 2
                                 scrollTracker.update(minX: minX)
+                                if scrolled {
+                                    hoverController.cancelAll()
+                                }
                             }
                             .onAppear {
                                 if !didInitialLiveScroll {
@@ -580,7 +669,7 @@ public struct LiveGuideSplitDeckView<PlayerSurface: View>: View {
 
         return GeometryReader { cellGeo in
             Button {
-                hoveredProgram = nil
+                hoverController.cancelAll()
                 dispatchSlotAction(.swapWithCurrent, slot: enriched)
             } label: {
                 VStack(alignment: .leading, spacing: 3) {
@@ -682,14 +771,13 @@ public struct LiveGuideSplitDeckView<PlayerSurface: View>: View {
             .onHover { isHovering in
                 if isHovering {
                     let frameInDeck = cellGeo.frame(in: .named(Self.deckSpaceName))
-                    hoveredProgram = HoveredProgramPreview(
+                    hoverController.beginHover(
                         slot: enriched,
                         theme: theme,
                         cellFrame: frameInDeck
                     )
-                } else if hoveredProgram?.slot.video.videoId == enriched.video.videoId
-                    && hoveredProgram?.slot.slot.themeId == enriched.slot.themeId {
-                    hoveredProgram = nil
+                } else {
+                    hoverController.endHover(for: enriched)
                 }
             }
             .contextMenu {
@@ -768,7 +856,7 @@ public struct LiveGuideSplitDeckView<PlayerSurface: View>: View {
 
     // MARK: - Single Anchored Hover Preview Card (Below & Right of Hovered Video)
 
-    private func hoveredProgramPreviewCard(_ hovered: HoveredProgramPreview, cardWidth: CGFloat) -> some View {
+    private func hoveredProgramPreviewCard(_ hovered: ProgramHoverDelayController.HoveredPreview, cardWidth: CGFloat) -> some View {
         let slot = hovered.slot
         let themeColor = Color(hex: hovered.theme.colorHex)
         let cleanedDesc = (slot.video.description ?? "").trimmingCharacters(in: .whitespacesAndNewlines)

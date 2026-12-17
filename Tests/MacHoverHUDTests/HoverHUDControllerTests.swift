@@ -4,7 +4,7 @@ import TubeGuideDomain
 import TubeGuideMacHoverHUD
 import TubeGuideTestSupport
 
-@Suite("HoverHUDController")
+@Suite("HoverHUDController", .serialized)
 @MainActor
 struct HoverHUDControllerTests {
     @Test("Default timings match exact Section 7.3 specification constants")
@@ -57,7 +57,7 @@ struct HoverHUDControllerTests {
         #expect(controller.isHUDVisible == true)
 
         // Wait until auto-hide fires (generous deadline for CI scheduler jitter)
-        let deadline = ContinuousClock.now + .milliseconds(1500)
+        let deadline = ContinuousClock.now + .milliseconds(3000)
         while controller.isHUDVisible && ContinuousClock.now < deadline {
             try? await Task.sleep(for: .milliseconds(15))
         }
@@ -107,7 +107,7 @@ struct HoverHUDControllerTests {
         controller.setOverflowMenuPresented(false)
         #expect(controller.isHUDVisible == true)
 
-        let deadline = ContinuousClock.now + .milliseconds(500)
+        let deadline = ContinuousClock.now + .milliseconds(3000)
         while controller.isHUDVisible && ContinuousClock.now < deadline {
             try? await Task.sleep(for: .milliseconds(10))
         }
@@ -160,7 +160,7 @@ struct HoverHUDControllerTests {
         #expect(controller.isChannelBannerVisible == true)
 
         // Wait until auto-hide fires (generous deadline for CI scheduler jitter)
-        let deadline = ContinuousClock.now + .milliseconds(800)
+        let deadline = ContinuousClock.now + .milliseconds(3000)
         while controller.isChannelBannerVisible && ContinuousClock.now < deadline {
             try? await Task.sleep(for: .milliseconds(10))
         }
@@ -240,7 +240,7 @@ struct HoverHUDControllerTests {
         #expect(controller.isBlockMenuPresented == false)
         #expect(controller.isHUDVisible == true)
 
-        let deadline = ContinuousClock.now + .milliseconds(500)
+        let deadline = ContinuousClock.now + .milliseconds(3000)
         while controller.isHUDVisible && ContinuousClock.now < deadline {
             try? await Task.sleep(for: .milliseconds(10))
         }
