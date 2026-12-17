@@ -15,6 +15,23 @@ public protocol RemoteAPIControlHandler: Sendable {
     func setMuted(_ muted: Bool?) async -> RemoteAPICommandResult
     func setVolume(_ volume: Double) async -> RemoteAPICommandResult
     func setOrCycleAudioNorm(_ mode: AudioNormalizationMode?) async throws -> RemoteAPICommandResult
+    func setOrToggleCaptions(_ enabled: Bool?) async -> RemoteAPICommandResult
+    func setOrCycleSpeechEnhancement(_ mode: SpeechEnhancementMode?) async throws -> RemoteAPICommandResult
+    func setChannelSubscription(channelId: String?, subscribed: Bool?) async throws -> RemoteAPICommandResult
+}
+
+public extension RemoteAPIControlHandler {
+    func setOrToggleCaptions(_ enabled: Bool?) async -> RemoteAPICommandResult {
+        RemoteAPICommandResult(ok: false, action: "captions", message: "Captions control not implemented.")
+    }
+
+    func setOrCycleSpeechEnhancement(_ mode: SpeechEnhancementMode?) async throws -> RemoteAPICommandResult {
+        RemoteAPICommandResult(ok: false, action: "voice-enhance", message: "Voice enhancement not implemented.")
+    }
+
+    func setChannelSubscription(channelId: String?, subscribed: Bool?) async throws -> RemoteAPICommandResult {
+        RemoteAPICommandResult(ok: false, action: "subscribe", message: "Subscription control not implemented.")
+    }
 }
 
 // MARK: - HTTP Request / Response & Parser
@@ -338,6 +355,25 @@ public enum RemoteAPIRouter {
                 let result = try await handler.setOrCycleAudioNorm(mode)
                 return .json(statusCode: 200, payload: result)
 
+            case ("POST", "/api/v1/player/captions"):
+                let body: RemoteAPICaptionsRequest = try decodeOptionalJSON(request.body) ?? RemoteAPICaptionsRequest()
+                let result = await handler.setOrToggleCaptions(body.enabled)
+                return .json(statusCode: 200, payload: result)
+
+            case ("POST", "/api/v1/player/voice-enhance"):
+                let body: RemoteAPIVoiceEnhanceRequest = try decodeOptionalJSON(request.body) ?? RemoteAPIVoiceEnhanceRequest()
+                let mode = try parseSpeechEnhancementMode(body.mode)
+                let result = try await handler.setOrCycleSpeechEnhancement(mode)
+                return .json(statusCode: 200, payload: result)
+
+            case ("POST", "/api/v1/player/subscribe"):
+                let body: RemoteAPISubscribeRequest = try decodeOptionalJSON(request.body) ?? RemoteAPISubscribeRequest()
+                let result = try await handler.setChannelSubscription(
+                    channelId: nonEmpty(body.channelId),
+                    subscribed: body.subscribed
+                )
+                return .json(statusCode: 200, payload: result)
+
             default:
                 if let allowed = allowedMethod(for: normalizedPath) {
                     return .json(
@@ -397,7 +433,10 @@ public enum RemoteAPIRouter {
              "/api/v1/player/toggle-play",
              "/api/v1/player/mute",
              "/api/v1/player/volume",
-             "/api/v1/player/audio-norm":
+             "/api/v1/player/audio-norm",
+             "/api/v1/player/captions",
+             "/api/v1/player/voice-enhance",
+             "/api/v1/player/subscribe":
             return "POST"
         default:
             return nil
@@ -497,6 +536,25 @@ public enum RemoteAPIRouter {
         default:
             throw RemoteAPIActionError.badRequest(
                 "Invalid audio mode '\(raw)'. Use 'off', 'standard_broadcast', 'late_night_boost', or 'attenuate_only'."
+            )
+        }
+    }
+
+    private static func parseSpeechEnhancementMode(_ raw: String?) throws -> SpeechEnhancementMode? {
+        guard let raw = nonEmpty(raw)?.lowercased() else {
+            return nil
+        }
+        if let exact = SpeechEnhancementMode(rawValue: raw) {
+            return exact
+        }
+        switch raw {
+        case "clean", "voice", "isolation":
+            return .voiceIsolation
+        case "dialogue", "clarity", "interrogation", "boost":
+            return .dialogueClarity
+        default:
+            throw RemoteAPIActionError.badRequest(
+                "Invalid voice-enhance mode '\(raw)'. Use 'off', 'voice_isolation', or 'dialogue_clarity'."
             )
         }
     }

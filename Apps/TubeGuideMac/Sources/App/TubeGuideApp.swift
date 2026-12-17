@@ -136,8 +136,20 @@ struct TubeGuideRootView: View {
                         },
                         onCycleAudioNorm: {
                             Task {
-                                await container.guideViewModel.cycleAudioNormalizationMode()
-                                container.playerDispatcher.send(.setAudioMode(container.guideViewModel.activeAudioMode))
+                                await container.cycleAudioNormalizationMode()
+                            }
+                        },
+                        onCycleSpeechEnhancement: {
+                            Task {
+                                await container.cycleSpeechEnhancementMode()
+                            }
+                        },
+                        onToggleCaptions: {
+                            container.toggleCaptions()
+                        },
+                        onToggleSubscribe: {
+                            Task {
+                                await container.toggleCurrentChannelSubscription()
                             }
                         },
                         onRestartFromBeginning: {
@@ -154,8 +166,7 @@ struct TubeGuideRootView: View {
                             }
                         },
                         onToggleFullScreen: {
-                            container.preserveLivePlaybackTimestampIfActive()
-                            container.guideViewModel.isFullScreen = false
+                            container.setFullScreen(false)
                         },
                         onConfirmSponsorSkip: { _ in
                             if let decision = container.playerDispatcher.confirmPromptedSponsorSkip() {
@@ -181,8 +192,7 @@ struct TubeGuideRootView: View {
                         syncStatus: container.syncStatus,
                         syncActivitySubtitle: container.syncActivityTracker.footerSubtitle,
                         onToggleFullScreen: {
-                            container.preserveLivePlaybackTimestampIfActive()
-                            container.guideViewModel.isFullScreen = true
+                            container.setFullScreen(true)
                         },
                         onRebuildGuide: {
                             Task { await container.handleRebuildGuideAction() }
@@ -209,8 +219,7 @@ struct TubeGuideRootView: View {
                                 },
                                 onToggleAudioNormalization: {
                                     Task {
-                                        await container.guideViewModel.cycleAudioNormalizationMode()
-                                        container.playerDispatcher.send(.setAudioMode(container.guideViewModel.activeAudioMode))
+                                        await container.cycleAudioNormalizationMode()
                                     }
                                 },
                                 onSlotAction: { action, slot in
@@ -282,6 +291,12 @@ struct TubeGuideRootView: View {
         }
         .task {
             await container.bootstrap()
+        }
+        .onChange(of: container.guideViewModel.isFullScreen) { _, isFullScreen in
+            container.syncNativeWindowFullScreen(to: isFullScreen)
+        }
+        .onChange(of: container.guideViewModel.activeSlot?.video.videoId) { _, _ in
+            container.syncNativeAudioEngineState()
         }
         .sheet(isPresented: $bindableContainer.isPresentingRecommendedThemes) {
             RecommendedThemesSheetView(
@@ -378,8 +393,20 @@ struct TubeGuideRootView: View {
                     },
                     onCycleAudioNorm: {
                         Task {
-                            await container.guideViewModel.cycleAudioNormalizationMode()
-                            container.playerDispatcher.send(.setAudioMode(container.guideViewModel.activeAudioMode))
+                            await container.cycleAudioNormalizationMode()
+                        }
+                    },
+                    onCycleSpeechEnhancement: {
+                        Task {
+                            await container.cycleSpeechEnhancementMode()
+                        }
+                    },
+                    onToggleCaptions: {
+                        container.toggleCaptions()
+                    },
+                    onToggleSubscribe: {
+                        Task {
+                            await container.toggleCurrentChannelSubscription()
                         }
                     },
                     onRestartFromBeginning: {
@@ -396,8 +423,7 @@ struct TubeGuideRootView: View {
                         }
                     },
                     onToggleFullScreen: {
-                        container.preserveLivePlaybackTimestampIfActive()
-                        container.guideViewModel.isFullScreen = true
+                        container.setFullScreen(true)
                     },
                     onConfirmSponsorSkip: { _ in
                         if let decision = container.playerDispatcher.confirmPromptedSponsorSkip() {
@@ -452,6 +478,8 @@ struct TubeGuideRootView: View {
                 jumpToLiveEdgeIfLive: container.guideViewModel.preferLiveEdgeOnStart,
                 quality: container.guideViewModel.settings.defaultQuality,
                 audioMode: container.guideViewModel.activeAudioMode,
+                useNativeCoreAudioDSP: true,
+                isNativeAudioEngineActive: container.macAudioEngine.isActivelyProcessingAudio,
                 volume: container.guideViewModel.playerVolume,
                 isMuted: container.guideViewModel.isPlayerMuted,
                 sponsorSegments: activeSlot.segments,
@@ -460,7 +488,7 @@ struct TubeGuideRootView: View {
                 sessionStore: container.sessionStore,
                 audioDSPProvider: container.audioDSPProvider,
                 onTelemetry: { telemetry in
-                    Task { await container.guideViewModel.handleTelemetry(telemetry) }
+                    Task { await container.handlePlayerTelemetry(telemetry) }
                 },
                 onSponsorDecision: { decision in
                     container.handleSponsorDecision(decision)
@@ -470,6 +498,14 @@ struct TubeGuideRootView: View {
                 },
                 onError: { message in
                     container.guideViewModel.errorMessage = "Playback error: \(message)"
+                },
+                onSubscriptionResult: { channelId, subscribed, ok, message in
+                    container.handleSubscriptionBridgeResult(
+                        channelId: channelId,
+                        subscribed: subscribed,
+                        ok: ok,
+                        message: message
+                    )
                 }
             )
         } else {

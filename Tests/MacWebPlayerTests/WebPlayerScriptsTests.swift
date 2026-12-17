@@ -546,7 +546,7 @@ struct WebPlayerScriptsTests {
         return context
     }
 
-    @Test("setVolume command clamps levels and coordinates with attached vs unattached WebAudio DSP")
+    @Test("setVolume command clamps levels and respects native CoreAudio engine active state")
     func setVolumeCommandCoordinatesWithAudioDSP() throws {
         let jsNormal = try #require(WebPlayerScripts.makeCommandJavaScript(for: .setVolume(0.65)))
         #expect(jsNormal == "window.__tubeguidePlayer?.setVolume(0.65);")
@@ -555,18 +555,18 @@ struct WebPlayerScriptsTests {
         let jsLow = try #require(WebPlayerScripts.makeCommandJavaScript(for: .setVolume(-0.2)))
         #expect(jsLow == "window.__tubeguidePlayer?.setVolume(0.0);")
 
-        // Case 1: WebAudio graph NOT attached -> updates native video.volume & player.setVolume
+        // Case 1: Native browser playback (CoreAudio tap inactive) -> ALWAYS updates player.setVolume & video.volume
         let ctx = try makeMockDOMContext()
         ctx.evaluateScript("""
         window.__mockVideo.volume = 1.0;
         window.__mockPlayerVolume = 100;
         window.__mockPlayer.setVolume = function(pct) { window.__mockPlayerVolume = pct; };
         window.__tubeguideAudio = {
-          _attached: false,
+          _attached: true,
           _outVol: 1.0,
           isGraphAttached: function() { return this._attached; },
           setOutputVolume: function(v) { this._outVol = v; },
-          getTelemetry: function() { return { gainDb: 0, estimatedLUFS: -16, mode: 'off' }; }
+          getTelemetry: function() { return { gainDb: 0, estimatedLUFS: -16, contentLoudnessDb: -22.5, mode: 'off' }; }
         };
         """)
         ctx.evaluateScript(scripts.makeTelemetryAndControlBridgeScript())
@@ -574,14 +574,71 @@ struct WebPlayerScriptsTests {
         #expect(ctx.exception == nil)
         #expect(abs((ctx.evaluateScript("window.__mockVideo.volume")?.toDouble() ?? -1) - 0.65) < 1e-6)
         #expect(ctx.evaluateScript("window.__mockPlayerVolume")?.toInt32() == 65)
-        #expect(abs((ctx.evaluateScript("window.__tubeguideAudio._outVol")?.toDouble() ?? -1) - 0.65) < 1e-6)
 
-        // Case 2: WebAudio graph IS attached -> routes volume through masterVolumeNode and keeps video.volume = 1.0
-        ctx.evaluateScript("window.__tubeguideAudio._attached = true;")
-        ctx.evaluateScript("window.__tubeguidePlayer.setVolume(0.25);")
+        // Case 2: Native macOS CoreAudio studio DSP tap IS active -> keeps video.volume = 1.0 so tap gets full-scale input
+        let enableNativeJS = try #require(WebPlayerScripts.makeCommandJavaScript(for: .setNativeAudioEngineActive(true)))
+        ctx.evaluateScript(enableNativeJS)
         #expect(ctx.exception == nil)
         #expect(abs((ctx.evaluateScript("window.__mockVideo.volume")?.toDouble() ?? -1) - 1.0) < 1e-6)
-        #expect(abs((ctx.evaluateScript("window.__tubeguideAudio._outVol")?.toDouble() ?? -1) - 0.25) < 1e-6)
+        #expect(ctx.evaluateScript("window.__mockPlayerVolume")?.toInt32() == 100)
+
+        // Case 3: Native CoreAudio tap turns off -> restores previously selected 0.65 volume immediately
+        let disableNativeJS = try #require(WebPlayerScripts.makeCommandJavaScript(for: .setNativeAudioEngineActive(false)))
+        ctx.evaluateScript(disableNativeJS)
+        #expect(ctx.exception == nil)
+        #expect(abs((ctx.evaluateScript("window.__mockVideo.volume")?.toDouble() ?? -1) - 0.65) < 1e-6)
+        #expect(ctx.evaluateScript("window.__mockPlayerVolume")?.toInt32() == 65)
+    }
+
+    @Test("Closed Captions commands toggle .ytp-subtitles-button and telemetry reports isCaptionsEnabled + contentLoudnessDb")
+    func captionsToggleAndTelemetryForwarding() throws {
+        let toggleJS = try #require(WebPlayerScripts.makeCommandJavaScript(for: .toggleCaptions))
+        #expect(toggleJS == "window.__tubeguidePlayer?.toggleCaptions();")
+        let enableJS = try #require(WebPlayerScripts.makeCommandJavaScript(for: .setCaptionsEnabled(true)))
+        #expect(enableJS == "window.__tubeguidePlayer?.setCaptionsEnabled(true);")
+        let subJS = try #require(WebPlayerScripts.makeCommandJavaScript(for: .setChannelSubscribed(channelId: "UC_TEST", subscribed: true)))
+        #expect(subJS == "window.__tubeguidePlayer?.setChannelSubscribed(\"UC_TEST\", true);")
+
+        let ctx = try makeMockDOMContext()
+        ctx.evaluateScript("""
+        window.__ccPressed = false;
+        window.__ccBtn = {
+          getAttribute: function(name) { return name === 'aria-pressed' ? (window.__ccPressed ? 'true' : 'false') : null; },
+          click: function() { window.__ccPressed = !window.__ccPressed; }
+        };
+        var origQS = document.querySelector;
+        document.querySelector = function(sel) {
+          if (sel === '.ytp-subtitles-button') return window.__ccBtn;
+          return origQS(sel);
+        };
+        window.__tubeguideAudio = {
+          getTelemetry: function() { return { gainDb: 1.5, estimatedLUFS: -16.0, contentLoudnessDb: -24.2, mode: 'off' }; }
+        };
+        """)
+        ctx.evaluateScript(scripts.makeTelemetryAndControlBridgeScript())
+        ctx.evaluateScript(enableJS)
+        #expect(ctx.exception == nil)
+        #expect(ctx.evaluateScript("window.__ccPressed")?.toBool() == true)
+
+        let msgs = try extractPostedMessages(from: ctx)
+        let lastTelemetry = try #require(msgs.reversed().first { ($0["type"] as? String) == "telemetry" })
+        let parsed = try #require(WebPlayerScripts.parseBridgeMessage(lastTelemetry))
+        guard case .telemetry(let tel) = parsed else {
+            Issue.record("Expected telemetry event")
+            return
+        }
+        #expect(tel.isCaptionsEnabled == true)
+        #expect(abs((tel.contentLoudnessDb ?? 0) - (-24.2)) < 0.01)
+
+        // Parse subscriptionResult bridge payload cleanly
+        let subEvent = WebPlayerScripts.parseBridgeMessage([
+            "type": "subscriptionResult",
+            "channelId": "UC_TEST",
+            "subscribed": true,
+            "ok": true,
+            "message": "Subscribed on YouTube."
+        ])
+        #expect(subEvent == .subscriptionResult(channelId: "UC_TEST", subscribed: true, ok: true, message: "Subscribed on YouTube."))
     }
 
     private func extractPostedMessages(from context: JSContext) throws -> [[String: Any]] {

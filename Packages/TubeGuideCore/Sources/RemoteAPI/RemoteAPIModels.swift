@@ -219,6 +219,32 @@ public struct RemoteAPIAudioNormRequest: Sendable, Codable, Equatable {
     }
 }
 
+public struct RemoteAPICaptionsRequest: Sendable, Codable, Equatable {
+    public var enabled: Bool?
+
+    public init(enabled: Bool? = nil) {
+        self.enabled = enabled
+    }
+}
+
+public struct RemoteAPIVoiceEnhanceRequest: Sendable, Codable, Equatable {
+    public var mode: String?
+
+    public init(mode: String? = nil) {
+        self.mode = mode
+    }
+}
+
+public struct RemoteAPISubscribeRequest: Sendable, Codable, Equatable {
+    public var subscribed: Bool?
+    public var channelId: String?
+
+    public init(subscribed: Bool? = nil, channelId: String? = nil) {
+        self.subscribed = subscribed
+        self.channelId = channelId
+    }
+}
+
 public struct RemoteAPIChannelSummary: Sendable, Codable, Equatable {
     public var themeId: String
     public var channelNumber: Int
@@ -249,6 +275,7 @@ public struct RemoteAPIVideoSummary: Sendable, Codable, Equatable {
     public var title: String
     public var channelId: String
     public var channelTitle: String
+    public var isSubscribed: Bool?
     public var elapsedSec: Int
     public var durationSec: Int
 
@@ -257,6 +284,7 @@ public struct RemoteAPIVideoSummary: Sendable, Codable, Equatable {
         title: String,
         channelId: String,
         channelTitle: String,
+        isSubscribed: Bool? = nil,
         elapsedSec: Int,
         durationSec: Int
     ) {
@@ -264,6 +292,7 @@ public struct RemoteAPIVideoSummary: Sendable, Codable, Equatable {
         self.title = title
         self.channelId = channelId
         self.channelTitle = channelTitle
+        self.isSubscribed = isSubscribed
         self.elapsedSec = elapsedSec
         self.durationSec = durationSec
     }
@@ -273,10 +302,12 @@ public struct RemoteAPIStatusResponse: Sendable, Codable, Equatable {
     public var status: String
     public var isPlaying: Bool
     public var isMuted: Bool
+    public var isCaptionsEnabled: Bool
     public var volume: Double
     public var volumePercent: Int
     public var isFullScreen: Bool
     public var audioNormalizationMode: String
+    public var speechEnhancementMode: String
     public var activeChannel: RemoteAPIChannelSummary?
     public var nowAiring: RemoteAPIVideoSummary?
     public var nextUp: RemoteAPIVideoSummary?
@@ -285,9 +316,11 @@ public struct RemoteAPIStatusResponse: Sendable, Codable, Equatable {
         status: String = "ok",
         isPlaying: Bool,
         isMuted: Bool,
+        isCaptionsEnabled: Bool = false,
         volume: Double,
         isFullScreen: Bool,
         audioNormalizationMode: String,
+        speechEnhancementMode: String = SpeechEnhancementMode.off.rawValue,
         activeChannel: RemoteAPIChannelSummary?,
         nowAiring: RemoteAPIVideoSummary?,
         nextUp: RemoteAPIVideoSummary?
@@ -296,10 +329,12 @@ public struct RemoteAPIStatusResponse: Sendable, Codable, Equatable {
         self.status = status
         self.isPlaying = isPlaying
         self.isMuted = isMuted
+        self.isCaptionsEnabled = isCaptionsEnabled
         self.volume = (clamped * 1000.0).rounded() / 1000.0
         self.volumePercent = Int((clamped * 100.0).rounded())
         self.isFullScreen = isFullScreen
         self.audioNormalizationMode = audioNormalizationMode
+        self.speechEnhancementMode = speechEnhancementMode
         self.activeChannel = activeChannel
         self.nowAiring = nowAiring
         self.nextUp = nextUp

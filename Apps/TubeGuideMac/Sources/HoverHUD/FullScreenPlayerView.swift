@@ -23,6 +23,9 @@ public struct FullScreenPlayerView<PlayerSurface: View>: View {
     public let onHideCreatorFromTheme: (() -> Void)?
     public let onBlockChannelGlobally: (() -> Void)?
     public let onCycleAudioNorm: (() -> Void)?
+    public let onCycleSpeechEnhancement: (() -> Void)?
+    public let onToggleCaptions: (() -> Void)?
+    public let onToggleSubscribe: (() -> Void)?
     public let onRestartFromBeginning: (() -> Void)?
     public let onMarkAsWatched: (() -> Void)?
     public let onToggleAllowReplay: ((String, Bool) -> Void)?
@@ -48,6 +51,9 @@ public struct FullScreenPlayerView<PlayerSurface: View>: View {
         onHideCreatorFromTheme: (() -> Void)? = nil,
         onBlockChannelGlobally: (() -> Void)? = nil,
         onCycleAudioNorm: (() -> Void)? = nil,
+        onCycleSpeechEnhancement: (() -> Void)? = nil,
+        onToggleCaptions: (() -> Void)? = nil,
+        onToggleSubscribe: (() -> Void)? = nil,
         onRestartFromBeginning: (() -> Void)? = nil,
         onMarkAsWatched: (() -> Void)? = nil,
         onToggleAllowReplay: ((String, Bool) -> Void)? = nil,
@@ -71,6 +77,9 @@ public struct FullScreenPlayerView<PlayerSurface: View>: View {
         self.onHideCreatorFromTheme = onHideCreatorFromTheme
         self.onBlockChannelGlobally = onBlockChannelGlobally
         self.onCycleAudioNorm = onCycleAudioNorm
+        self.onCycleSpeechEnhancement = onCycleSpeechEnhancement
+        self.onToggleCaptions = onToggleCaptions
+        self.onToggleSubscribe = onToggleSubscribe
         self.onRestartFromBeginning = onRestartFromBeginning
         self.onMarkAsWatched = onMarkAsWatched
         self.onToggleAllowReplay = onToggleAllowReplay
@@ -125,6 +134,9 @@ public struct FullScreenPlayerView<PlayerSurface: View>: View {
                 onHideCreatorFromTheme: onHideCreatorFromTheme,
                 onBlockChannelGlobally: onBlockChannelGlobally,
                 onCycleAudioNorm: onCycleAudioNorm,
+                onCycleSpeechEnhancement: onCycleSpeechEnhancement,
+                onToggleCaptions: onToggleCaptions,
+                onToggleSubscribe: onToggleSubscribe,
                 onRestartFromBeginning: onRestartFromBeginning,
                 onMarkAsWatched: onMarkAsWatched,
                 onToggleAllowReplay: onToggleAllowReplay,
@@ -352,6 +364,28 @@ public struct FullScreenPlayerView<PlayerSurface: View>: View {
                         controller.setVolumeDragging(dragging)
                     }
                 )
+
+                PlayerCaptionsTogglePill(
+                    isEnabled: guideViewModel.isCaptionsEnabled,
+                    onToggle: {
+                        onToggleCaptions?()
+                    }
+                )
+
+                if let channel = guideViewModel.activeSlot?.channel {
+                    PlayerSubscribePillButton(
+                        channelTitle: channel.title,
+                        isSubscribed: channel.isSubscribed,
+                        isBusy: guideViewModel.isUpdatingSubscription,
+                        onToggle: {
+                            if let onToggleSubscribe {
+                                onToggleSubscribe()
+                            } else {
+                                Task { _ = await guideViewModel.toggleCurrentChannelSubscription() }
+                            }
+                        }
+                    )
+                }
 
                 if !guideViewModel.telemetry.qualityLabel.isEmpty {
                     Text(guideViewModel.telemetry.qualityLabel)

@@ -44,6 +44,8 @@ public final class GuideViewModel {
     public var startedProgressByVideoId: [String: Double] = [:]
     public var playerVolume: Double = 1.0
     public var isPlayerMuted: Bool = false
+    public var isCaptionsEnabled: Bool = false
+    public var isUpdatingSubscription: Bool = false
 
     // MARK: - Dependencies & Internal State
 
@@ -83,6 +85,10 @@ public final class GuideViewModel {
 
     public var activeAudioMode: AudioNormalizationMode {
         settings.effectiveAudioMode(for: activeThemeId)
+    }
+
+    public var activeSpeechEnhancementMode: SpeechEnhancementMode {
+        settings.speechEnhancementMode
     }
 
     public var nowUnix: Int {
@@ -1167,6 +1173,113 @@ public final class GuideViewModel {
         }
     }
 
+    public func cycleSpeechEnhancementMode() async {
+        let nextMode = settings.speechEnhancementMode.nextToggle
+        await setSpeechEnhancementMode(nextMode)
+    }
+
+    public func setSpeechEnhancementMode(_ mode: SpeechEnhancementMode) async {
+        errorMessage = nil
+        do {
+            var latest = try await store.fetchCurationSettings()
+            latest.speechEnhancementMode = mode
+            try await store.saveCurationSettings(latest, updatedAt: clock.nowUnix)
+            self.settings = latest
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func setCaptionsEnabledLocally(_ enabled: Bool) {
+        if isCaptionsEnabled != enabled {
+            isCaptionsEnabled = enabled
+        }
+    }
+
+    /// Updates local subscription state for the given `channelId` (and `"All Subscriptions"` membership),
+    /// returning the updated `Channel` on success.
+    @discardableResult
+    public func setChannelSubscribed(_ channelId: String, subscribed: Bool) async -> Channel? {
+        let trimmed = channelId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        errorMessage = nil
+        isUpdatingSubscription = true
+        defer { isUpdatingSubscription = false }
+
+        do {
+            var target: Channel
+            if let existing = try await store.fetchChannel(id: trimmed) {
+                target = existing
+            } else if let active = activeSlot?.channel, active.channelId == trimmed {
+                target = active
+            } else {
+                return nil
+            }
+
+            target.isSubscribed = subscribed
+            try await store.upsertChannel(target)
+
+            if (try? await store.fetchTheme(id: StarterThemesCatalog.allSubscriptionsThemeId)) != nil {
+                if subscribed {
+                    try? await store.assignChannel(trimmed, toTheme: StarterThemesCatalog.allSubscriptionsThemeId)
+                } else {
+                    try? await store.removeChannel(trimmed, fromTheme: StarterThemesCatalog.allSubscriptionsThemeId)
+                }
+            }
+
+            // Update live in-memory slots immediately so UI badges stay in sync without reloading the guide.
+            if let current = activeSlot, current.channel.channelId == trimmed {
+                activeSlot = EnrichedEPGSlot(
+                    slot: current.slot,
+                    video: current.video,
+                    channel: target,
+                    segments: current.segments
+                )
+            }
+            if let upcoming = nextSlot, upcoming.channel.channelId == trimmed {
+                nextSlot = EnrichedEPGSlot(
+                    slot: upcoming.slot,
+                    video: upcoming.video,
+                    channel: target,
+                    segments: upcoming.segments
+                )
+            }
+            var updatedMap = slotsByTheme
+            var didMutateMap = false
+            for (themeKey, list) in slotsByTheme {
+                if list.contains(where: { $0.channel.channelId == trimmed }) {
+                    updatedMap[themeKey] = list.map { item in
+                        guard item.channel.channelId == trimmed else { return item }
+                        return EnrichedEPGSlot(
+                            slot: item.slot,
+                            video: item.video,
+                            channel: target,
+                            segments: item.segments
+                        )
+                    }
+                    didMutateMap = true
+                }
+            }
+            if didMutateMap {
+                slotsByTheme = updatedMap
+            }
+            return target
+        } catch {
+            errorMessage = error.localizedDescription
+            return nil
+        }
+    }
+
+    /// Toggles subscription status for the currently playing channel locally and returns `(channelId, newSubscribedState)`.
+    public func toggleCurrentChannelSubscription() async -> (channelId: String, subscribed: Bool)? {
+        guard let channel = activeSlot?.channel else { return nil }
+        let nextSubscribed = !channel.isSubscribed
+        guard let updated = await setChannelSubscribed(channel.channelId, subscribed: nextSubscribed) else {
+            return nil
+        }
+        return (updated.channelId, updated.isSubscribed)
+    }
+
     public func handleTelemetry(_ telemetry: PlayerTelemetry) async {
         let previous = self.latestTelemetrySnapshot
         let didScrubOrJump = previous.videoId == telemetry.videoId
@@ -1183,6 +1296,10 @@ public final class GuideViewModel {
             self.telemetry = telemetry
         } else {
             self.latestTelemetrySnapshot = telemetry
+        }
+
+        if self.isCaptionsEnabled != telemetry.isCaptionsEnabled {
+            self.isCaptionsEnabled = telemetry.isCaptionsEnabled
         }
 
         if didScrubOrJump || didChangePlayOrVideo || didStartFromZero {
@@ -1697,6 +1814,7 @@ public final class GuideViewModel {
         if old.videoId != new.videoId
             || old.isPlaying != new.isPlaying
             || old.isMuted != new.isMuted
+            || old.isCaptionsEnabled != new.isCaptionsEnabled
             || old.qualityLabel != new.qualityLabel
             || old.isUnavailable != new.isUnavailable {
             return true

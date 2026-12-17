@@ -8,9 +8,12 @@ struct RemoteAPITests {
     private actor MockControlHandler: RemoteAPIControlHandler {
         var isPlaying = true
         var isMuted = false
+        var isCaptionsEnabled = false
+        var isSubscribed = false
         var volume = 0.8
         var activeThemeId = "t-science"
         var audioMode: AudioNormalizationMode = .standardBroadcast
+        var speechMode: SpeechEnhancementMode = .off
         var lastAction: String?
         var lastSkipScope: VideoSkipScope?
         var lastSkipVideoId: String?
@@ -21,9 +24,11 @@ struct RemoteAPITests {
             RemoteAPIStatusResponse(
                 isPlaying: isPlaying,
                 isMuted: isMuted,
+                isCaptionsEnabled: isCaptionsEnabled,
                 volume: volume,
                 isFullScreen: false,
                 audioNormalizationMode: audioMode.rawValue,
+                speechEnhancementMode: speechMode.rawValue,
                 activeChannel: RemoteAPIChannelSummary(
                     themeId: activeThemeId,
                     channelNumber: 6,
@@ -37,6 +42,7 @@ struct RemoteAPITests {
                     title: "Quantum Engines",
                     channelId: "UC_SCI",
                     channelTitle: "Space Lab",
+                    isSubscribed: isSubscribed,
                     elapsedSec: 120,
                     durationSec: 900
                 ),
@@ -136,6 +142,24 @@ struct RemoteAPITests {
             audioMode = mode ?? audioMode.nextQuickToggle
             lastAction = "audio-norm"
             return RemoteAPICommandResult(action: "audio-norm", message: "Audio norm updated", status: await getStatus())
+        }
+
+        func setOrToggleCaptions(_ enabled: Bool?) async -> RemoteAPICommandResult {
+            isCaptionsEnabled = enabled ?? !isCaptionsEnabled
+            lastAction = "captions"
+            return RemoteAPICommandResult(action: "captions", message: "Captions updated", status: await getStatus())
+        }
+
+        func setOrCycleSpeechEnhancement(_ mode: SpeechEnhancementMode?) async throws -> RemoteAPICommandResult {
+            speechMode = mode ?? speechMode.nextToggle
+            lastAction = "voice-enhance"
+            return RemoteAPICommandResult(action: "voice-enhance", message: "Voice enhance updated", status: await getStatus())
+        }
+
+        func setChannelSubscription(channelId: String?, subscribed: Bool?) async throws -> RemoteAPICommandResult {
+            isSubscribed = subscribed ?? !isSubscribed
+            lastAction = "subscribe"
+            return RemoteAPICommandResult(action: "subscribe", message: "Subscription updated", status: await getStatus())
         }
     }
 
@@ -344,5 +368,52 @@ struct RemoteAPITests {
 
         await server.stop()
         #expect(await server.isRunning == false)
+    }
+
+    @Test("Router handles captions, voice-enhance, and subscribe endpoints")
+    func captionsVoiceEnhanceAndSubscribeRoutes() async throws {
+        let token = "test-bearer-xyz"
+        let handler = MockControlHandler()
+        let headers = ["Authorization": "Bearer \(token)"]
+
+        // Toggle captions -> true
+        let ccResp = await RemoteAPIRouter.handle(
+            RemoteHTTPRequest(method: "POST", path: "/api/v1/player/captions", headers: headers),
+            expectedToken: token,
+            handler: handler
+        )
+        #expect(ccResp.statusCode == 200)
+        let ccRes = try JSONDecoder().decode(RemoteAPICommandResult.self, from: ccResp.body)
+        #expect(ccRes.status?.isCaptionsEnabled == true)
+
+        // Set dialogue_clarity via alias 'interrogation'
+        let voiceResp = await RemoteAPIRouter.handle(
+            RemoteHTTPRequest(
+                method: "POST",
+                path: "/api/v1/player/voice-enhance",
+                headers: headers,
+                body: Data("{\"mode\":\"interrogation\"}".utf8)
+            ),
+            expectedToken: token,
+            handler: handler
+        )
+        #expect(voiceResp.statusCode == 200)
+        let voiceRes = try JSONDecoder().decode(RemoteAPICommandResult.self, from: voiceResp.body)
+        #expect(voiceRes.status?.speechEnhancementMode == SpeechEnhancementMode.dialogueClarity.rawValue)
+
+        // Subscribe to current channel
+        let subResp = await RemoteAPIRouter.handle(
+            RemoteHTTPRequest(
+                method: "POST",
+                path: "/api/v1/player/subscribe",
+                headers: headers,
+                body: Data("{\"subscribed\":true}".utf8)
+            ),
+            expectedToken: token,
+            handler: handler
+        )
+        #expect(subResp.statusCode == 200)
+        let subRes = try JSONDecoder().decode(RemoteAPICommandResult.self, from: subResp.body)
+        #expect(subRes.status?.nowAiring?.isSubscribed == true)
     }
 }

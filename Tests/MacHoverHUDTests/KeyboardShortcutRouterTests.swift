@@ -281,4 +281,59 @@ struct KeyboardShortcutRouterTests {
         #expect(shiftBInput.modifiers == [.shift])
         #expect(KeyboardShortcutRouter.route(shiftBInput) == .openBlockChannelMenu)
     }
+
+    @Test("C toggles closed captions and Shift+V cycles AI speech enhancement")
+    func captionsAndSpeechEnhancementShortcuts() {
+        #expect(KeyboardShortcutRouter.route(KeyEventInput(characters: "c")) == .toggleCaptions)
+        #expect(KeyboardShortcutRouter.route(KeyEventInput(characters: "C", modifiers: [])) == .toggleCaptions)
+        #expect(KeyboardShortcutRouter.route(KeyEventInput(characters: "v", modifiers: [.shift])) == .cycleSpeechEnhancement)
+        #expect(KeyboardShortcutRouter.route(KeyEventInput(characters: "V", modifiers: [.shift])) == .cycleSpeechEnhancement)
+        // Ignored when typing in text fields
+        #expect(KeyboardShortcutRouter.route(KeyEventInput(characters: "c", isTextInputFocused: true)) == nil)
+    }
+
+    @Test("ScrollWheelVolumeMapper normalizes Natural Scrolling for discrete mouse wheels and trackpads")
+    func scrollWheelVolumeMapping() {
+        // Discrete wheel up (Natural OFF): +1 -> +0.05
+        let wheelUpStandard = ScrollWheelVolumeMapper.volumeDelta(
+            scrollingDeltaY: 1.0,
+            hasPreciseScrollingDeltas: false,
+            isDirectionInvertedFromDevice: false
+        )
+        #expect(wheelUpStandard == 0.05)
+
+        // Discrete wheel up (Natural ON): -1 with inverted=true -> still +0.05
+        let wheelUpNatural = ScrollWheelVolumeMapper.volumeDelta(
+            scrollingDeltaY: -1.0,
+            hasPreciseScrollingDeltas: false,
+            isDirectionInvertedFromDevice: true
+        )
+        #expect(wheelUpNatural == 0.05)
+
+        // Discrete wheel down (Natural ON): +1 with inverted=true -> -0.05
+        let wheelDownNatural = ScrollWheelVolumeMapper.volumeDelta(
+            scrollingDeltaY: 1.0,
+            hasPreciseScrollingDeltas: false,
+            isDirectionInvertedFromDevice: true
+        )
+        #expect(wheelDownNatural == -0.05)
+
+        // Trackpad momentum tail is ignored so volume does not coast
+        let momentumIgnored = ScrollWheelVolumeMapper.volumeDelta(
+            scrollingDeltaY: -12.0,
+            hasPreciseScrollingDeltas: true,
+            isDirectionInvertedFromDevice: true,
+            isMomentum: true
+        )
+        #expect(momentumIgnored == nil)
+
+        // Horizontal-dominant swipe is ignored
+        let horizontalIgnored = ScrollWheelVolumeMapper.volumeDelta(
+            scrollingDeltaY: 2.0,
+            scrollingDeltaX: 15.0,
+            hasPreciseScrollingDeltas: true,
+            isDirectionInvertedFromDevice: true
+        )
+        #expect(horizontalIgnored == nil)
+    }
 }

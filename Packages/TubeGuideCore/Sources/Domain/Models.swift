@@ -588,6 +588,60 @@ public enum AudioNormalizationMode: String, Sendable, Codable, CaseIterable, Has
     }
 }
 
+/// Real-time AI speech restoration & noise reduction mode (macOS CoreAudio DSP with Apple's
+/// on-device neural `AUSoundIsolation` + 5-band speech restoration EQ).
+public enum SpeechEnhancementMode: String, Sendable, Codable, CaseIterable, Hashable, Identifiable {
+    case off
+    case voiceIsolation = "voice_isolation"
+    case dialogueClarity = "dialogue_clarity"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .off: return "Off"
+        case .voiceIsolation: return "Voice Clean (AI Noise Reduction)"
+        case .dialogueClarity: return "Dialogue Clarity (Interrogation / Room Mic Boost)"
+        }
+    }
+
+    public var shortBadge: String {
+        switch self {
+        case .off: return "Voice AI"
+        case .voiceIsolation: return "Voice Clean"
+        case .dialogueClarity: return "Dialogue AI"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .off:
+            return "Natural unmodified audio spectrum."
+        case .voiceIsolation:
+            return "Apple on-device ML voice isolation (60%) with gentle rumble cut and presence lift."
+        case .dialogueClarity:
+            return "Aggressive ML voice isolation (85%) + 5-band speech restoration EQ (cuts HVAC hum, room mud & hiss; boosts whispered dialogue)."
+        }
+    }
+
+    /// Wet/dry mix percentage (`0...100`) for Apple's `AUSoundIsolation` neural Audio Unit.
+    public var soundIsolationWetDryPercent: Float {
+        switch self {
+        case .off: return 0.0
+        case .voiceIsolation: return 60.0
+        case .dialogueClarity: return 85.0
+        }
+    }
+
+    public var nextToggle: SpeechEnhancementMode {
+        switch self {
+        case .off: return .dialogueClarity
+        case .dialogueClarity: return .voiceIsolation
+        case .voiceIsolation: return .off
+        }
+    }
+}
+
 public enum VideoQualityPreference: String, Sendable, Codable, CaseIterable, Hashable {
     case hd1080Premium = "hd1080_premium"
     case hd1440 = "hd1440"
@@ -635,6 +689,7 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
     public var recencyWindow: RecencyWindow
     public var defaultQuality: VideoQualityPreference
     public var audioNormalizationMode: AudioNormalizationMode
+    public var speechEnhancementMode: SpeechEnhancementMode
     public var perThemeAudioOverrides: [String: AudioNormalizationMode]
     public var launchFullScreenOnSelect: Bool
     public var continuousPlay: Bool
@@ -667,6 +722,7 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
         recencyWindow: RecencyWindow = .past6Months,
         defaultQuality: VideoQualityPreference = .hd1080Premium,
         audioNormalizationMode: AudioNormalizationMode = .standardBroadcast,
+        speechEnhancementMode: SpeechEnhancementMode = .off,
         perThemeAudioOverrides: [String: AudioNormalizationMode] = [:],
         launchFullScreenOnSelect: Bool = false,
         continuousPlay: Bool = true,
@@ -687,6 +743,7 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
         self.recencyWindow = recencyWindow
         self.defaultQuality = defaultQuality
         self.audioNormalizationMode = audioNormalizationMode
+        self.speechEnhancementMode = speechEnhancementMode
         self.perThemeAudioOverrides = perThemeAudioOverrides
         self.launchFullScreenOnSelect = launchFullScreenOnSelect
         self.continuousPlay = continuousPlay
@@ -709,6 +766,7 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
         case recencyWindow
         case defaultQuality
         case audioNormalizationMode
+        case speechEnhancementMode
         case perThemeAudioOverrides
         case launchFullScreenOnSelect
         case continuousPlay
@@ -734,6 +792,7 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
         self.recencyWindow = try container.decodeIfPresent(RecencyWindow.self, forKey: .recencyWindow) ?? defaults.recencyWindow
         self.defaultQuality = try container.decodeIfPresent(VideoQualityPreference.self, forKey: .defaultQuality) ?? defaults.defaultQuality
         self.audioNormalizationMode = try container.decodeIfPresent(AudioNormalizationMode.self, forKey: .audioNormalizationMode) ?? defaults.audioNormalizationMode
+        self.speechEnhancementMode = try container.decodeIfPresent(SpeechEnhancementMode.self, forKey: .speechEnhancementMode) ?? defaults.speechEnhancementMode
         self.perThemeAudioOverrides = try container.decodeIfPresent([String: AudioNormalizationMode].self, forKey: .perThemeAudioOverrides) ?? defaults.perThemeAudioOverrides
         self.launchFullScreenOnSelect = try container.decodeIfPresent(Bool.self, forKey: .launchFullScreenOnSelect) ?? defaults.launchFullScreenOnSelect
         self.continuousPlay = try container.decodeIfPresent(Bool.self, forKey: .continuousPlay) ?? defaults.continuousPlay
@@ -928,9 +987,11 @@ public struct PlayerTelemetry: Sendable, Codable, Equatable {
     public var durationSec: Double
     public var isPlaying: Bool
     public var isMuted: Bool
+    public var isCaptionsEnabled: Bool
     public var qualityLabel: String
     public var loudnessGainDb: Double
     public var estimatedLUFS: Double
+    public var contentLoudnessDb: Double?
     public var isUnavailable: Bool
 
     public init(
@@ -939,9 +1000,11 @@ public struct PlayerTelemetry: Sendable, Codable, Equatable {
         durationSec: Double = 0,
         isPlaying: Bool = false,
         isMuted: Bool = false,
+        isCaptionsEnabled: Bool = false,
         qualityLabel: String = "",
         loudnessGainDb: Double = 0,
         estimatedLUFS: Double = ConfigConstants.audioNormTargetLUFS,
+        contentLoudnessDb: Double? = nil,
         isUnavailable: Bool = false
     ) {
         self.videoId = videoId
@@ -949,10 +1012,41 @@ public struct PlayerTelemetry: Sendable, Codable, Equatable {
         self.durationSec = durationSec
         self.isPlaying = isPlaying
         self.isMuted = isMuted
+        self.isCaptionsEnabled = isCaptionsEnabled
         self.qualityLabel = qualityLabel
         self.loudnessGainDb = loudnessGainDb
         self.estimatedLUFS = estimatedLUFS
+        self.contentLoudnessDb = contentLoudnessDb
         self.isUnavailable = isUnavailable
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case videoId
+        case currentTimeSec
+        case durationSec
+        case isPlaying
+        case isMuted
+        case isCaptionsEnabled
+        case qualityLabel
+        case loudnessGainDb
+        case estimatedLUFS
+        case contentLoudnessDb
+        case isUnavailable
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.videoId = try container.decodeIfPresent(String.self, forKey: .videoId) ?? ""
+        self.currentTimeSec = try container.decodeIfPresent(Double.self, forKey: .currentTimeSec) ?? 0
+        self.durationSec = try container.decodeIfPresent(Double.self, forKey: .durationSec) ?? 0
+        self.isPlaying = try container.decodeIfPresent(Bool.self, forKey: .isPlaying) ?? false
+        self.isMuted = try container.decodeIfPresent(Bool.self, forKey: .isMuted) ?? false
+        self.isCaptionsEnabled = try container.decodeIfPresent(Bool.self, forKey: .isCaptionsEnabled) ?? false
+        self.qualityLabel = try container.decodeIfPresent(String.self, forKey: .qualityLabel) ?? ""
+        self.loudnessGainDb = try container.decodeIfPresent(Double.self, forKey: .loudnessGainDb) ?? 0
+        self.estimatedLUFS = try container.decodeIfPresent(Double.self, forKey: .estimatedLUFS) ?? ConfigConstants.audioNormTargetLUFS
+        self.contentLoudnessDb = try container.decodeIfPresent(Double.self, forKey: .contentLoudnessDb)
+        self.isUnavailable = try container.decodeIfPresent(Bool.self, forKey: .isUnavailable) ?? false
     }
 
     public var percentWatched: Int {

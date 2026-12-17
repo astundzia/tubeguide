@@ -262,6 +262,8 @@ cat > "$INFO_PLIST" <<EOF
     <string>public.app-category.entertainment</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>TubeGuide captures only its own YouTube playback audio to apply real-time loudness normalization and on-device AI speech restoration.</string>
     <key>NSDocumentsFolderUsageDescription</key>
     <string>TubeGuide optionally accesses your iCloud Drive folder to sync your channels, themes, and watch history across Macs.</string>
     <key>NSHighResolutionCapable</key>

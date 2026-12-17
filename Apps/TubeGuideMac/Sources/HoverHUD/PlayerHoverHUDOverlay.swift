@@ -22,6 +22,9 @@ public struct PlayerHoverHUDOverlay: View {
     public let onHideCreatorFromTheme: (() -> Void)?
     public let onBlockChannelGlobally: (() -> Void)?
     public let onCycleAudioNorm: (() -> Void)?
+    public let onCycleSpeechEnhancement: (() -> Void)?
+    public let onToggleCaptions: (() -> Void)?
+    public let onToggleSubscribe: (() -> Void)?
     public let onRestartFromBeginning: (() -> Void)?
     public let onMarkAsWatched: (() -> Void)?
     public let onToggleAllowReplay: ((String, Bool) -> Void)?
@@ -83,6 +86,9 @@ public struct PlayerHoverHUDOverlay: View {
         onHideCreatorFromTheme: (() -> Void)? = nil,
         onBlockChannelGlobally: (() -> Void)? = nil,
         onCycleAudioNorm: (() -> Void)? = nil,
+        onCycleSpeechEnhancement: (() -> Void)? = nil,
+        onToggleCaptions: (() -> Void)? = nil,
+        onToggleSubscribe: (() -> Void)? = nil,
         onRestartFromBeginning: (() -> Void)? = nil,
         onMarkAsWatched: (() -> Void)? = nil,
         onToggleAllowReplay: ((String, Bool) -> Void)? = nil,
@@ -105,6 +111,9 @@ public struct PlayerHoverHUDOverlay: View {
         self.onHideCreatorFromTheme = onHideCreatorFromTheme
         self.onBlockChannelGlobally = onBlockChannelGlobally
         self.onCycleAudioNorm = onCycleAudioNorm
+        self.onCycleSpeechEnhancement = onCycleSpeechEnhancement
+        self.onToggleCaptions = onToggleCaptions
+        self.onToggleSubscribe = onToggleSubscribe
         self.onRestartFromBeginning = onRestartFromBeginning
         self.onMarkAsWatched = onMarkAsWatched
         self.onToggleAllowReplay = onToggleAllowReplay
@@ -247,27 +256,53 @@ public struct PlayerHoverHUDOverlay: View {
                 if showsBottomVolumeControl || guideViewModel.pendingSponsorPrompt != nil {
                     HStack(alignment: .bottom, spacing: 12) {
                         if showsBottomVolumeControl {
-                            PlayerVolumeControlPill(
-                                volume: guideViewModel.playerVolume,
-                                isMuted: guideViewModel.isPlayerMuted,
-                                onSetVolume: { nextVolume in
-                                    if let onSetVolume {
-                                        onSetVolume(nextVolume)
-                                    } else {
-                                        guideViewModel.setPlayerVolume(nextVolume)
+                            HStack(spacing: 8) {
+                                PlayerVolumeControlPill(
+                                    volume: guideViewModel.playerVolume,
+                                    isMuted: guideViewModel.isPlayerMuted,
+                                    onSetVolume: { nextVolume in
+                                        if let onSetVolume {
+                                            onSetVolume(nextVolume)
+                                        } else {
+                                            guideViewModel.setPlayerVolume(nextVolume)
+                                        }
+                                    },
+                                    onToggleMute: {
+                                        if let onToggleMute {
+                                            onToggleMute()
+                                        } else {
+                                            guideViewModel.togglePlayerMute()
+                                        }
+                                    },
+                                    onDraggingChanged: { dragging in
+                                        controller.setVolumeDragging(dragging)
                                     }
-                                },
-                                onToggleMute: {
-                                    if let onToggleMute {
-                                        onToggleMute()
-                                    } else {
-                                        guideViewModel.togglePlayerMute()
+                                )
+
+                                PlayerCaptionsTogglePill(
+                                    isEnabled: guideViewModel.isCaptionsEnabled,
+                                    onToggle: {
+                                        if let onToggleCaptions {
+                                            onToggleCaptions()
+                                        }
                                     }
-                                },
-                                onDraggingChanged: { dragging in
-                                    controller.setVolumeDragging(dragging)
+                                )
+
+                                if let channel = guideViewModel.activeSlot?.channel {
+                                    PlayerSubscribePillButton(
+                                        channelTitle: channel.title,
+                                        isSubscribed: channel.isSubscribed,
+                                        isBusy: guideViewModel.isUpdatingSubscription,
+                                        onToggle: {
+                                            if let onToggleSubscribe {
+                                                onToggleSubscribe()
+                                            } else {
+                                                Task { _ = await guideViewModel.toggleCurrentChannelSubscription() }
+                                            }
+                                        }
+                                    )
                                 }
-                            )
+                            }
                             .opacity(controller.isHUDVisible ? 1.0 : 0.0)
                             .allowsHitTesting(controller.isHUDVisible)
                             .animation(.easeInOut(duration: controller.fadeInDurationSec), value: controller.isHUDVisible)
@@ -405,6 +440,7 @@ public struct PlayerHoverHUDOverlay: View {
             HStack(spacing: 6) {
                 skipVideoButton
                 audioNormBadgeButton
+                speechEnhancementPillButton
                 airPlayPillButton
                 overflowMenuButton
                 fullScreenToggleButton
@@ -605,6 +641,42 @@ public struct PlayerHoverHUDOverlay: View {
         }
         .buttonStyle(.plain)
         .help("\(mode.displayName) — Click or press Shift+A to cycle")
+    }
+
+    // 3. AI Voice Isolation & Dialogue Clarity Pill (Shift+V)
+    private var speechEnhancementPillButton: some View {
+        let mode = guideViewModel.activeSpeechEnhancementMode
+        let isActive = mode != .off
+        let accent: Color = {
+            switch mode {
+            case .off: return BroadcastTheme.textMuted
+            case .voiceIsolation: return Color(hex: "#00CEC9")
+            case .dialogueClarity: return Color(hex: "#2ECC71")
+            }
+        }()
+
+        return Button {
+            if let onCycleSpeechEnhancement {
+                onCycleSpeechEnhancement()
+            } else {
+                Task { await guideViewModel.cycleSpeechEnhancementMode() }
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: isActive ? "person.wave.2.fill" : "person.wave.2")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(accent)
+
+                Text(mode.shortBadge)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(isActive ? BroadcastTheme.textPrimary : BroadcastTheme.textSecondary)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(pillBackground(accent: isActive ? accent.opacity(0.18) : BroadcastTheme.elevatedPanel))
+        }
+        .buttonStyle(.plain)
+        .help("\(mode.displayName): \(mode.subtitle) (Shift+V)")
     }
 
     // 5. Compact AirPlay 2 Route Picker
@@ -1102,5 +1174,110 @@ public struct PlayerVolumeControlPill: View {
                 .strokeBorder(BroadcastTheme.hairlineBorder.opacity(0.95), lineWidth: 1)
         )
         .shadow(color: Color.black.opacity(0.45), radius: 10, y: 4)
+    }
+}
+
+/// Compact translucent Closed Captions (CC) on/off toggle pill for the player bottom bar.
+public struct PlayerCaptionsTogglePill: View {
+    public let isEnabled: Bool
+    public let onToggle: () -> Void
+
+    public init(isEnabled: Bool, onToggle: @escaping () -> Void) {
+        self.isEnabled = isEnabled
+        self.onToggle = onToggle
+    }
+
+    public var body: some View {
+        Button(action: onToggle) {
+            HStack(spacing: 4) {
+                Image(systemName: isEnabled ? "captions.bubble.fill" : "captions.bubble")
+                    .font(.system(size: 11, weight: .semibold))
+                Text("CC")
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+            }
+            .foregroundStyle(isEnabled ? BroadcastTheme.textPrimary : BroadcastTheme.textSecondary)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(
+                        isEnabled
+                            ? BroadcastTheme.accentBlue.opacity(0.88)
+                            : BroadcastTheme.panelBackground.opacity(0.88)
+                    )
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder(
+                        isEnabled
+                            ? BroadcastTheme.accentBlue
+                            : BroadcastTheme.hairlineBorder.opacity(0.95),
+                        lineWidth: 1
+                    )
+            )
+            .shadow(color: Color.black.opacity(0.45), radius: 10, y: 4)
+        }
+        .buttonStyle(.plain)
+        .help(isEnabled ? "Turn Closed Captions Off (C)" : "Turn Closed Captions On (C)")
+        .accessibilityLabel(isEnabled ? "Closed captions on" : "Closed captions off")
+    }
+}
+
+/// Compact translucent Subscribe / Subscribed pill button shown right on the video player.
+public struct PlayerSubscribePillButton: View {
+    public let channelTitle: String
+    public let isSubscribed: Bool
+    public let isBusy: Bool
+    public let onToggle: () -> Void
+
+    public init(
+        channelTitle: String,
+        isSubscribed: Bool,
+        isBusy: Bool = false,
+        onToggle: @escaping () -> Void
+    ) {
+        self.channelTitle = channelTitle
+        self.isSubscribed = isSubscribed
+        self.isBusy = isBusy
+        self.onToggle = onToggle
+    }
+
+    public var body: some View {
+        let safeTitle = channelTitle.isEmpty ? "Channel" : channelTitle
+        return Button(action: onToggle) {
+            HStack(spacing: 5) {
+                Image(systemName: isSubscribed ? "checkmark.circle.fill" : "plus.circle.fill")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(isSubscribed ? Color(hex: "#2ECC71") : Color.white)
+                Text(isSubscribed ? "Subscribed" : "Subscribe")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Color.white)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(
+                        isSubscribed
+                            ? BroadcastTheme.panelBackground.opacity(0.90)
+                            : BroadcastTheme.liveRed.opacity(0.90)
+                    )
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder(
+                        isSubscribed
+                            ? Color(hex: "#2ECC71").opacity(0.65)
+                            : BroadcastTheme.liveRed,
+                        lineWidth: 1
+                    )
+            )
+            .shadow(color: Color.black.opacity(0.45), radius: 10, y: 4)
+        }
+        .buttonStyle(.plain)
+        .disabled(isBusy)
+        .opacity(isBusy ? 0.6 : 1.0)
+        .help(isSubscribed ? "Unsubscribe from \(safeTitle)" : "Subscribe to \(safeTitle)")
+        .accessibilityLabel(isSubscribed ? "Unsubscribe from \(safeTitle)" : "Subscribe to \(safeTitle)")
     }
 }

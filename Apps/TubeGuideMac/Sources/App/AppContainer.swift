@@ -30,6 +30,7 @@ final class AppContainer {
     let authService: MacAuthService
     let rssPoller: RSSFeedPoller
     let audioDSPProvider: WebAudioDSPProvider
+    let macAudioEngine: MacAudioProcessTapEngine
     let apiClient: YouTubeDataAPIClient
     let scheduler: EPGScheduler
     let cloudTransport: AdaptiveCloudSyncTransport
@@ -74,6 +75,7 @@ final class AppContainer {
     var remoteAPIConfig: RemoteAPIConfiguration
     var isRemoteAPIRunning: Bool = false
     var remoteAPIErrorMessage: String?
+    var macAudioEngineSnapshot: MacAudioEngineSnapshot = MacAudioEngineSnapshot()
 
     var hasConfiguredOAuthClient: Bool {
         guard let configuredOAuthClientID else { return false }
@@ -81,6 +83,10 @@ final class AppContainer {
     }
 
     @ObservationIgnored private var keyMonitor: Any?
+    @ObservationIgnored private var scrollWheelMonitor: Any?
+    @ObservationIgnored private var fullScreenObservers: [NSObjectProtocol] = []
+    @ObservationIgnored private var lastSentNativeAudioActive: Bool = false
+    @ObservationIgnored private var lastAudioEngineVideoId: String?
     @ObservationIgnored private var bootstrapPhase2Task: Task<Void, Never>?
     @ObservationIgnored private var historySyncStartTask: Task<Void, Never>?
     @ObservationIgnored private var initialICloudSyncTask: Task<Void, Never>?
@@ -144,6 +150,7 @@ final class AppContainer {
 
         self.rssPoller = RSSFeedPoller()
         self.audioDSPProvider = WebAudioDSPProvider()
+        self.macAudioEngine = MacAudioProcessTapEngine()
         let api = YouTubeDataAPIClient(auth: auth, store: database)
         self.apiClient = api
         // Keep schedule packing 100% local SQLite + CPU (< 15ms) so app launch and guide rebuilds
@@ -233,18 +240,32 @@ final class AppContainer {
         settingsVM.onDidSaveSettings = { [weak self] in
             guard let self else { return }
             await self.guideViewModel.loadGuide(ensureSchedule: false)
+            self.syncNativeAudioEngineState()
         }
         themeEditorVM.onDidMutateThemes = { [weak self] in
             guard let self else { return }
             await self.guideViewModel.loadGuide(ensureSchedule: false)
             await self.settingsViewModel.load(preserveFeedback: true)
+            self.syncNativeAudioEngineState()
             self.markLocalScheduleMutationAndPublishSnapshot()
+        }
+        macAudioEngine.onSnapshotChanged = { [weak self] snapshot in
+            guard let self else { return }
+            self.macAudioEngineSnapshot = snapshot
+            let active = snapshot.status.isActive && snapshot.hasReceivedSignal
+            if active != self.lastSentNativeAudioActive {
+                self.lastSentNativeAudioActive = active
+                self.playerDispatcher.send(.setNativeAudioEngineActive(active))
+            }
         }
     }
 
     func ensureActiveOnAppear() {
         isShutDown = false
         installKeyboardMonitor()
+        installScrollWheelMonitor()
+        installFullScreenObservers()
+        syncNativeAudioEngineState()
         if didBootstrap && startupAuthStep == .ready {
             startBackgroundWorkers()
         }
@@ -320,6 +341,8 @@ final class AppContainer {
         // Hydrate the cached Live Guide immediately from local SQLite so all channels render on Frame 1.
         await guideViewModel.loadGuide(ensureSchedule: false)
         installKeyboardMonitor()
+        installScrollWheelMonitor()
+        installFullScreenObservers()
 
         // PHASE 2 — Background non-blocking hydration (WebKit cookies, rolling schedule top-up,
         // Settings/ThemeEditor hydration, iCloud diagnostics, concurrent SponsorBlock prefetch).
@@ -370,6 +393,15 @@ final class AppContainer {
             NSEvent.removeMonitor(keyMonitor)
             self.keyMonitor = nil
         }
+        if let scrollWheelMonitor {
+            NSEvent.removeMonitor(scrollWheelMonitor)
+            self.scrollWheelMonitor = nil
+        }
+        for observer in fullScreenObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        fullScreenObservers.removeAll()
+        macAudioEngine.stop()
         bootstrapPhase2Task?.cancel()
         bootstrapPhase2Task = nil
         historySyncStartTask?.cancel()
@@ -1337,6 +1369,14 @@ final class AppContainer {
             },
             onRegenerateRemoteAPIToken: { [weak self] in
                 await self?.regenerateRemoteAPIToken()
+            },
+            nativeAudioEngineStatusLabel: macAudioEngineSnapshot.status.displayLabel,
+            nativeAudioEngineNeedsPermission: {
+                if case .permissionRequired = macAudioEngineSnapshot.status { return true }
+                return false
+            }(),
+            onRetryNativeAudioEngine: { [weak self] in
+                self?.macAudioEngine.retryAfterPermissionGrant()
             }
         )
     }
@@ -1349,6 +1389,8 @@ final class AppContainer {
         guideViewModel.setPlayerVolume(volume)
         UserDefaults.standard.set(guideViewModel.playerVolume, forKey: Self.playerVolumeDefaultsKey)
         UserDefaults.standard.set(guideViewModel.isPlayerMuted, forKey: Self.playerMutedDefaultsKey)
+        macAudioEngine.setVolume(guideViewModel.playerVolume)
+        macAudioEngine.setMuted(guideViewModel.isPlayerMuted)
         playerDispatcher.send(.setVolume(guideViewModel.playerVolume))
         if wasMuted != guideViewModel.isPlayerMuted {
             playerDispatcher.send(.setMuted(guideViewModel.isPlayerMuted))
@@ -1359,6 +1401,8 @@ final class AppContainer {
         guideViewModel.setPlayerMuted(muted)
         UserDefaults.standard.set(guideViewModel.playerVolume, forKey: Self.playerVolumeDefaultsKey)
         UserDefaults.standard.set(guideViewModel.isPlayerMuted, forKey: Self.playerMutedDefaultsKey)
+        macAudioEngine.setVolume(guideViewModel.playerVolume)
+        macAudioEngine.setMuted(guideViewModel.isPlayerMuted)
         playerDispatcher.send(.setVolume(guideViewModel.playerVolume))
         playerDispatcher.send(.setMuted(guideViewModel.isPlayerMuted))
     }
@@ -1367,8 +1411,148 @@ final class AppContainer {
         guideViewModel.togglePlayerMute()
         UserDefaults.standard.set(guideViewModel.playerVolume, forKey: Self.playerVolumeDefaultsKey)
         UserDefaults.standard.set(guideViewModel.isPlayerMuted, forKey: Self.playerMutedDefaultsKey)
+        macAudioEngine.setVolume(guideViewModel.playerVolume)
+        macAudioEngine.setMuted(guideViewModel.isPlayerMuted)
         playerDispatcher.send(.setVolume(guideViewModel.playerVolume))
         playerDispatcher.send(.setMuted(guideViewModel.isPlayerMuted))
+    }
+
+    func adjustPlayerVolume(by delta: Double) {
+        guard delta.isFinite, abs(delta) > 0.0001 else { return }
+        let base = guideViewModel.isPlayerMuted ? 0.0 : guideViewModel.playerVolume
+        let next = min(1.0, max(0.0, base + delta))
+        setPlayerVolume(next)
+        if next <= 0.001 && !guideViewModel.isPlayerMuted {
+            setPlayerMuted(true)
+        }
+    }
+
+    func toggleCaptions() {
+        let next = !guideViewModel.isCaptionsEnabled
+        guideViewModel.setCaptionsEnabledLocally(next)
+        playerDispatcher.send(.toggleCaptions)
+        hoverHUDController.revealHUDTemporarily()
+    }
+
+    func setCaptionsEnabled(_ enabled: Bool) {
+        guideViewModel.setCaptionsEnabledLocally(enabled)
+        playerDispatcher.send(.setCaptionsEnabled(enabled))
+        hoverHUDController.revealHUDTemporarily()
+    }
+
+    func cycleAudioNormalizationMode() async {
+        await guideViewModel.cycleAudioNormalizationMode()
+        settingsViewModel.settings = guideViewModel.settings
+        playerDispatcher.send(.setAudioMode(guideViewModel.activeAudioMode))
+        syncNativeAudioEngineState()
+    }
+
+    func cycleSpeechEnhancementMode() async {
+        await guideViewModel.cycleSpeechEnhancementMode()
+        settingsViewModel.settings = guideViewModel.settings
+        syncNativeAudioEngineState()
+    }
+
+    func setSpeechEnhancementMode(_ mode: SpeechEnhancementMode) async {
+        await guideViewModel.setSpeechEnhancementMode(mode)
+        settingsViewModel.settings = guideViewModel.settings
+        syncNativeAudioEngineState()
+    }
+
+    func toggleCurrentChannelSubscription() async {
+        guard let result = await guideViewModel.toggleCurrentChannelSubscription() else { return }
+        playerDispatcher.send(.setChannelSubscribed(channelId: result.channelId, subscribed: result.subscribed))
+        await themeEditorViewModel.load()
+        markLocalScheduleMutationAndPublishSnapshot()
+    }
+
+    func handleSubscriptionBridgeResult(channelId: String, subscribed: Bool, ok: Bool, message: String) {
+        let actionLabel = subscribed ? "Subscribed" : "Unsubscribed"
+        syncActivityTracker.appendLog(
+            stage: "YouTube Subscription",
+            message: ok ? "\(actionLabel) on YouTube (\(channelId))." : "\(actionLabel) locally; YouTube sync note: \(message)",
+            isError: !ok
+        )
+    }
+
+    func syncNativeAudioEngineState() {
+        let currentVideoId = guideViewModel.activeSlot?.video.videoId
+        if currentVideoId != lastAudioEngineVideoId {
+            lastAudioEngineVideoId = currentVideoId
+            macAudioEngine.resetForNewVideo()
+        }
+        macAudioEngine.configure(
+            isPlaybackActive: guideViewModel.activeSlot != nil,
+            isVideoPlaying: guideViewModel.activeSlot != nil && guideViewModel.telemetry.isPlaying,
+            audioMode: guideViewModel.activeAudioMode,
+            speechEnhancementMode: guideViewModel.activeSpeechEnhancementMode,
+            volume: guideViewModel.playerVolume,
+            isMuted: guideViewModel.isPlayerMuted
+        )
+    }
+
+    func handlePlayerTelemetry(_ telemetry: PlayerTelemetry) async {
+        if let contentDb = telemetry.contentLoudnessDb {
+            macAudioEngine.updateContentLoudnessDb(contentDb)
+        }
+        macAudioEngine.setVideoPlaying(telemetry.isPlaying)
+        if lastAudioEngineVideoId != guideViewModel.activeSlot?.video.videoId {
+            syncNativeAudioEngineState()
+        }
+
+        var merged = telemetry
+        if macAudioEngine.isActivelyProcessingAudio {
+            merged.loudnessGainDb = macAudioEngineSnapshot.gainDb
+            merged.estimatedLUFS = macAudioEngineSnapshot.estimatedLUFS
+        }
+        await guideViewModel.handleTelemetry(merged)
+    }
+
+    // MARK: - True Native macOS Full Screen Synchronization
+
+    private func installFullScreenObservers() {
+        guard fullScreenObservers.isEmpty else { return }
+        let exitObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didExitFullScreenNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.guideViewModel.isFullScreen {
+                    self.preserveLivePlaybackTimestampIfActive()
+                    self.guideViewModel.isFullScreen = false
+                }
+            }
+        }
+        fullScreenObservers.append(exitObserver)
+    }
+
+    private func primaryAppWindow() -> NSWindow? {
+        if let key = NSApp.keyWindow, key.canBecomeMain { return key }
+        if let main = NSApp.mainWindow { return main }
+        return NSApp.windows.first { $0.isVisible && $0.canBecomeMain } ?? NSApp.windows.first
+    }
+
+    func setFullScreen(_ enabled: Bool) {
+        preserveLivePlaybackTimestampIfActive()
+        guideViewModel.isFullScreen = enabled
+        syncNativeWindowFullScreen(to: enabled)
+    }
+
+    func toggleFullScreen() {
+        setFullScreen(!guideViewModel.isFullScreen)
+    }
+
+    func syncNativeWindowFullScreen(to enabled: Bool) {
+        guard let window = primaryAppWindow() else { return }
+        if !window.collectionBehavior.contains(.fullScreenPrimary) {
+            window.collectionBehavior.insert(.fullScreenPrimary)
+        }
+        let isCurrentlyFullScreen = window.styleMask.contains(.fullScreen)
+        if isCurrentlyFullScreen != enabled {
+            window.toggleFullScreen(nil)
+        }
     }
 
     // MARK: - Playback & Curation Handlers
@@ -1689,6 +1873,42 @@ final class AppContainer {
         markLocalScheduleMutationAndPublishSnapshot()
     }
 
+    private func installScrollWheelMonitor() {
+        guard scrollWheelMonitor == nil else { return }
+        scrollWheelMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+            guard let self else { return event }
+            guard self.startupAuthStep == .ready,
+                  self.guideViewModel.isFullScreen,
+                  self.guideViewModel.activeSlot != nil,
+                  !self.guideViewModel.isMiniGuideVisible,
+                  !self.hoverHUDController.isAnyMenuPresented,
+                  !self.isPresentingRecommendedThemes,
+                  !self.isPresentingSyncActivity,
+                  NSApp.keyWindow?.attachedSheet == nil,
+                  NSApp.modalWindow == nil
+            else {
+                return event
+            }
+            if let eventWindow = event.window,
+               let mainWindow = self.primaryAppWindow(),
+               eventWindow !== mainWindow {
+                return event
+            }
+            guard let delta = ScrollWheelVolumeMapper.volumeDelta(
+                scrollingDeltaY: Double(event.scrollingDeltaY),
+                scrollingDeltaX: Double(event.scrollingDeltaX),
+                hasPreciseScrollingDeltas: event.hasPreciseScrollingDeltas,
+                isDirectionInvertedFromDevice: event.isDirectionInvertedFromDevice,
+                isMomentum: !event.momentumPhase.isEmpty
+            ) else {
+                return event
+            }
+            self.adjustPlayerVolume(by: delta)
+            self.hoverHUDController.revealHUDTemporarily()
+            return nil
+        }
+    }
+
     private func installKeyboardMonitor() {
         guard keyMonitor == nil else { return }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
@@ -1721,16 +1941,18 @@ final class AppContainer {
     private func dispatchShortcut(_ action: PlayerShortcutAction) {
         switch action {
         case .toggleFullScreen:
-            preserveLivePlaybackTimestampIfActive()
-            guideViewModel.isFullScreen.toggle()
+            toggleFullScreen()
         case .togglePlayPause:
             playerDispatcher.send(.togglePlay)
         case .toggleMute:
             togglePlayerMute()
             hoverHUDController.revealHUDTemporarily()
+        case .toggleCaptions:
+            toggleCaptions()
         case .surfPreviousChannel:
             Task {
                 await guideViewModel.surfChannel(delta: -1)
+                syncNativeAudioEngineState()
                 if let theme = guideViewModel.activeTheme {
                     hoverHUDController.showChannelSurfBanner(for: theme)
                 }
@@ -1738,6 +1960,7 @@ final class AppContainer {
         case .surfNextChannel:
             Task {
                 await guideViewModel.surfChannel(delta: 1)
+                syncNativeAudioEngineState()
                 if let theme = guideViewModel.activeTheme {
                     hoverHUDController.showChannelSurfBanner(for: theme)
                 }
@@ -1747,11 +1970,13 @@ final class AppContainer {
             Task { [weak self] in
                 guard let self else { return }
                 await self.guideViewModel.appendNumericDigit(digit)
+                self.syncNativeAudioEngineState()
                 if !self.guideViewModel.numericTuneBuffer.isEmpty {
                     self.numericCommitTask = Task { [weak self] in
                         try? await Task.sleep(nanoseconds: 1_200_000_000)
                         guard !Task.isCancelled else { return }
                         await self?.guideViewModel.commitNumericBuffer()
+                        self?.syncNativeAudioEngineState()
                     }
                 }
             }
@@ -1766,8 +1991,11 @@ final class AppContainer {
             hoverHUDController.setBlockMenuPresented(true)
         case .cycleAudioNormalization:
             Task {
-                await guideViewModel.cycleAudioNormalizationMode()
-                playerDispatcher.send(.setAudioMode(guideViewModel.activeAudioMode))
+                await cycleAudioNormalizationMode()
+            }
+        case .cycleSpeechEnhancement:
+            Task {
+                await cycleSpeechEnhancementMode()
             }
         case .confirmSponsorSkip:
             if let decision = playerDispatcher.confirmPromptedSponsorSkip() {
@@ -1783,8 +2011,7 @@ final class AppContainer {
             } else if guideViewModel.isMiniGuideVisible {
                 guideViewModel.isMiniGuideVisible = false
             } else if guideViewModel.isFullScreen {
-                preserveLivePlaybackTimestampIfActive()
-                guideViewModel.isFullScreen = false
+                setFullScreen(false)
             }
         }
     }
@@ -2077,14 +2304,83 @@ private final class AppContainerRemoteAPIHandler: RemoteAPIControlHandler {
             }
             try await container.store.saveCurationSettings(latest, updatedAt: Int(Date().timeIntervalSince1970))
             gm.settings = latest
+            container.settingsViewModel.settings = latest
             container.playerDispatcher.send(.setAudioMode(gm.activeAudioMode))
+            container.syncNativeAudioEngineState()
         } else {
-            await gm.cycleAudioNormalizationMode()
-            container.playerDispatcher.send(.setAudioMode(gm.activeAudioMode))
+            await container.cycleAudioNormalizationMode()
         }
         return RemoteAPICommandResult(
             action: "audio-norm",
             message: "Audio normalization set to \(gm.activeAudioMode.displayName).",
+            status: Self.buildStatus(from: container)
+        )
+    }
+
+    func setOrToggleCaptions(_ enabled: Bool?) async -> RemoteAPICommandResult {
+        guard let container else {
+            return RemoteAPICommandResult(ok: false, action: "captions", message: "App unavailable.")
+        }
+        if let enabled {
+            container.setCaptionsEnabled(enabled)
+        } else {
+            container.toggleCaptions()
+        }
+        let nowEnabled = container.guideViewModel.isCaptionsEnabled
+        return RemoteAPICommandResult(
+            action: "captions",
+            message: nowEnabled ? "Closed captions enabled." : "Closed captions disabled.",
+            status: Self.buildStatus(from: container)
+        )
+    }
+
+    func setOrCycleSpeechEnhancement(_ mode: SpeechEnhancementMode?) async throws -> RemoteAPICommandResult {
+        guard let container else {
+            throw RemoteAPIActionError.conflict("TubeGuide app container is unavailable.")
+        }
+        if let mode {
+            await container.setSpeechEnhancementMode(mode)
+        } else {
+            await container.cycleSpeechEnhancementMode()
+        }
+        let active = container.guideViewModel.activeSpeechEnhancementMode
+        return RemoteAPICommandResult(
+            action: "voice-enhance",
+            message: "Speech enhancement set to \(active.displayName).",
+            status: Self.buildStatus(from: container)
+        )
+    }
+
+    func setChannelSubscription(channelId: String?, subscribed: Bool?) async throws -> RemoteAPICommandResult {
+        guard let container else {
+            throw RemoteAPIActionError.conflict("TubeGuide app container is unavailable.")
+        }
+        let gm = container.guideViewModel
+        let targetChannelId = channelId ?? gm.activeSlot?.channel.channelId
+        guard let cid = targetChannelId, !cid.isEmpty else {
+            throw RemoteAPIActionError.conflict("No active channel; specify 'channelId' or tune to a channel first.")
+        }
+
+        let currentSubscribed: Bool
+        if let active = gm.activeSlot?.channel, active.channelId == cid {
+            currentSubscribed = active.isSubscribed
+        } else {
+            currentSubscribed = (try? await container.store.fetchChannel(id: cid))?.isSubscribed ?? false
+        }
+        let nextSubscribed = subscribed ?? !currentSubscribed
+
+        guard let updated = await gm.setChannelSubscribed(cid, subscribed: nextSubscribed) else {
+            throw RemoteAPIActionError.notFound("Channel '\(cid)' not found.")
+        }
+        container.playerDispatcher.send(.setChannelSubscribed(channelId: updated.channelId, subscribed: updated.isSubscribed))
+        await container.themeEditorViewModel.load()
+        container.markLocalScheduleMutationAndPublishSnapshot()
+
+        return RemoteAPICommandResult(
+            action: "subscribe",
+            message: updated.isSubscribed
+                ? "Subscribed to \(updated.title)."
+                : "Unsubscribed from \(updated.title).",
             status: Self.buildStatus(from: container)
         )
     }
@@ -2135,6 +2431,7 @@ private final class AppContainerRemoteAPIHandler: RemoteAPIControlHandler {
                 title: slot.video.title,
                 channelId: slot.channel.channelId,
                 channelTitle: slot.channel.title,
+                isSubscribed: slot.channel.isSubscribed,
                 elapsedSec: elapsed,
                 durationSec: duration
             )
@@ -2146,6 +2443,7 @@ private final class AppContainerRemoteAPIHandler: RemoteAPIControlHandler {
                 title: slot.video.title,
                 channelId: slot.channel.channelId,
                 channelTitle: slot.channel.title,
+                isSubscribed: slot.channel.isSubscribed,
                 elapsedSec: 0,
                 durationSec: max(0, slot.video.rawDurationSec)
             )
@@ -2154,9 +2452,11 @@ private final class AppContainerRemoteAPIHandler: RemoteAPIControlHandler {
         return RemoteAPIStatusResponse(
             isPlaying: gm.activeSlot != nil && gm.telemetry.isPlaying,
             isMuted: gm.isPlayerMuted,
+            isCaptionsEnabled: gm.isCaptionsEnabled,
             volume: gm.playerVolume,
             isFullScreen: gm.isFullScreen,
             audioNormalizationMode: gm.activeAudioMode.rawValue,
+            speechEnhancementMode: gm.activeSpeechEnhancementMode.rawValue,
             activeChannel: activeChannel,
             nowAiring: nowAiring,
             nextUp: nextUp

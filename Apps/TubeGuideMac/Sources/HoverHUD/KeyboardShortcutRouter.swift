@@ -131,6 +131,7 @@ public enum PlayerShortcutAction: Sendable, Equatable {
     case toggleFullScreen
     case togglePlayPause
     case toggleMute
+    case toggleCaptions
     case surfPreviousChannel
     case surfNextChannel
     case appendChannelDigit(Character)
@@ -138,6 +139,7 @@ public enum PlayerShortcutAction: Sendable, Equatable {
     case skipCurrentVideo
     case openBlockChannelMenu
     case cycleAudioNormalization
+    case cycleSpeechEnhancement
     case confirmSponsorSkip
     case undoSponsorSkip
     case dismissOverlayOrExitFullScreen
@@ -198,13 +200,15 @@ public struct KeyboardShortcutRouter: Sendable {
 
         let normalized = String(ch).lowercased()
 
-        // Shift-modified shortcuts: Shift+B and Shift+A.
+        // Shift-modified shortcuts: Shift+B, Shift+A, Shift+V.
         if input.modifiers == [.shift] {
             switch normalized {
             case "b":
                 return .openBlockChannelMenu
             case "a":
                 return .cycleAudioNormalization
+            case "v":
+                return .cycleSpeechEnhancement
             default:
                 return nil
             }
@@ -227,6 +231,8 @@ public struct KeyboardShortcutRouter: Sendable {
             return .togglePlayPause
         case "m":
             return .toggleMute
+        case "c":
+            return .toggleCaptions
         case "g":
             return input.isFullScreen ? .toggleMiniGuide : nil
         case "w", "n":
@@ -240,6 +246,46 @@ public struct KeyboardShortcutRouter: Sendable {
             return nil
         default:
             return nil
+        }
+    }
+}
+
+/// Pure, deterministic volume-delta mapper for mouse wheel & trackpad scroll events over the
+/// Full Screen video player. Normalizes macOS Natural Scrolling so rolling the wheel up always
+/// increases volume and rolling down always decreases volume.
+public struct ScrollWheelVolumeMapper: Sendable {
+    public static let discreteStepPerNotch: Double = 0.05
+    public static let preciseScalePerPoint: Double = 0.004
+
+    public static func volumeDelta(
+        scrollingDeltaY: Double,
+        scrollingDeltaX: Double = 0.0,
+        hasPreciseScrollingDeltas: Bool,
+        isDirectionInvertedFromDevice: Bool,
+        isMomentum: Bool = false
+    ) -> Double? {
+        guard scrollingDeltaY.isFinite, abs(scrollingDeltaY) > 0.0001 else {
+            return nil
+        }
+        // Ignore horizontal-dominant gestures and trackpad inertial coasting.
+        if abs(scrollingDeltaX) > abs(scrollingDeltaY) {
+            return nil
+        }
+        if hasPreciseScrollingDeltas && isMomentum {
+            return nil
+        }
+
+        // Normalize macOS Natural Scrolling so physical wheel-up / finger-up always turns volume up.
+        let physicalY = isDirectionInvertedFromDevice ? -scrollingDeltaY : scrollingDeltaY
+        guard abs(physicalY) > 0.0001 else { return nil }
+
+        if hasPreciseScrollingDeltas {
+            let delta = physicalY * preciseScalePerPoint
+            return min(0.15, max(-0.15, delta))
+        } else {
+            let sign: Double = physicalY > 0 ? 1.0 : -1.0
+            let notches = min(3.0, max(1.0, abs(physicalY).rounded()))
+            return sign * notches * discreteStepPerNotch
         }
     }
 }

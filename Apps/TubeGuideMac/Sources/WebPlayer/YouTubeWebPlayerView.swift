@@ -76,6 +76,8 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
     public let jumpToLiveEdgeIfLive: Bool
     public let quality: VideoQualityPreference
     public let audioMode: AudioNormalizationMode
+    public let useNativeCoreAudioDSP: Bool
+    public let isNativeAudioEngineActive: Bool
     public let volume: Double
     public let isMuted: Bool
     public let sponsorSegments: [SponsorSegment]
@@ -90,6 +92,7 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
     public let onVideoEnded: (@MainActor () -> Void)?
     public let onReady: (@MainActor (String) -> Void)?
     public let onError: (@MainActor (String) -> Void)?
+    public let onSubscriptionResult: (@MainActor (String, Bool, Bool, String) -> Void)?
 
     public init(
         videoId: String,
@@ -98,6 +101,8 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
         jumpToLiveEdgeIfLive: Bool = true,
         quality: VideoQualityPreference = .hd1080Premium,
         audioMode: AudioNormalizationMode = .standardBroadcast,
+        useNativeCoreAudioDSP: Bool = true,
+        isNativeAudioEngineActive: Bool = false,
         volume: Double = 1.0,
         isMuted: Bool = false,
         sponsorSegments: [SponsorSegment] = [],
@@ -111,7 +116,8 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
         onSponsorDecision: (@MainActor (SponsorBlockDecision) -> Void)? = nil,
         onVideoEnded: (@MainActor () -> Void)? = nil,
         onReady: (@MainActor (String) -> Void)? = nil,
-        onError: (@MainActor (String) -> Void)? = nil
+        onError: (@MainActor (String) -> Void)? = nil,
+        onSubscriptionResult: (@MainActor (String, Bool, Bool, String) -> Void)? = nil
     ) {
         self.videoId = videoId
         self.startSeconds = startSeconds
@@ -119,6 +125,8 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
         self.jumpToLiveEdgeIfLive = jumpToLiveEdgeIfLive
         self.quality = quality
         self.audioMode = audioMode
+        self.useNativeCoreAudioDSP = useNativeCoreAudioDSP
+        self.isNativeAudioEngineActive = isNativeAudioEngineActive
         self.volume = volume.isFinite ? min(1.0, max(0.0, volume)) : 1.0
         self.isMuted = isMuted
         self.sponsorSegments = sponsorSegments
@@ -133,6 +141,7 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
         self.onVideoEnded = onVideoEnded
         self.onReady = onReady
         self.onError = onError
+        self.onSubscriptionResult = onSubscriptionResult
     }
 
     public func makeCoordinator() -> Coordinator {
@@ -143,7 +152,7 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
         let configuration = Self.makeWebViewConfiguration(
             sessionStore: sessionStore,
             quality: quality,
-            audioMode: audioMode,
+            audioMode: useNativeCoreAudioDSP ? .off : audioMode,
             audioDSPProvider: audioDSPProvider,
             messageHandler: WeakScriptMessageHandlerProxy(delegate: context.coordinator)
         )
@@ -257,6 +266,7 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
         private var lastHandledPlaybackRequestID: UUID?
         private var lastAppliedQuality: VideoQualityPreference
         private var lastAppliedAudioMode: AudioNormalizationMode
+        private var lastAppliedNativeAudioActive: Bool
         private var lastAppliedVolume: Double
         private var lastAppliedMuted: Bool
         private var lastHandledCommandID: UUID?
@@ -305,6 +315,7 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
             self.lastHandledPlaybackRequestID = parent.playbackRequestId
             self.lastAppliedQuality = parent.quality
             self.lastAppliedAudioMode = parent.audioMode
+            self.lastAppliedNativeAudioActive = parent.isNativeAudioEngineActive
             self.lastAppliedVolume = parent.volume
             self.lastAppliedMuted = parent.isMuted
             self.skipController = SponsorBlockSkipController(
@@ -356,6 +367,11 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
             if parent.audioMode != lastAppliedAudioMode {
                 lastAppliedAudioMode = parent.audioMode
                 execute(.setAudioMode(parent.audioMode))
+            }
+
+            if parent.isNativeAudioEngineActive != lastAppliedNativeAudioActive {
+                lastAppliedNativeAudioActive = parent.isNativeAudioEngineActive
+                execute(.setNativeAudioEngineActive(parent.isNativeAudioEngineActive))
             }
 
             if abs(parent.volume - lastAppliedVolume) > 0.0001 {
@@ -437,6 +453,15 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
                 }
             case .setAudioMode(let mode):
                 lastAppliedAudioMode = mode
+                if !parent.useNativeCoreAudioDSP,
+                   let script = WebPlayerScripts.makeCommandJavaScript(
+                       for: command,
+                       audioDSPProvider: parent.audioDSPProvider
+                   ) {
+                    evaluateJavaScript(script)
+                }
+            case .setNativeAudioEngineActive(let active):
+                lastAppliedNativeAudioActive = active
                 if let script = WebPlayerScripts.makeCommandJavaScript(
                     for: command,
                     audioDSPProvider: parent.audioDSPProvider
@@ -524,6 +549,7 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
                 didReloadAfterProcessTerminationForCurrentVideo = false
                 execute(.setQuality(lastAppliedQuality))
                 execute(.setAudioMode(lastAppliedAudioMode))
+                execute(.setNativeAudioEngineActive(lastAppliedNativeAudioActive))
                 execute(.setVolume(lastAppliedVolume))
                 if !skipController.didInitiateMute {
                     execute(.setMuted(lastAppliedMuted))
@@ -537,6 +563,9 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
             case .error(let message, let videoId):
                 guard matchesCurrentVideo(videoId) else { return }
                 parent.onError?(message)
+
+            case .subscriptionResult(let channelId, let subscribed, let ok, let message):
+                parent.onSubscriptionResult?(channelId, subscribed, ok, message)
             }
         }
 

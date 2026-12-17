@@ -1,33 +1,32 @@
 # Disclaimer & Security Notice
 
-> **Your mileage may vary (YMMV).** TubeGuide is an experimental personal project shared openly in case others find it useful. Expect rough edges, breaking changes when upstream YouTube surfaces shift, and platform quirks—especially on unsigned local builds.
+**Your mileage may vary (YMMV).** TubeGuide is an experimental personal macOS project shared openly in case someone else finds it useful. Expect quirks, rough edges, and upstream breakage whenever YouTube changes its web player or internal endpoints.
 
-## Heavy AI Influence Disclosure
+## AI-Assisted Development
 
-This codebase, its architecture, tests, packaging scripts, and documentation were **created with a large amount of influence and code generation from AI assistants** guided through iterative prototyping and manual testing. While the project includes an extensive automated Swift Testing suite and multiple code-review passes, AI-assisted software can still harbor subtle logic flaws, edge-case regressions, or unintended security weaknesses. Review the code yourself before trusting it with sensitive accounts or networks.
+A large part of this codebase, including Swift modules, tests, packaging scripts, and docs, was written with heavy help from AI coding tools alongside manual testing and iteration. Even with a sizable automated test suite and code review passes, AI-generated code can still contain subtle bugs or security mistakes. Look over the code yourself before trusting it with accounts or networks you care about.
 
-## Security Issues & Known Trade-Offs
+## Security Trade-Offs to Know About
 
-Please understand these security characteristics before using TubeGuide:
-
-1. **Optional iCloud Drive Sync of Auth Tokens & Session Cookies:**
-   - When *"Sync Google & YouTube Sign-In via iCloud Drive"* is enabled in Settings, TubeGuide exports your Google OAuth credentials/tokens and `.youtube.com` / `.google.com` WebKit session cookies into JSON files (`0600` POSIX permissions) inside your private iCloud Drive folder (`~/Library/Mobile Documents/com~apple~CloudDocs/TubeGuide/CloudSync/auth-sessions/`).
-   - Although stored in your private Apple ID iCloud container with `0600` file permissions, these files are **not encrypted with a separate app-level passphrase** and are accessible to any unlocked device or process running under your macOS user account or Apple ID iCloud Drive.
-   - If you prefer not to store credentials or cookies in iCloud Drive, leave this toggle **off** and click **Clear Cloud Sessions** in **Settings → Account & Sync**.
-2. **Ad-Hoc Unsigned macOS Builds & Local Credential Storage:**
-   - Precompiled releases and local unsigned builds are ad-hoc signed rather than Apple Developer ID notarized. Because macOS Keychain ACLs prompt for your login password on every relaunch of an ad-hoc binary, unsigned builds fall back to a local `0600` JSON file (`~/Library/Application Support/TubeGuide/auth-credentials.json`) instead of macOS Keychain.
-   - Any process running under your same macOS user account can read `0600` files in `~/Library/Application Support/TubeGuide/`. Signed Developer ID builds use macOS Keychain automatically.
-3. **Local Remote-Control REST API (Plaintext HTTP + Bearer Token):**
-   - TubeGuide includes a local HTTP/1.1 REST API (default `127.0.0.1:17842`) protected by a randomly generated 256-bit Bearer token stored locally (`0600`, never synced to iCloud) and verified with constant-time comparison.
-   - Traffic is **unencrypted HTTP** (no TLS). By default it binds strictly to loopback (`127.0.0.1`). If you enable **Allow Local Network (LAN) access (`0.0.0.0`)** (for example, to control a Mac connected to a TV from Bitfocus Companion on another device), only do so on a trusted private LAN, as bearer tokens travel in plaintext HTTP headers over your local network.
-4. **Unofficial YouTube Surfaces & Fragility:**
-   - Watch-history sync (`/feed/history` via offscreen `WKWebView`) and the tvOS InnerTube HLS client rely on undocumented YouTube web/client endpoints that Google/YouTube can change or break at any time without notice.
-   - Playback uses YouTube's web player with injected CSS/JavaScript (chrome stripping, Web Audio DSP, telemetry bridge). Use at your own discretion and in accordance with YouTube's Terms of Service.
-5. **Third-Party SponsorBlock Requests:**
-   - When SponsorBlock is enabled, TubeGuide queries the public SponsorBlock API (`sponsor.ajay.app`) using SHA-256 hash prefixes (`skipSegments/<4-hex-prefix>`) for scheduled videos to preserve privacy, though network metadata is still visible to the SponsorBlock endpoint.
-6. **No Warranty / No Formal Security Audit:**
-   - This software has not received a formal third-party security audit and is provided **"AS IS"**, without warranty of any kind, under the [MIT License](LICENSE).
+1. **Optional iCloud Drive Sync of Google/YouTube Sessions:**
+   - When *"Sync Google & YouTube Sign-In via iCloud Drive"* is enabled in Settings, TubeGuide exports your Google OAuth credentials/tokens and `.youtube.com` / `.google.com` WebKit session cookies to `~/Library/Mobile Documents/com~apple~CloudDocs/TubeGuide/CloudSync/auth-sessions/` as JSON files with `0600` POSIX permissions.
+   - These files live in your private iCloud Drive, but they are **not encrypted with a separate app-level master password**. Any unlocked Mac or process with access to your macOS account or iCloud Drive can read them.
+   - If you aren't comfortable with that, leave the toggle **off** and click **Clear Cloud Sessions** under **Settings -> Account & Sync**.
+2. **Ad-Hoc Unsigned Builds & Local Credential File (`0600`):**
+   - Precompiled releases and local unsigned builds are ad-hoc signed rather than notarized with a paid Apple Developer ID. Because ad-hoc binaries trigger a macOS Keychain password prompt on every launch, unsigned builds store OAuth tokens in `~/Library/Application Support/TubeGuide/auth-credentials.json` (`0600`) instead of Keychain.
+   - Any process running under your macOS user account can read that file. Signed Developer ID builds use macOS Keychain automatically.
+3. **Local HTTP REST API (Plaintext HTTP + Bearer Token):**
+   - The local REST API (`127.0.0.1:17842` by default) checks a random 256-bit Bearer token in constant time (stored locally with `0600` permissions, never synced to iCloud), caps request size at 16 KB, and closes stalled connections after 5 seconds.
+   - It speaks **unencrypted HTTP** (no TLS). Only turn on **Allow Local Network (LAN) access (`0.0.0.0`)** on a private home network you trust, because the Bearer token is sent in plaintext HTTP headers across the LAN.
+4. **System Audio Recording Permission (CoreAudio Process Tap):**
+   - For real-time loudness normalization and on-device AI speech restoration on macOS 14.2+, TubeGuide uses Apple's `AudioHardwareCreateProcessTap` API scoped specifically to TubeGuide's own audio processes (including its `WebKit.GPU` helper). All audio processing happens locally in memory and is never recorded to disk or sent anywhere.
+5. **Unofficial YouTube Endpoints & Web Injection:**
+   - Background watch-history sync (`/feed/history`), player chrome stripping, caption toggling, and in-player subscribe/unsubscribe rely on YouTube's web page DOM and internal web APIs, which Google can change or block at any time. Use at your own discretion and in line with YouTube's Terms of Service.
+6. **SponsorBlock Lookups:**
+   - When SponsorBlock is enabled, TubeGuide sends 4-character SHA-256 video ID prefixes to `sponsor.ajay.app` so full video IDs aren't exposed directly, though your IP address and lookup timing are still visible to SponsorBlock's servers.
+7. **No Warranty:**
+   - This software has not had a formal third-party security audit and is provided **"AS IS"**, without warranty of any kind, under the [MIT License](LICENSE).
 
 ## No Affiliation
 
-TubeGuide is an independent open-source project and is **not affiliated with, endorsed by, or sponsored by** Google LLC, YouTube, Apple Inc., SponsorBlock, or Bitfocus. All product names, trademarks, and registered trademarks are property of their respective owners.
+TubeGuide is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Google LLC, YouTube, Apple Inc., SponsorBlock, or Bitfocus.

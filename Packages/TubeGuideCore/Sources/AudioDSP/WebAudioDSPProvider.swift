@@ -674,7 +674,7 @@ public struct WebAudioDSPProvider: AudioDSPProviding, Sendable {
             for (let i = 0; i < candidates.length; i++) {
               const raw = candidates[i];
               if (typeof raw !== 'string') continue;
-              const loudnessMatch = raw.match(/content\\s+loudness\\s*([+-]?\\d+(?:\\.\\d+)?)\\s*dB/i);
+              const loudnessMatch = raw.match(/(?:content\\s+loudness|cont\\.?)\\s*([+-]?\\d+(?:\\.\\d+)?)\\s*dB/i);
               if (loudnessMatch) {
                 const relativeDb = parseFloat(loudnessMatch[1]);
                 if (!Number.isFinite(relativeDb)) continue;
@@ -931,6 +931,9 @@ public struct WebAudioDSPProvider: AudioDSPProviding, Sendable {
             return {
               gainDb: Number.isFinite(gainDb) ? Number(gainDb.toFixed(3)) : 0.0,
               estimatedLUFS: Number.isFinite(estimatedLUFS) ? Number(estimatedLUFS.toFixed(3)) : profile.targetLUFS,
+              contentLoudnessDb: (typeof lastContentLoudnessDb === 'number' && Number.isFinite(lastContentLoudnessDb))
+                ? Number(lastContentLoudnessDb.toFixed(3))
+                : null,
               mode: profile.mode
             };
           }
@@ -982,6 +985,7 @@ public struct WebAudioDSPProvider: AudioDSPProviding, Sendable {
             setMode: setMode,
             getTelemetry: getTelemetry,
             applyCreatorPreGain: applyCreatorPreGain,
+            getContentLoudnessDb: function() { return lastContentLoudnessDb; },
             setOutputVolume: setOutputVolume,
             getOutputVolume: getOutputVolume,
             isGraphAttached: isGraphAttached,

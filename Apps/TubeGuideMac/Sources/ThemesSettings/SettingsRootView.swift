@@ -200,6 +200,9 @@ public struct SettingsAccountContext {
     public var remoteAPI: RemoteAPISettingsSnapshot?
     public var onUpdateRemoteAPIConfig: (@MainActor (_ isEnabled: Bool, _ port: Int, _ allowLAN: Bool) async -> Void)?
     public var onRegenerateRemoteAPIToken: (@MainActor () async -> Void)?
+    public var nativeAudioEngineStatusLabel: String?
+    public var nativeAudioEngineNeedsPermission: Bool
+    public var onRetryNativeAudioEngine: (@MainActor () -> Void)?
 
     public init(
         oauthClientID: String? = nil,
@@ -230,7 +233,10 @@ public struct SettingsAccountContext {
         onMediaSessionHealthChanged: (@MainActor (MediaSessionHealth) async -> Void)? = nil,
         remoteAPI: RemoteAPISettingsSnapshot? = nil,
         onUpdateRemoteAPIConfig: (@MainActor (_ isEnabled: Bool, _ port: Int, _ allowLAN: Bool) async -> Void)? = nil,
-        onRegenerateRemoteAPIToken: (@MainActor () async -> Void)? = nil
+        onRegenerateRemoteAPIToken: (@MainActor () async -> Void)? = nil,
+        nativeAudioEngineStatusLabel: String? = nil,
+        nativeAudioEngineNeedsPermission: Bool = false,
+        onRetryNativeAudioEngine: (@MainActor () -> Void)? = nil
     ) {
         self.oauthClientID = oauthClientID
         self.isOAuthSignedIn = isOAuthSignedIn
@@ -261,6 +267,9 @@ public struct SettingsAccountContext {
         self.remoteAPI = remoteAPI
         self.onUpdateRemoteAPIConfig = onUpdateRemoteAPIConfig
         self.onRegenerateRemoteAPIToken = onRegenerateRemoteAPIToken
+        self.nativeAudioEngineStatusLabel = nativeAudioEngineStatusLabel
+        self.nativeAudioEngineNeedsPermission = nativeAudioEngineNeedsPermission
+        self.onRetryNativeAudioEngine = onRetryNativeAudioEngine
     }
 
     public var hasConfiguredClientID: Bool {
@@ -832,7 +841,7 @@ public struct SettingsRootView: View {
 
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
-                        Text("Endpoints: GET /api/v1/status, /channels • POST /api/v1/player/{skip,block,channel,pause,play,toggle-play,mute,volume,audio-norm}")
+                        Text("Endpoints: GET /api/v1/status, /channels • POST /api/v1/player/{skip,block,channel,pause,play,toggle-play,mute,volume,audio-norm,captions,voice-enhance,subscribe}")
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(BroadcastTheme.textSecondary)
                             .lineLimit(2)
@@ -1161,6 +1170,7 @@ public struct SettingsRootView: View {
     private var playbackAudioTabView: some View {
         let qualityBinding = settingBinding(\.defaultQuality)
         let audioModeBinding = settingBinding(\.audioNormalizationMode)
+        let speechModeBinding = settingBinding(\.speechEnhancementMode)
         let fullScreenBinding = settingBinding(\.launchFullScreenOnSelect)
         let continuousPlayBinding = settingBinding(\.continuousPlay)
         let tuningModeBinding = settingBinding(\.channelTuningMode)
@@ -1168,7 +1178,7 @@ public struct SettingsRootView: View {
         return VStack(alignment: .leading, spacing: 16) {
             tabTitleHeader(
                 title: "Playback, Audio & Full Screen",
-                subtitle: "Stream quality enforcement, real-time Web Audio loudness normalization, and channel tuning behavior."
+                subtitle: "Stream quality enforcement, native macOS CoreAudio loudness normalization, AI speech restoration, and channel tuning."
             )
 
             settingsCard(title: "Video Stream Quality", systemImage: "4k.tv") {
@@ -1211,6 +1221,57 @@ public struct SettingsRootView: View {
                          : "Per-theme overrides (e.g., Attenuate Only for music channels) can be set in Themes & Channels.")
                         .font(.system(size: 11))
                         .foregroundStyle(BroadcastTheme.textMuted)
+                }
+            }
+
+            settingsCard(title: "AI Speech Restoration & Noise Reduction", systemImage: "person.wave.2") {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Uses macOS CoreAudio with Apple's on-device neural Voice Isolation model, a 5-band speech restoration EQ (removes HVAC hum, boxy room reverb, and camera hiss while lifting vocal clarity), and dynamic speech leveling. Ideal for noisy police interrogations, bodycam footage, and distant room microphones.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(BroadcastTheme.textSecondary)
+
+                    Picker("AI Speech Restoration", selection: speechModeBinding) {
+                        ForEach(SpeechEnhancementMode.allCases) { mode in
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(mode.displayName)
+                            }
+                            .tag(mode)
+                        }
+                    }
+                    .pickerStyle(.radioGroup)
+                    .labelsHidden()
+
+                    if let statusLabel = accountContext.nativeAudioEngineStatusLabel {
+                        Divider().overlay(BroadcastTheme.hairlineBorder)
+                        HStack(spacing: 8) {
+                            Circle()
+                                .fill(
+                                    accountContext.nativeAudioEngineNeedsPermission
+                                        ? BroadcastTheme.premiumGold
+                                        : Color(hex: "#2ECC71")
+                                )
+                                .frame(width: 7, height: 7)
+                            Text("CoreAudio Studio Engine: \(statusLabel)")
+                                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                .foregroundStyle(BroadcastTheme.textPrimary)
+                            Spacer()
+                            if accountContext.nativeAudioEngineNeedsPermission {
+                                Button("Open Privacy Settings") {
+                                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture") {
+                                        NSWorkspace.shared.open(url)
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+
+                                Button("Retry") {
+                                    accountContext.onRetryNativeAudioEngine?()
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                            }
+                        }
+                    }
                 }
             }
 

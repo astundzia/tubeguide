@@ -9,6 +9,7 @@ public enum WebPlayerBridgeEvent: Sendable, Equatable {
     case userScrub(timeSec: Double, videoId: String = "")
     case ready(videoId: String)
     case error(message: String, videoId: String = "")
+    case subscriptionResult(channelId: String, subscribed: Bool, ok: Bool, message: String = "")
 }
 
 /// Live control commands dispatched from SwiftUI / keyboard shortcuts into `YouTubeWebPlayerView`.
@@ -19,6 +20,10 @@ public enum WebPlayerCommand: Sendable, Equatable {
     case seek(Double)
     case setMuted(Bool)
     case setVolume(Double)
+    case setNativeAudioEngineActive(Bool)
+    case setCaptionsEnabled(Bool)
+    case toggleCaptions
+    case setChannelSubscribed(channelId: String, subscribed: Bool)
     case setQuality(VideoQualityPreference)
     case setAudioMode(AudioNormalizationMode)
     case restartFromBeginning
@@ -355,6 +360,8 @@ public struct WebPlayerScripts: Sendable {
           var lastEndedVideoId = null;
           var lastLiveEdgeJumpVideoId = null;
           var lastErrorMessage = null;
+          var desiredVolume = 1.0;
+          var nativeAudioEngineActive = false;
 
           function postBridgeMessage(payload) {
             try {
@@ -453,6 +460,7 @@ public struct WebPlayerScripts: Sendable {
           function resolveAudioTelemetry() {
             var gainDb = 0.0;
             var estimatedLUFS = DEFAULT_LUFS;
+            var contentLoudnessDb = null;
             try {
               if (window.__tubeguideAudio && typeof window.__tubeguideAudio.getTelemetry === 'function') {
                 var audio = window.__tubeguideAudio.getTelemetry();
@@ -462,9 +470,108 @@ public struct WebPlayerScripts: Sendable {
                 if (audio && typeof audio.estimatedLUFS === 'number' && Number.isFinite(audio.estimatedLUFS)) {
                   estimatedLUFS = audio.estimatedLUFS;
                 }
+                if (audio && typeof audio.contentLoudnessDb === 'number' && Number.isFinite(audio.contentLoudnessDb)) {
+                  contentLoudnessDb = audio.contentLoudnessDb;
+                }
               }
             } catch (_) {}
-            return { gainDb: gainDb, estimatedLUFS: estimatedLUFS };
+            return { gainDb: gainDb, estimatedLUFS: estimatedLUFS, contentLoudnessDb: contentLoudnessDb };
+          }
+
+          function resolveCaptionsEnabled(player, video) {
+            try {
+              if (typeof document !== 'undefined' && typeof document.querySelector === 'function') {
+                var btn = document.querySelector('.ytp-subtitles-button');
+                if (btn && typeof btn.getAttribute === 'function') {
+                  var pressed = btn.getAttribute('aria-pressed');
+                  if (pressed === 'true') return true;
+                  if (pressed === 'false') return false;
+                }
+              }
+            } catch (_) {}
+            try {
+              if (player && typeof player.getOption === 'function') {
+                var track = player.getOption('captions', 'track');
+                if (track && typeof track === 'object' && typeof track.languageCode === 'string' && track.languageCode.length > 0) {
+                  return true;
+                }
+              }
+            } catch (_) {}
+            try {
+              if (video && video.textTracks && video.textTracks.length > 0) {
+                for (var i = 0; i < video.textTracks.length; i++) {
+                  var tt = video.textTracks[i];
+                  if (tt && tt.mode === 'showing') return true;
+                }
+              }
+            } catch (_) {}
+            return false;
+          }
+
+          function applyEffectiveVolume() {
+            var player = findPlayer();
+            var video = findVideo();
+            var audio = window.__tubeguideAudio;
+            var effective = nativeAudioEngineActive ? 1.0 : desiredVolume;
+            if (audio && typeof audio.setOutputVolume === 'function') {
+              audio.setOutputVolume(effective);
+            }
+            try {
+              if (player && typeof player.setVolume === 'function') {
+                player.setVolume(Math.round(effective * 100));
+              }
+              if (video) {
+                video.volume = effective;
+              }
+              return true;
+            } catch (_) {}
+            return false;
+          }
+
+          function readCookieRaw(name) {
+            try {
+              var parts = String((typeof document !== 'undefined' && document.cookie) || '').split(';');
+              for (var i = 0; i < parts.length; i++) {
+                var idx = parts[i].indexOf('=');
+                if (idx < 0) continue;
+                var k = parts[i].slice(0, idx).trim();
+                if (k === name) return parts[i].slice(idx + 1).trim();
+              }
+            } catch (_) {}
+            return null;
+          }
+
+          function sha1HexAsync(text) {
+            var bytes = new TextEncoder().encode(text);
+            return window.crypto.subtle.digest('SHA-1', bytes).then(function(digest) {
+              return Array.from(new Uint8Array(digest)).map(function(b) {
+                return b.toString(16).padStart(2, '0');
+              }).join('');
+            });
+          }
+
+          function buildYouTubeAuthHeaderAsync() {
+            if (!window.crypto || !window.crypto.subtle) return Promise.resolve(null);
+            var origin = (window.location && window.location.origin) || 'https://www.youtube.com';
+            var ts = Math.floor(Date.now() / 1000);
+            var pairs = [
+              ['SAPISIDHASH', readCookieRaw('SAPISID')],
+              ['SAPISID1PHASH', readCookieRaw('__Secure-1PAPISID')],
+              ['SAPISID3PHASH', readCookieRaw('__Secure-3PAPISID')]
+            ];
+            var tasks = [];
+            for (var i = 0; i < pairs.length; i++) {
+              if (!pairs[i][1]) continue;
+              (function(scheme, val) {
+                tasks.push(sha1HexAsync(ts + ' ' + val + ' ' + origin).then(function(hash) {
+                  return scheme + ' ' + ts + '_' + hash;
+                }));
+              })(pairs[i][0], pairs[i][1]);
+            }
+            if (tasks.length === 0) return Promise.resolve(null);
+            return Promise.all(tasks).then(function(tokens) {
+              return tokens.join(' ');
+            }).catch(function() { return null; });
           }
 
           function isInProgrammaticSeekWindow() {
@@ -633,6 +740,7 @@ public struct WebPlayerScripts: Sendable {
 
             var audio = resolveAudioTelemetry();
             var qualityLabel = resolveQualityLabel(player);
+            var isCaptionsEnabled = resolveCaptionsEnabled(player, video);
 
             var payload = {
               type: 'telemetry',
@@ -641,9 +749,11 @@ public struct WebPlayerScripts: Sendable {
               durationSec: durationSec,
               isPlaying: isPlaying,
               isMuted: isMuted,
+              isCaptionsEnabled: isCaptionsEnabled,
               qualityLabel: qualityLabel,
               loudnessGainDb: audio.gainDb,
               estimatedLUFS: audio.estimatedLUFS,
+              contentLoudnessDb: audio.contentLoudnessDb,
               isUnavailable: isUnavailable
             };
 
@@ -812,31 +922,125 @@ public struct WebPlayerScripts: Sendable {
             setVolume: function(level) {
               var parsed = Number(level);
               if (!Number.isFinite(parsed)) return false;
-              var clamped = Math.min(1.0, Math.max(0.0, parsed));
-              var audio = window.__tubeguideAudio;
-              if (audio && typeof audio.setOutputVolume === 'function') {
-                audio.setOutputVolume(clamped);
-              }
-              var graphAttached = Boolean(
-                audio && typeof audio.isGraphAttached === 'function' && audio.isGraphAttached()
-              );
+              desiredVolume = Math.min(1.0, Math.max(0.0, parsed));
+              return applyEffectiveVolume();
+            },
+            setNativeAudioEngineActive: function(active) {
+              nativeAudioEngineActive = Boolean(active);
+              return applyEffectiveVolume();
+            },
+            setCaptionsEnabled: function(enabled) {
+              var want = Boolean(enabled);
               var player = findPlayer();
               var video = findVideo();
+              var current = resolveCaptionsEnabled(player, video);
+              if (current === want) return true;
+              var toggled = false;
               try {
-                if (graphAttached) {
-                  if (video) {
-                    video.volume = 1.0;
-                  }
-                } else {
-                  if (player && typeof player.setVolume === 'function') {
-                    player.setVolume(Math.round(clamped * 100));
-                  }
-                  if (video) {
-                    video.volume = clamped;
+                if (typeof document !== 'undefined' && typeof document.querySelector === 'function') {
+                  var btn = document.querySelector('.ytp-subtitles-button');
+                  if (btn && typeof btn.click === 'function') {
+                    btn.click();
+                    toggled = true;
                   }
                 }
-                return true;
               } catch (_) {}
+              if (!toggled && player) {
+                try {
+                  if (want) {
+                    if (typeof player.loadModule === 'function') player.loadModule('captions');
+                    if (typeof player.getOption === 'function' && typeof player.setOption === 'function') {
+                      var tracks = player.getOption('captions', 'tracklist');
+                      if (Array.isArray(tracks) && tracks.length > 0) {
+                        player.setOption('captions', 'track', tracks[0]);
+                        toggled = true;
+                      }
+                    }
+                  } else {
+                    if (typeof player.setOption === 'function') {
+                      player.setOption('captions', 'track', {});
+                      toggled = true;
+                    }
+                    if (typeof player.unloadModule === 'function') {
+                      player.unloadModule('captions');
+                      toggled = true;
+                    }
+                  }
+                } catch (_) {}
+              }
+              pollTelemetry();
+              return toggled;
+            },
+            toggleCaptions: function() {
+              var player = findPlayer();
+              var video = findVideo();
+              var current = resolveCaptionsEnabled(player, video);
+              return window.__tubeguidePlayer.setCaptionsEnabled(!current);
+            },
+            setChannelSubscribed: function(channelId, subscribed) {
+              var cid = String(channelId || '').trim();
+              var wantSub = Boolean(subscribed);
+              if (!cid) {
+                postBridgeMessage({ type: 'subscriptionResult', channelId: '', subscribed: wantSub, ok: false, message: 'Missing channel ID.' });
+                return false;
+              }
+              try {
+                var ytcfg = window.ytcfg;
+                var apiKey = ytcfg && typeof ytcfg.get === 'function' ? ytcfg.get('INNERTUBE_API_KEY') : null;
+                var context = ytcfg && typeof ytcfg.get === 'function' ? ytcfg.get('INNERTUBE_CONTEXT') : null;
+                var authUser = (ytcfg && typeof ytcfg.get === 'function' ? ytcfg.get('SESSION_INDEX') : null);
+                if (authUser === null || authUser === undefined) authUser = '0';
+                var visitorData = ytcfg && typeof ytcfg.get === 'function' ? ytcfg.get('VISITOR_DATA') : null;
+                var clientName = (ytcfg && typeof ytcfg.get === 'function' ? ytcfg.get('INNERTUBE_CONTEXT_CLIENT_NAME') : null) || 1;
+                var clientVersion = (ytcfg && typeof ytcfg.get === 'function' ? ytcfg.get('INNERTUBE_CLIENT_VERSION') : null)
+                  || (context && context.client && context.client.clientVersion)
+                  || '';
+
+                if (apiKey && context && typeof fetch === 'function') {
+                  buildYouTubeAuthHeaderAsync().then(function(authHeader) {
+                    if (!authHeader) {
+                      postBridgeMessage({ type: 'subscriptionResult', channelId: cid, subscribed: wantSub, ok: false, message: 'YouTube media session cookie unavailable.' });
+                      return;
+                    }
+                    var origin = (window.location && window.location.origin) || 'https://www.youtube.com';
+                    var endpoint = wantSub ? '/youtubei/v1/subscription/subscribe' : '/youtubei/v1/subscription/unsubscribe';
+                    var headers = {
+                      'Content-Type': 'application/json',
+                      'Authorization': authHeader,
+                      'X-Origin': origin,
+                      'X-Goog-AuthUser': String(authUser),
+                      'X-Youtube-Client-Name': String(clientName)
+                    };
+                    if (clientVersion) headers['X-Youtube-Client-Version'] = String(clientVersion);
+                    if (visitorData) headers['X-Goog-Visitor-Id'] = String(visitorData);
+
+                    fetch(endpoint + '?key=' + encodeURIComponent(apiKey), {
+                      method: 'POST',
+                      credentials: 'include',
+                      headers: headers,
+                      body: JSON.stringify({ context: context, channelIds: [cid] })
+                    }).then(function(resp) {
+                      postBridgeMessage({
+                        type: 'subscriptionResult',
+                        channelId: cid,
+                        subscribed: wantSub,
+                        ok: Boolean(resp && resp.ok),
+                        message: resp && resp.ok ? (wantSub ? 'Subscribed on YouTube.' : 'Unsubscribed on YouTube.') : ('HTTP ' + String(resp ? resp.status : 'error'))
+                      });
+                    }).catch(function(err) {
+                      postBridgeMessage({
+                        type: 'subscriptionResult',
+                        channelId: cid,
+                        subscribed: wantSub,
+                        ok: false,
+                        message: String(err || 'Network error')
+                      });
+                    });
+                  });
+                  return true;
+                }
+              } catch (_) {}
+              postBridgeMessage({ type: 'subscriptionResult', channelId: cid, subscribed: wantSub, ok: false, message: 'InnerTube context unavailable.' });
               return false;
             },
             setTemporaryMuted: function(muted) {
@@ -935,6 +1139,15 @@ public struct WebPlayerScripts: Sendable {
         case .setVolume(let volume):
             let clamped = volume.isFinite ? min(1.0, max(0.0, volume)) : 1.0
             return "window.__tubeguidePlayer?.setVolume(\(clamped));"
+        case .setNativeAudioEngineActive(let active):
+            return "window.__tubeguidePlayer?.setNativeAudioEngineActive(\(active ? "true" : "false"));"
+        case .setCaptionsEnabled(let enabled):
+            return "window.__tubeguidePlayer?.setCaptionsEnabled(\(enabled ? "true" : "false"));"
+        case .toggleCaptions:
+            return "window.__tubeguidePlayer?.toggleCaptions();"
+        case .setChannelSubscribed(let channelId, let subscribed):
+            let idJSON = encodeJSONString(channelId)
+            return "window.__tubeguidePlayer?.setChannelSubscribed(\(idJSON), \(subscribed ? "true" : "false"));"
         case .setQuality(let quality):
             let tokenJSON = encodeJSONString(quality.youtubeQualityToken)
             let enhanced = quality.prefersEnhancedBitrate ? "true" : "false"
@@ -982,9 +1195,11 @@ public struct WebPlayerScripts: Sendable {
             let durationSec = max(0, extractFiniteDouble(dict["durationSec"]) ?? 0)
             let isPlaying = extractBool(dict["isPlaying"]) ?? false
             let isMuted = extractBool(dict["isMuted"]) ?? false
+            let isCaptionsEnabled = extractBool(dict["isCaptionsEnabled"]) ?? false
             let qualityLabel = (dict["qualityLabel"] as? String) ?? ""
             let loudnessGainDb = extractFiniteDouble(dict["loudnessGainDb"]) ?? 0
             let estimatedLUFS = extractFiniteDouble(dict["estimatedLUFS"]) ?? ConfigConstants.audioNormTargetLUFS
+            let contentLoudnessDb = extractFiniteDouble(dict["contentLoudnessDb"])
             let isUnavailable = extractBool(dict["isUnavailable"]) ?? false
 
             return .telemetry(
@@ -994,9 +1209,11 @@ public struct WebPlayerScripts: Sendable {
                     durationSec: durationSec,
                     isPlaying: isPlaying,
                     isMuted: isMuted,
+                    isCaptionsEnabled: isCaptionsEnabled,
                     qualityLabel: qualityLabel,
                     loudnessGainDb: loudnessGainDb,
                     estimatedLUFS: estimatedLUFS,
+                    contentLoudnessDb: contentLoudnessDb,
                     isUnavailable: isUnavailable
                 )
             )
@@ -1024,6 +1241,13 @@ public struct WebPlayerScripts: Sendable {
             }
             let videoId = (dict["videoId"] as? String) ?? ""
             return .error(message: message, videoId: videoId)
+
+        case "subscriptionResult":
+            let channelId = (dict["channelId"] as? String) ?? ""
+            let subscribed = extractBool(dict["subscribed"]) ?? false
+            let ok = extractBool(dict["ok"]) ?? false
+            let message = (dict["message"] as? String) ?? ""
+            return .subscriptionResult(channelId: channelId, subscribed: subscribed, ok: ok, message: message)
 
         default:
             return nil
