@@ -33,7 +33,7 @@ jobs:
         run: swift build
 
       - name: Run unit & integration test suite
-        run: ./Scripts/test.sh
+        run: ./Scripts/test.sh --no-parallel
 
       - name: Build TubeGuideMac release binary
         run: swift build -c release --product TubeGuideMac
