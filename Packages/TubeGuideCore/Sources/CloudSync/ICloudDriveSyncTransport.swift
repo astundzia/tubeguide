@@ -984,8 +984,19 @@ public actor ICloudDriveSyncTransport: CloudSyncTransport, GuideSnapshotTranspor
         let sessions = (try? await readAllAuthSessions()) ?? []
         guard !sessions.isEmpty else { return nil }
 
-        var bestOAuth: (tokens: OAuthTokenSet, updatedAt: Int, deviceId: String)?
-        var bestCookies: (cookies: [SyncedHTTPCookie], updatedAt: Int, deviceId: String)?
+        struct BestOAuthCandidate {
+            let tokens: OAuthTokenSet
+            let updatedAt: Int
+            let deviceId: String
+        }
+        struct BestCookieCandidate {
+            let cookies: [SyncedHTTPCookie]
+            let updatedAt: Int
+            let deviceId: String
+        }
+
+        var bestOAuth: BestOAuthCandidate?
+        var bestCookies: BestCookieCandidate?
 
         for session in sessions {
             guard session.schemaVersion >= 1,
@@ -999,10 +1010,10 @@ public actor ICloudDriveSyncTransport: CloudSyncTransport, GuideSnapshotTranspor
                         || (candidateHasRefresh == currentHasRefresh && session.updatedAt > current.updatedAt)
                         || (candidateHasRefresh == currentHasRefresh && session.updatedAt == current.updatedAt && session.sourceDeviceId > current.deviceId)
                     if preferCandidate {
-                        bestOAuth = (tokens, session.updatedAt, session.sourceDeviceId)
+                        bestOAuth = BestOAuthCandidate(tokens: tokens, updatedAt: session.updatedAt, deviceId: session.sourceDeviceId)
                     }
                 } else {
-                    bestOAuth = (tokens, session.updatedAt, session.sourceDeviceId)
+                    bestOAuth = BestOAuthCandidate(tokens: tokens, updatedAt: session.updatedAt, deviceId: session.sourceDeviceId)
                 }
             }
 
@@ -1018,10 +1029,10 @@ public actor ICloudDriveSyncTransport: CloudSyncTransport, GuideSnapshotTranspor
                         || (session.updatedAt == current.updatedAt && activeCookies.count > current.cookies.count)
                         || (session.updatedAt == current.updatedAt && activeCookies.count == current.cookies.count && session.sourceDeviceId > current.deviceId)
                     {
-                        bestCookies = (activeCookies, session.updatedAt, session.sourceDeviceId)
+                        bestCookies = BestCookieCandidate(cookies: activeCookies, updatedAt: session.updatedAt, deviceId: session.sourceDeviceId)
                     }
                 } else {
-                    bestCookies = (activeCookies, session.updatedAt, session.sourceDeviceId)
+                    bestCookies = BestCookieCandidate(cookies: activeCookies, updatedAt: session.updatedAt, deviceId: session.sourceDeviceId)
                 }
             }
         }
