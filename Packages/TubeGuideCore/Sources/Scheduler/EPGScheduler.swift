@@ -13,6 +13,9 @@ public actor EPGScheduler: EPGScheduling {
     /// In-memory session cooldown for `.once` skips so consecutive skips advance cleanly
     /// through distinct videos instead of ping-ponging between the top two candidates.
     public static let onceSkipCooldownSec: Int = 6 * 3600
+    /// Wide jitter amplitude used exclusively during explicit fresh-lineup regeneration so
+    /// repeated shuffles explore the entire eligible pool instead of repeating top scores.
+    public static let regenerationJitterAmplitude: Double = 1.0
     private static let maxUndoRecords: Int = 64
     private static let maxDisplacedCreatorsPerTheme: Int = 16
     /// Retain aired `epg_schedule` rows for at least 72h so Rule 6 cross-theme deduplication
@@ -121,6 +124,12 @@ public actor EPGScheduler: EPGScheduling {
         let baseScore: Double
     }
 
+    private struct RegenerationOptions: Sendable {
+        let seed: UInt64
+        let preferredExcludedVideoIds: Set<String>
+        let shuffleJitterAmplitude: Double
+    }
+
     private let store: any DatabaseStore
     private let segmentProvider: any SegmentProviding
     private let prefetchSponsorBlockOnSchedule: Bool
@@ -143,6 +152,9 @@ public actor EPGScheduler: EPGScheduling {
     // Bounded per-theme ring buffer of recently skipped/dismissed/replaced airing creators
     // so consecutive skips never ping-pong between two creators (restored cleanly on Undo).
     private var recentlyDisplacedCreatorsByTheme: [String: [DisplacedCreatorEntry]] = [:]
+
+    // Monotonic counter mixed into random regeneration seeds so rapid consecutive calls differ.
+    private var regenerationCounter: UInt64 = 0
 
     internal var storedUndoRecordCountForTesting: Int {
         undoRecords.count
@@ -531,6 +543,135 @@ public actor EPGScheduler: EPGScheduling {
             extraExcludedVideoIds: [],
             now: now
         )
+    }
+
+    /// Regenerates all active channels with a completely fresh lineup of videos, preferring
+    /// unseen candidates not present in the previous upcoming schedule and shuffling with
+    /// `seed` (or a fresh random seed when `nil`). Falls back gracefully to reshuffled prior
+    /// videos only for remaining hours when a channel lacks 24h of brand-new candidates.
+    public func regenerateSchedule(now: Int, seed: UInt64? = nil) async throws {
+        try await prefetchMissingSponsorSegmentsOutsideGate(now: now)
+        try await acquireMutationGate()
+        defer { releaseMutationGate() }
+        try Task.checkCancellation()
+
+        let retentionCutoff = now - Self.slotRetentionHorizonSec
+        try await store.deleteSlotsBefore(timestamp: retentionCutoff)
+
+        let activeThemes = try await store.fetchActiveThemes()
+        guard !activeThemes.isEmpty else { return }
+
+        var shared = try await loadSharedSnapshot(now: now)
+        var targets: [ThemeRepairTarget] = []
+        targets.reserveCapacity(activeThemes.count)
+        var previouslyScheduledVideoIds: Set<String> = []
+
+        for theme in activeThemes {
+            try Task.checkCancellation()
+
+            let existingSlots = try await store.fetchSlots(
+                forTheme: theme.themeId,
+                from: Int.min,
+                to: Int.max
+            ).sorted { $0.startTime < $1.startTime }
+            try await ensureVideosLoaded(existingSlots.map(\.videoId), into: &shared)
+
+            let replaced = existingSlots.filter { $0.endTime > now }
+            for slot in replaced {
+                previouslyScheduledVideoIds.insert(slot.videoId)
+            }
+            recentlyDisplacedCreatorsByTheme.removeValue(forKey: theme.themeId)
+
+            let deleteFrom = replaced.map(\.startTime).min() ?? now
+            let preserved = existingSlots.filter { $0.endTime <= now }
+            targets.append(
+                ThemeRepairTarget(
+                    theme: theme,
+                    deleteFrom: deleteFrom,
+                    packStart: now,
+                    preservedSlots: preserved,
+                    startingSlotIndex: 0
+                )
+            )
+        }
+
+        let regeneration = RegenerationOptions(
+            seed: seed ?? nextRegenerationSeed(now: now),
+            preferredExcludedVideoIds: previouslyScheduledVideoIds,
+            shuffleJitterAmplitude: Self.regenerationJitterAmplitude
+        )
+        try await executeRepairTargets(
+            targets,
+            shared: shared,
+            extraExcludedVideoIds: [],
+            now: now,
+            regeneration: regeneration
+        )
+    }
+
+    /// Regenerates a single theme's lineup with a completely fresh list of videos while leaving
+    /// all other channels untouched.
+    public func regenerateSchedule(forTheme themeId: String, now: Int, seed: UInt64? = nil) async throws {
+        try await prefetchMissingSponsorSegmentsOutsideGate(now: now)
+        try await acquireMutationGate()
+        defer { releaseMutationGate() }
+        try Task.checkCancellation()
+
+        guard let theme = try await store.fetchTheme(id: themeId) else {
+            throw DomainError.notFound("Theme '\(themeId)' not found.")
+        }
+
+        let retentionCutoff = now - Self.slotRetentionHorizonSec
+        try await store.deleteSlotsBefore(timestamp: retentionCutoff)
+
+        let existingSlots = try await store.fetchSlots(
+            forTheme: themeId,
+            from: Int.min,
+            to: Int.max
+        ).sorted { $0.startTime < $1.startTime }
+        let replaced = existingSlots.filter { $0.endTime > now }
+        let deleteFrom = replaced.map(\.startTime).min() ?? now
+
+        guard theme.isActive else {
+            try await store.replaceSlots(forTheme: themeId, fromStartTime: deleteFrom, with: [])
+            return
+        }
+
+        let previouslyScheduledVideoIds = Set(replaced.map(\.videoId))
+        recentlyDisplacedCreatorsByTheme.removeValue(forKey: themeId)
+
+        let preserved = existingSlots.filter { $0.endTime <= now }
+        var shared = try await loadSharedSnapshot(now: now)
+        try await ensureVideosLoaded(existingSlots.map(\.videoId), into: &shared)
+        let target = ThemeRepairTarget(
+            theme: theme,
+            deleteFrom: deleteFrom,
+            packStart: now,
+            preservedSlots: preserved,
+            startingSlotIndex: 0
+        )
+
+        let regeneration = RegenerationOptions(
+            seed: seed ?? nextRegenerationSeed(now: now),
+            preferredExcludedVideoIds: previouslyScheduledVideoIds,
+            shuffleJitterAmplitude: Self.regenerationJitterAmplitude
+        )
+        try await executeRepairTargets(
+            [target],
+            shared: shared,
+            extraExcludedVideoIds: [],
+            now: now,
+            regeneration: regeneration
+        )
+    }
+
+    private func nextRegenerationSeed(now: Int) -> UInt64 {
+        regenerationCounter &+= 1
+        var prng = DeterministicPRNG(
+            seed: UInt64(bitPattern: Int64(now)) ^ regenerationCounter ^ UInt64.random(in: 1...UInt64.max)
+        )
+        let generated = prng.nextUInt64()
+        return generated == 0 ? regenerationCounter : generated
     }
 
     // MARK: - Mid-Stream Curation & Instant Repair (Section 7.3)
@@ -1376,7 +1517,8 @@ public actor EPGScheduler: EPGScheduling {
         shared: SharedScheduleSnapshot,
         extraExcludedVideoIds: Set<String>,
         extraExcludedChannelIds: Set<String> = [],
-        now: Int
+        now: Int,
+        regeneration: RegenerationOptions? = nil
     ) async throws {
         guard !targets.isEmpty else { return }
 
@@ -1435,7 +1577,8 @@ public actor EPGScheduler: EPGScheduling {
                 packStart: target.packStart,
                 horizonEnd: horizonEnd,
                 now: now,
-                startingSlotIndex: target.startingSlotIndex
+                startingSlotIndex: target.startingSlotIndex,
+                regeneration: regeneration
             )
 
             plannedWrites.append((themeId: target.theme.themeId, deleteFrom: target.deleteFrom, slots: newSlots))
@@ -1725,9 +1868,89 @@ public actor EPGScheduler: EPGScheduling {
         packStart: Int,
         horizonEnd: Int,
         now: Int,
-        startingSlotIndex: Int
+        startingSlotIndex: Int,
+        regeneration: RegenerationOptions? = nil
     ) async throws -> [EPGSlot] {
         guard packStart < horizonEnd else { return [] }
+
+        guard let regen = regeneration else {
+            return try await packSlotsSinglePass(
+                for: theme,
+                shared: shared,
+                scheduledVideoIds: scheduledVideoIds,
+                extraExcludedVideoIds: extraExcludedVideoIds,
+                extraExcludedChannelIds: extraExcludedChannelIds,
+                recentChannelEntries: recentChannelEntries,
+                packStart: packStart,
+                horizonEnd: horizonEnd,
+                now: now,
+                startingSlotIndex: startingSlotIndex,
+                regenerationSeed: nil,
+                jitterAmplitude: DeterministicPRNG.defaultJitterAmplitude
+            ).slots
+        }
+
+        // Pass 1: Strictly prefer brand-new videos not present in the previous schedule.
+        let pass1 = try await packSlotsSinglePass(
+            for: theme,
+            shared: shared,
+            scheduledVideoIds: scheduledVideoIds,
+            extraExcludedVideoIds: extraExcludedVideoIds.union(regen.preferredExcludedVideoIds),
+            extraExcludedChannelIds: extraExcludedChannelIds,
+            recentChannelEntries: recentChannelEntries,
+            packStart: packStart,
+            horizonEnd: horizonEnd,
+            now: now,
+            startingSlotIndex: startingSlotIndex,
+            regenerationSeed: regen.seed,
+            jitterAmplitude: regen.shuffleJitterAmplitude
+        )
+
+        // Pass 2: Only if Pass 1 could not fill the full 24h horizon, backfill remaining hours
+        // with reshuffled prior videos so small channels never end up sparse or empty.
+        guard pass1.endCursor < horizonEnd, !regen.preferredExcludedVideoIds.isEmpty else {
+            return pass1.slots
+        }
+
+        let pass1Picked = Set(pass1.slots.map(\.videoId))
+        let pass2RecentEntries: [RecentChannelEntry] = pass1.trailingChannelIds.isEmpty
+            ? recentChannelEntries
+            : pass1.trailingChannelIds.map { RecentChannelEntry(channelId: $0, isPositionalTimelineSlot: true) }
+
+        let pass2 = try await packSlotsSinglePass(
+            for: theme,
+            shared: shared,
+            scheduledVideoIds: scheduledVideoIds.union(pass1Picked),
+            extraExcludedVideoIds: extraExcludedVideoIds,
+            extraExcludedChannelIds: extraExcludedChannelIds,
+            recentChannelEntries: pass2RecentEntries,
+            packStart: pass1.endCursor,
+            horizonEnd: horizonEnd,
+            now: now,
+            startingSlotIndex: pass1.nextSlotIndex,
+            regenerationSeed: regen.seed ^ 0xA5A5_5A5A_F0F0_0F0F,
+            jitterAmplitude: regen.shuffleJitterAmplitude
+        )
+        return pass1.slots + pass2.slots
+    }
+
+    private func packSlotsSinglePass(
+        for theme: Theme,
+        shared: SharedScheduleSnapshot,
+        scheduledVideoIds: Set<String>,
+        extraExcludedVideoIds: Set<String>,
+        extraExcludedChannelIds: Set<String> = [],
+        recentChannelEntries: [RecentChannelEntry],
+        packStart: Int,
+        horizonEnd: Int,
+        now: Int,
+        startingSlotIndex: Int,
+        regenerationSeed: UInt64?,
+        jitterAmplitude: Double
+    ) async throws -> (slots: [EPGSlot], endCursor: Int, nextSlotIndex: Int, trailingChannelIds: [String]) {
+        guard packStart < horizonEnd else {
+            return (slots: [], endCursor: packStart, nextSlotIndex: startingSlotIndex, trailingChannelIds: [])
+        }
 
         let themeChannelIds = try await store.fetchChannelIds(forTheme: theme.themeId)
         let excludedChannelIds = try await store.fetchExcludedChannelIds(forTheme: theme.themeId)
@@ -1750,7 +1973,9 @@ public actor EPGScheduler: EPGScheduling {
             )
         )
 
-        guard !filterResult.candidates.isEmpty else { return [] }
+        guard !filterResult.candidates.isEmpty else {
+            return (slots: [], endCursor: packStart, nextSlotIndex: startingSlotIndex, trailingChannelIds: [])
+        }
 
         // Step 2: Partition into P_sub and P_disc; when p_sub >= 1.0, strictly exclude P_disc.
         let pSubSetting = shared.settings.preferSubscribedRatio
@@ -1774,7 +1999,9 @@ public actor EPGScheduler: EPGScheduling {
         } else {
             eligiblePool = subVideos + discVideos
         }
-        guard !eligiblePool.isEmpty else { return [] }
+        guard !eligiblePool.isEmpty else {
+            return (slots: [], endCursor: packStart, nextSlotIndex: startingSlotIndex, trailingChannelIds: [])
+        }
 
         // Step 3: Compute theme-wide base score components once over the eligible candidate pool.
         let baseComponents = scorer.computeBaseComponents(
@@ -1806,7 +2033,9 @@ public actor EPGScheduler: EPGScheduling {
 
         let subPool = makePreSortedPool(subVideos)
         let discPool = makePreSortedPool(discVideos)
-        guard !subPool.isEmpty || !discPool.isEmpty else { return [] }
+        guard !subPool.isEmpty || !discPool.isEmpty else {
+            return (slots: [], endCursor: packStart, nextSlotIndex: startingSlotIndex, trailingChannelIds: [])
+        }
 
         var subConsumed = Array(repeating: false, count: subPool.count)
         var discConsumed = Array(repeating: false, count: discPool.count)
@@ -1870,7 +2099,8 @@ public actor EPGScheduler: EPGScheduling {
             let slotPrefix = DeterministicPRNG.slotSeedPrefix(
                 utcDateString: utcDateString,
                 themeId: theme.themeId,
-                slotIndex: slotIndex
+                slotIndex: slotIndex,
+                regenerationSeed: regenerationSeed
             )
             let jitterPrefix = DeterministicPRNG.jitterSeedPrefix(fromSlotPrefix: slotPrefix)
 
@@ -1901,7 +2131,8 @@ public actor EPGScheduler: EPGScheduling {
                     fallbackRemainingByChannel: remainingDiscByChannel,
                     recentChannelIds: recentChannelIds,
                     dynamicCreatorVariety: shared.settings.dynamicCreatorVariety,
-                    jitterPrefix: jitterPrefix
+                    jitterPrefix: jitterPrefix,
+                    jitterAmplitude: jitterAmplitude
                 )
             } else {
                 chosen = selectBestCandidate(
@@ -1918,7 +2149,8 @@ public actor EPGScheduler: EPGScheduling {
                     fallbackRemainingByChannel: remainingSubByChannel,
                     recentChannelIds: recentChannelIds,
                     dynamicCreatorVariety: shared.settings.dynamicCreatorVariety,
-                    jitterPrefix: jitterPrefix
+                    jitterPrefix: jitterPrefix,
+                    jitterAmplitude: jitterAmplitude
                 )
             }
 
@@ -1978,7 +2210,12 @@ public actor EPGScheduler: EPGScheduling {
             slotIndex += 1
         }
 
-        return packedSlots
+        return (
+            slots: packedSlots,
+            endCursor: cursorTime,
+            nextSlotIndex: slotIndex,
+            trailingChannelIds: Array(recentChannelIds.suffix(max(1, ConfigConstants.creatorCooldownSlots)))
+        )
     }
 
     private func selectBestCandidate(
@@ -1995,9 +2232,10 @@ public actor EPGScheduler: EPGScheduling {
         fallbackRemainingByChannel: [String: Int],
         recentChannelIds: [String],
         dynamicCreatorVariety: Bool,
-        jitterPrefix: UInt64
+        jitterPrefix: UInt64,
+        jitterAmplitude: Double = DeterministicPRNG.defaultJitterAmplitude
     ) -> (isSub: Bool, index: Int, video: Video, score: Double)? {
-        let amplitude = DeterministicPRNG.defaultJitterAmplitude
+        let amplitude = jitterAmplitude
 
         func hasEligibleCandidate(
             remainingTotal: Int,

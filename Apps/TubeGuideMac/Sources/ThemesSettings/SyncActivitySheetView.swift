@@ -16,6 +16,7 @@ public struct SyncActivitySheetView: View {
     public let cloudBackendName: String
     public let isOAuthSignedIn: Bool
     public let onRunGuideSync: (@MainActor () -> Void)?
+    public let onRegenerateGuide: (@MainActor () -> Void)?
     public let onRunICloudSync: (@MainActor () -> Void)?
     public let onOpenAccountSettings: (@MainActor () -> Void)?
 
@@ -28,6 +29,7 @@ public struct SyncActivitySheetView: View {
         cloudBackendName: String,
         isOAuthSignedIn: Bool,
         onRunGuideSync: (@MainActor () -> Void)? = nil,
+        onRegenerateGuide: (@MainActor () -> Void)? = nil,
         onRunICloudSync: (@MainActor () -> Void)? = nil,
         onOpenAccountSettings: (@MainActor () -> Void)? = nil
     ) {
@@ -39,6 +41,7 @@ public struct SyncActivitySheetView: View {
         self.cloudBackendName = cloudBackendName
         self.isOAuthSignedIn = isOAuthSignedIn
         self.onRunGuideSync = onRunGuideSync
+        self.onRegenerateGuide = onRegenerateGuide
         self.onRunICloudSync = onRunICloudSync
         self.onOpenAccountSettings = onOpenAccountSettings
     }
@@ -339,6 +342,16 @@ public struct SyncActivitySheetView: View {
                     onRunICloudSync()
                 } label: {
                     Label("Sync iCloud", systemImage: "arrow.triangle.2.circlepath.icloud")
+                }
+                .buttonStyle(.bordered)
+                .disabled(tracker.isSyncing)
+            }
+
+            if let onRegenerateGuide {
+                Button {
+                    onRegenerateGuide()
+                } label: {
+                    Label("New Lineup", systemImage: "shuffle")
                 }
                 .buttonStyle(.bordered)
                 .disabled(tracker.isSyncing)

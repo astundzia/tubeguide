@@ -1634,4 +1634,160 @@ struct YouTubeDataAPIClientTests {
         let searchReq = try #require(recorder.requests.last)
         #expect(searchReq.url?.query?.contains("q=C%2B%2B%20tutorial") == true)
     }
+
+    // MARK: - Deeper Back-Catalog Uploads & Fresh Paginated Discovery
+
+    @Test("uploadsPlaylistId maps UC channel IDs to UU uploads playlists and rejects invalid IDs")
+    func uploadsPlaylistIdMapping() {
+        #expect(YouTubeDataAPIClient.uploadsPlaylistId(forChannelId: "UC1234567890") == "UU1234567890")
+        #expect(YouTubeDataAPIClient.uploadsPlaylistId(forChannelId: "  UCabc  ") == "UUabc")
+        #expect(YouTubeDataAPIClient.uploadsPlaylistId(forChannelId: "UC") == nil)
+        #expect(YouTubeDataAPIClient.uploadsPlaylistId(forChannelId: "PL12345") == nil)
+        #expect(YouTubeDataAPIClient.uploadsPlaylistId(forChannelId: "") == nil)
+    }
+
+    @Test("fetchDeeperUploads paginates with persisted cursors, tracks 1 unit per call, and skips HTTP 404 channels")
+    func fetchDeeperUploadsPaginationAnd404() async throws {
+        let store = try SQLiteDatabaseStore(inMemory: true)
+        let clock = FixedClock(nowUnix: Self.fixedTimestamp)
+        let auth = StubAuthProvider()
+        let recorder = RequestRecorder()
+
+        let chGood = TestFixtures.channel(id: "UC_DEEP_1", title: "Deep Creator", isSubscribed: true)
+        let chMissing = TestFixtures.channel(id: "UC_DEEP_404", title: "Missing Playlist", isSubscribed: true)
+        try await store.upsertChannels([chGood, chMissing])
+
+        let (session, sessionId) = MockURLProtocol.makeSession { request in
+            recorder.record(request)
+            let url = try #require(request.url)
+            let query = queryDictionary(for: request)
+            if url.path.hasSuffix("/playlistItems") {
+                let playlistId = query["playlistId"] ?? ""
+                if playlistId == "UU_DEEP_404" {
+                    return try makeJSONResponse(url: url, statusCode: 404, jsonObject: [
+                        "error": ["code": 404, "message": "Playlist not found"]
+                    ])
+                }
+                if query["pageToken"] == nil {
+                    return try makeJSONResponse(url: url, jsonObject: [
+                        "nextPageToken": "page_2_tok",
+                        "items": [
+                            ["contentDetails": ["videoId": "deep_v1"]],
+                            ["contentDetails": ["videoId": "deep_v2"]]
+                        ]
+                    ])
+                }
+                return try makeJSONResponse(url: url, jsonObject: [
+                    "items": [
+                        ["contentDetails": ["videoId": "deep_v3"]]
+                    ]
+                ])
+            } else if url.path.hasSuffix("/videos") {
+                let ids = (query["id"] ?? "").split(separator: ",").map(String.init)
+                let items = ids.map { vid in
+                    makeVideoItemJSON(id: vid, channelId: "UC_DEEP_1", channelTitle: "Deep Creator", duration: "PT15M", viewCount: "12000")
+                }
+                return try makeJSONResponse(url: url, jsonObject: ["items": items])
+            }
+            throw DomainError.networkError("Unexpected path: \(url.path)")
+        }
+        defer { MockURLProtocol.unregister(sessionId: sessionId) }
+
+        let client = YouTubeDataAPIClient(auth: auth, store: store, session: session, clock: clock, baseURL: Self.testBaseURL)
+
+        // First call fetches page 1 for UC_DEEP_1 (gets nextPageToken) and skips UC_DEEP_404 gracefully
+        let pass1 = try await client.fetchDeeperUploads(forChannels: [chGood, chMissing], maxChannels: 10)
+        #expect(pass1.channelsFetched == 1)
+        #expect(pass1.newlyFetched.map(\.videoId) == ["deep_v1", "deep_v2"])
+
+        // Second call resumes page 2 for UC_DEEP_1 using persisted pageToken and skips exhausted UC_DEEP_404
+        clock.advance(by: 60)
+        let pass2 = try await client.fetchDeeperUploads(forChannels: [chGood, chMissing], maxChannels: 10)
+        #expect(pass2.channelsFetched == 1)
+        #expect(pass2.newlyFetched.map(\.videoId) == ["deep_v3"])
+
+        let playlistCalls = recorder.requests(matchingPathSuffix: "/playlistItems")
+        #expect(playlistCalls.count == 3)
+        let lastQuery = queryDictionary(for: try #require(playlistCalls.last))
+        #expect(lastQuery["playlistId"] == "UU_DEEP_1")
+        #expect(lastQuery["pageToken"] == "page_2_tok")
+
+        // Quota: 2 successful playlistItems.list (404 not charged) + 2 videos.list = 4 units total
+        let quota = try await client.currentQuotaStatus()
+        #expect(quota.totalUnitsUsed == 4)
+    }
+
+    @Test("discoverVideos with forceRefresh bypasses 48h cache, advances pageToken, rotates order, and tags discoveryThemeId")
+    func discoverVideosForceRefreshPaginatesAndRotatesOrder() async throws {
+        let store = try SQLiteDatabaseStore(inMemory: true)
+        let clock = FixedClock(nowUnix: Self.fixedTimestamp)
+        let auth = StubAuthProvider()
+        let recorder = RequestRecorder()
+
+        let theme = TestFixtures.theme(id: "t_fresh_disc", channelNumber: 6, name: "Fresh", discoveryQueries: ["space documentary"])
+        try await store.upsertTheme(theme)
+        try await store.saveDiscoveryCache(DiscoveryCacheEntry(
+            queryKey: "t_fresh_disc::space documentary",
+            themeId: theme.themeId,
+            videoIds: ["old_cached_vid"],
+            cachedAt: Self.fixedTimestamp
+        ))
+
+        let searchCallRecorder = RequestRecorder()
+        let (session, sessionId) = MockURLProtocol.makeSession { request in
+            recorder.record(request)
+            let url = try #require(request.url)
+            let query = queryDictionary(for: request)
+            if url.path.hasSuffix("/search") {
+                searchCallRecorder.record(request)
+                switch searchCallRecorder.count {
+                case 1:
+                    return try makeJSONResponse(url: url, jsonObject: [
+                        "nextPageToken": "disc_p2",
+                        "items": [["id": ["kind": "youtube#video", "videoId": "fresh_1"]]]
+                    ])
+                case 2:
+                    return try makeJSONResponse(url: url, jsonObject: [
+                        "items": [["id": ["kind": "youtube#video", "videoId": "fresh_2"]]]
+                    ])
+                default:
+                    return try makeJSONResponse(url: url, jsonObject: [
+                        "items": [["id": ["kind": "youtube#video", "videoId": "fresh_3"]]]
+                    ])
+                }
+            } else if url.path.hasSuffix("/videos") {
+                let ids = (query["id"] ?? "").split(separator: ",").map(String.init)
+                let items = ids.map { vid in
+                    makeVideoItemJSON(id: vid, channelId: "UC_DISC_\(vid)", duration: "PT25M", viewCount: "50000")
+                }
+                return try makeJSONResponse(url: url, jsonObject: ["items": items])
+            }
+            throw DomainError.networkError("Unexpected path: \(url.path)")
+        }
+        defer { MockURLProtocol.unregister(sessionId: sessionId) }
+
+        let client = YouTubeDataAPIClient(auth: auth, store: store, session: session, clock: clock, baseURL: Self.testBaseURL)
+
+        let r1 = try await client.discoverVideos(forTheme: theme, preferSubscribedRatio: 0.5, forceRefresh: true)
+        #expect(r1.map(\.videoId) == ["fresh_1"])
+        #expect(r1.first?.discoveryThemeId == theme.themeId)
+
+        let r2 = try await client.discoverVideos(forTheme: theme, preferSubscribedRatio: 0.5, forceRefresh: true)
+        #expect(r2.map(\.videoId) == ["fresh_2"])
+
+        let r3 = try await client.discoverVideos(forTheme: theme, preferSubscribedRatio: 0.5, forceRefresh: true)
+        #expect(r3.map(\.videoId) == ["fresh_3"])
+
+        let searchReqs = recorder.requests(matchingPathSuffix: "/search")
+        #expect(searchReqs.count == 3)
+        let q1 = queryDictionary(for: searchReqs[0])
+        let q2 = queryDictionary(for: searchReqs[1])
+        let q3 = queryDictionary(for: searchReqs[2])
+        #expect(q1["order"] == "relevance")
+        #expect(q1["pageToken"] == nil)
+        #expect(q2["order"] == "relevance")
+        #expect(q2["pageToken"] == "disc_p2")
+        #expect(q3["order"] == "date")
+        #expect(q3["pageToken"] == nil)
+    }
 }

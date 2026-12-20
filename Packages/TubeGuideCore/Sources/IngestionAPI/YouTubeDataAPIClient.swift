@@ -37,12 +37,31 @@ public actor YouTubeDataAPIClient: YouTubeDataAPIClienting {
 
     private static let subscriptionsPageSize = 50
     private static let maxSubscriptionPages = 200
+    private static let playlistItemsPageSize = 50
     private static let videosBatchSize = 50
     private static let searchMaxResults = 25
 
     private static let subscriptionsQuotaCost = 1
+    private static let playlistItemsQuotaCost = 1
     private static let videosQuotaCost = 1
     private static let searchQuotaCost = 100
+
+    private static let uploadsCursorSettingKey = "yt_uploads_cursor_v1"
+    private static let discoveryCursorSettingKey = "yt_discovery_cursor_v1"
+    private static let discoveryOrders = ["relevance", "date", "viewCount"]
+    private static let maxDiscoveryPagesPerOrder = 3
+
+    private struct UploadsCursor: Codable, Sendable {
+        var nextPageToken: String?
+        var lastFetchedAt: Int
+        var exhausted: Bool
+    }
+
+    private struct DiscoveryCursor: Codable, Sendable {
+        var nextPageToken: String?
+        var orderIndex: Int
+        var pageCount: Int
+    }
 
     private enum RemoteQuotaErrorKind: Sendable {
         case none
@@ -279,9 +298,234 @@ public actor YouTubeDataAPIClient: YouTubeDataAPIClienting {
         return (cached, newlyFetched)
     }
 
+    // MARK: - Deeper Back-Catalog Uploads (playlistItems.list)
+
+    /// Converts a canonical YouTube channel ID (`UC...`) to its uploads playlist ID (`UU...`).
+    public static func uploadsPlaylistId(forChannelId channelId: String) -> String? {
+        let trimmed = channelId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count > 2, trimmed.hasPrefix("UC") else {
+            return nil
+        }
+        return "UU" + trimmed.dropFirst(2)
+    }
+
+    /// Pulls deeper historical upload pages via `playlistItems.list` (1 unit per 50 video IDs)
+    /// using persisted per-channel cursors so repeated regenerations steadily expand the local
+    /// catalog without re-fetching page 1.
+    public func fetchDeeperUploads(
+        forChannels channels: [Channel],
+        maxChannels: Int = 25
+    ) async throws -> (channelsFetched: Int, newlyFetched: [Video]) {
+        guard maxChannels > 0 else {
+            return (0, [])
+        }
+
+        var seenChannelIds: Set<String> = []
+        var eligible: [(channel: Channel, playlistId: String)] = []
+        eligible.reserveCapacity(channels.count)
+        for channel in channels where !channel.isBlocked {
+            guard seenChannelIds.insert(channel.channelId).inserted,
+                  let playlistId = Self.uploadsPlaylistId(forChannelId: channel.channelId) else {
+                continue
+            }
+            eligible.append((channel: channel, playlistId: playlistId))
+        }
+        guard !eligible.isEmpty else {
+            return (0, [])
+        }
+
+        var cursors = await loadUploadsCursors()
+        let allExhausted = eligible.allSatisfy { cursors[$0.channel.channelId]?.exhausted == true }
+        if allExhausted {
+            for item in eligible {
+                var reset = cursors[item.channel.channelId] ?? UploadsCursor(
+                    nextPageToken: nil,
+                    lastFetchedAt: 0,
+                    exhausted: false
+                )
+                reset.nextPageToken = nil
+                reset.exhausted = false
+                cursors[item.channel.channelId] = reset
+            }
+        } else {
+            eligible = eligible.filter { cursors[$0.channel.channelId]?.exhausted != true }
+        }
+
+        eligible.sort { lhs, rhs in
+            let leftCursor = cursors[lhs.channel.channelId]
+            let rightCursor = cursors[rhs.channel.channelId]
+            let leftFetched = leftCursor?.lastFetchedAt ?? 0
+            let rightFetched = rightCursor?.lastFetchedAt ?? 0
+            if leftFetched != rightFetched {
+                return leftFetched < rightFetched
+            }
+            return lhs.channel.channelId < rhs.channel.channelId
+        }
+
+        let batchLimit = min(maxChannels, eligible.count)
+        let nowUnix = clock.nowUnix
+        var collectedVideoIds: [String] = []
+        var seenVideoIds: Set<String> = []
+        var channelsFetched = 0
+        var consecutiveErrors = 0
+        var cursorsDirty = false
+
+        for item in eligible.prefix(batchLimit) {
+            try Task.checkCancellation()
+            let existingCursor = cursors[item.channel.channelId]
+            var queryItems = [
+                URLQueryItem(name: "part", value: "contentDetails"),
+                URLQueryItem(name: "playlistId", value: item.playlistId),
+                URLQueryItem(name: "maxResults", value: String(Self.playlistItemsPageSize))
+            ]
+            if let token = existingCursor?.nextPageToken.flatMap(Self.nonEmptyTrimmed) {
+                queryItems.append(URLQueryItem(name: "pageToken", value: token))
+            }
+
+            do {
+                let data = try await performAuthorizedGET(
+                    pathComponent: "playlistItems",
+                    queryItems: queryItems,
+                    operation: "playlistItems.list",
+                    quotaCost: Self.playlistItemsQuotaCost,
+                    isSearch: false
+                )
+                let response = try decodeResponse(
+                    YouTubePlaylistItemListResponse.self,
+                    from: data,
+                    operation: "playlistItems.list"
+                )
+                consecutiveErrors = 0
+                channelsFetched += 1
+
+                for entry in response.items {
+                    if let videoId = Self.nonEmptyTrimmed(entry.contentDetails?.videoId),
+                       seenVideoIds.insert(videoId).inserted {
+                        collectedVideoIds.append(videoId)
+                    }
+                }
+
+                let nextToken = Self.nonEmptyTrimmed(response.nextPageToken)
+                cursors[item.channel.channelId] = UploadsCursor(
+                    nextPageToken: nextToken,
+                    lastFetchedAt: nowUnix,
+                    exhausted: nextToken == nil
+                )
+                cursorsDirty = true
+            } catch is CancellationError {
+                if cursorsDirty {
+                    await saveUploadsCursors(cursors, updatedAt: nowUnix)
+                }
+                throw CancellationError()
+            } catch DomainError.quotaExceeded {
+                if cursorsDirty {
+                    await saveUploadsCursors(cursors, updatedAt: nowUnix)
+                }
+                break
+            } catch DomainError.authenticationRequired {
+                if cursorsDirty {
+                    await saveUploadsCursors(cursors, updatedAt: nowUnix)
+                }
+                throw DomainError.authenticationRequired
+            } catch DomainError.authenticationFailed(let message) {
+                if cursorsDirty {
+                    await saveUploadsCursors(cursors, updatedAt: nowUnix)
+                }
+                throw DomainError.authenticationFailed(message)
+            } catch DomainError.networkError(let message) where message.contains("HTTP 404") {
+                cursors[item.channel.channelId] = UploadsCursor(
+                    nextPageToken: nil,
+                    lastFetchedAt: nowUnix,
+                    exhausted: true
+                )
+                cursorsDirty = true
+                consecutiveErrors = 0
+            } catch {
+                consecutiveErrors += 1
+                if consecutiveErrors >= 3 {
+                    break
+                }
+            }
+        }
+
+        if cursorsDirty {
+            await saveUploadsCursors(cursors, updatedAt: nowUnix)
+        }
+
+        guard !collectedVideoIds.isEmpty else {
+            return (channelsFetched, [])
+        }
+
+        do {
+            let enriched = try await enrichUncachedVideos(videoIds: collectedVideoIds)
+            return (channelsFetched, enriched.newlyFetched)
+        } catch DomainError.quotaExceeded {
+            return (channelsFetched, [])
+        }
+    }
+
+    private func loadUploadsCursors() async -> [String: UploadsCursor] {
+        guard let stored = try? await store.fetchSetting(key: Self.uploadsCursorSettingKey),
+              let data = stored.valueJSON.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode([String: UploadsCursor].self, from: data) else {
+            return [:]
+        }
+        return decoded
+    }
+
+    private func saveUploadsCursors(_ cursors: [String: UploadsCursor], updatedAt: Int) async {
+        guard let data = try? JSONEncoder().encode(cursors),
+              let json = String(data: data, encoding: .utf8) else {
+            return
+        }
+        try? await store.saveSetting(
+            key: Self.uploadsCursorSettingKey,
+            valueJSON: json,
+            updatedAt: updatedAt
+        )
+    }
+
+    private func loadDiscoveryCursors() async -> [String: DiscoveryCursor] {
+        guard let stored = try? await store.fetchSetting(key: Self.discoveryCursorSettingKey),
+              let data = stored.valueJSON.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode([String: DiscoveryCursor].self, from: data) else {
+            return [:]
+        }
+        return decoded
+    }
+
+    private func saveDiscoveryCursors(_ cursors: [String: DiscoveryCursor], updatedAt: Int) async {
+        guard let data = try? JSONEncoder().encode(cursors),
+              let json = String(data: data, encoding: .utf8) else {
+            return
+        }
+        try? await store.saveSetting(
+            key: Self.discoveryCursorSettingKey,
+            valueJSON: json,
+            updatedAt: updatedAt
+        )
+    }
+
     // MARK: - Topic Discovery (48h Cache + 3000-Unit Daily Search Ceiling)
 
     public func discoverVideos(forTheme theme: Theme, preferSubscribedRatio: Double) async throws -> [Video] {
+        try await discoverVideos(
+            forTheme: theme,
+            preferSubscribedRatio: preferSubscribedRatio,
+            forceRefresh: false,
+            maxQueries: nil
+        )
+    }
+
+    /// Discovers non-subscribed theme videos via `search.list`. When `forceRefresh` is `true`,
+    /// bypasses the 48-hour cache and advances persisted `pageToken` / `order` cursors
+    /// (`relevance` -> `date` -> `viewCount`) to pull genuinely fresh candidate IDs.
+    public func discoverVideos(
+        forTheme theme: Theme,
+        preferSubscribedRatio: Double,
+        forceRefresh: Bool,
+        maxQueries: Int? = nil
+    ) async throws -> [Video] {
         guard preferSubscribedRatio < 1.0 else {
             return []
         }
@@ -291,27 +535,64 @@ public actor YouTubeDataAPIClient: YouTubeDataAPIClienting {
             return []
         }
 
+        var discoveryCursors = forceRefresh ? await loadDiscoveryCursors() : [:]
+        var discoveryCursorsDirty = false
+        let queriesToRun: [(trimmed: String, normalized: String)]
+        if let maxQueries, maxQueries > 0, maxQueries < normalizedQueries.count {
+            let rotationKey = "rotation::\(theme.themeId)"
+            let startIdx = (discoveryCursors[rotationKey]?.orderIndex ?? 0) % normalizedQueries.count
+            var rotated: [(trimmed: String, normalized: String)] = []
+            rotated.reserveCapacity(maxQueries)
+            for offset in 0..<maxQueries {
+                rotated.append(normalizedQueries[(startIdx + offset) % normalizedQueries.count])
+            }
+            queriesToRun = rotated
+            if forceRefresh {
+                discoveryCursors[rotationKey] = DiscoveryCursor(
+                    nextPageToken: nil,
+                    orderIndex: (startIdx + maxQueries) % normalizedQueries.count,
+                    pageCount: 0
+                )
+                discoveryCursorsDirty = true
+            }
+        } else {
+            queriesToRun = normalizedQueries
+        }
+
         var orderedVideoIds: [String] = []
         var seenVideoIds: Set<String> = []
         var idsNeedingEnrichment: [String] = []
         var seenIdsNeedingEnrichment: Set<String> = []
 
-        for query in normalizedQueries {
+        for query in queriesToRun {
             let queryKey = Self.discoveryCacheKey(themeId: theme.themeId, normalizedQuery: query.normalized)
             let foundIds: [String]
 
-            if let cached = try await store.fetchDiscoveryCache(queryKey: queryKey),
+            if !forceRefresh,
+               let cached = try await store.fetchDiscoveryCache(queryKey: queryKey),
                clock.nowUnix - cached.cachedAt < ConfigConstants.discoveryCacheTTLSec
             {
                 foundIds = cached.videoIds
             } else {
-                let queryItems = [
+                var queryItems = [
                     URLQueryItem(name: "part", value: "snippet"),
                     URLQueryItem(name: "type", value: "video"),
                     URLQueryItem(name: "videoEmbeddable", value: "true"),
                     URLQueryItem(name: "maxResults", value: String(Self.searchMaxResults)),
                     URLQueryItem(name: "q", value: query.trimmed)
                 ]
+                var activeCursor = discoveryCursors[queryKey] ?? DiscoveryCursor(
+                    nextPageToken: nil,
+                    orderIndex: 0,
+                    pageCount: 0
+                )
+                if forceRefresh {
+                    let order = Self.discoveryOrders[activeCursor.orderIndex % Self.discoveryOrders.count]
+                    queryItems.append(URLQueryItem(name: "order", value: order))
+                    if let token = activeCursor.nextPageToken.flatMap(Self.nonEmptyTrimmed) {
+                        queryItems.append(URLQueryItem(name: "pageToken", value: token))
+                    }
+                }
 
                 let data = try await performAuthorizedGET(
                     pathComponent: "search",
@@ -326,6 +607,20 @@ public actor YouTubeDataAPIClient: YouTubeDataAPIClienting {
                     Self.nonEmptyTrimmed(item.id?.videoId)
                 })
 
+                if forceRefresh {
+                    let nextToken = Self.nonEmptyTrimmed(response.nextPageToken)
+                    if let nextToken, activeCursor.pageCount + 1 < Self.maxDiscoveryPagesPerOrder {
+                        activeCursor.nextPageToken = nextToken
+                        activeCursor.pageCount += 1
+                    } else {
+                        activeCursor.nextPageToken = nil
+                        activeCursor.pageCount = 0
+                        activeCursor.orderIndex = (activeCursor.orderIndex + 1) % Self.discoveryOrders.count
+                    }
+                    discoveryCursors[queryKey] = activeCursor
+                    discoveryCursorsDirty = true
+                }
+
                 let entry = DiscoveryCacheEntry(
                     queryKey: queryKey,
                     themeId: theme.themeId,
@@ -338,6 +633,10 @@ public actor YouTubeDataAPIClient: YouTubeDataAPIClienting {
             for videoId in foundIds where seenVideoIds.insert(videoId).inserted {
                 orderedVideoIds.append(videoId)
             }
+        }
+
+        if discoveryCursorsDirty {
+            await saveDiscoveryCursors(discoveryCursors, updatedAt: clock.nowUnix)
         }
 
         guard !orderedVideoIds.isEmpty else {

@@ -632,6 +632,35 @@ curl -X POST "$TG_URL/api/v1/player/subscribe" \
 
 ---
 
+### 23. Regenerate Channel Lineup (Fresh Videos)
+`POST /api/v1/guide/regenerate`
+
+Fetches fresh YouTube content (RSS updates, deeper back-catalog uploads via `playlistItems.list`, and paginated/rotated discovery queries when discovery is enabled) and shuffles out the current lineup for a completely fresh list of videos. Omit the body to regenerate every active channel, or scope to a single channel with `themeId` or `channelNumber`.
+
+**Example Body (all fields optional):**
+```json
+{
+  "themeId": "starter-science-space",
+  "fetchFresh": true
+}
+```
+
+**`curl` example (regenerate all channels, no body):**
+```bash
+curl -X POST "$TG_URL/api/v1/guide/regenerate" \
+  -H "Authorization: Bearer $TG_TOKEN"
+```
+
+**`curl` example (regenerate channel 6 from local cache only):**
+```bash
+curl -X POST "$TG_URL/api/v1/guide/regenerate" \
+  -H "Authorization: Bearer $TG_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"channelNumber": 6, "fetchFresh": false}'
+```
+
+---
+
 ## Standard Command Response & Error Format
 
 Every `POST` command returns `200 OK` with the updated `status` snapshot so Bitfocus Companion variables stay in sync:

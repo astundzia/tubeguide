@@ -12,6 +12,7 @@ A macOS app that turns your YouTube subscriptions into an old-school cable TV gu
 - **Numbered themed channels** (`CH 02`, `CH 04`, `CH 06`, etc.) with a 24-hour scrolling Electronic Program Guide (EPG).
 - **Split-Deck and native macOS Full Screen:** Watch in the top-left 16:9 player with the live video description, next-up preview, and SponsorBlock log beside it, or **double-click the video** (or hit `F`) to go into real macOS Full Screen and back without reloading or resetting the video position. Includes a slide-up Mini-Guide (`G`), channel-surf banner, and `0-9` channel number tuning.
 - **Automatic startup channel refresh:** If you open TubeGuide and any channels are empty or have less than 3 hours of queued content, it immediately starts refreshing them (RSS feeds, local cache, and discovery when enabled) and shows live progress in the bottom status bar.
+- **Full lineup regeneration (`New Lineup`):** Click **New Lineup** in the top bar (or right-click any channel row → **Regenerate Channel Lineup**) to pull deeper back-catalog uploads (`playlistItems.list`), advance paginated discovery queries (`relevance` → `date` → `viewCount`), and shuffle out the current schedule for a completely fresh set of videos.
 - **Mid-video resume & end-screen skip:** Close the app mid-video and reopening puts the TV Guide right back on that channel and timestamp (even if SponsorBlock has a `0:00` intro segment). Optional settings let you resume partially watched videos you started earlier (even months ago) and skip the last few seconds before YouTube's "Recommended for you" end-screen while still marking the video 100% watched. Also automatically recovers if video frames freeze after buffering while audio keeps going.
 - **Untuned channels stay paused:** Any channel you aren't tuned into stays frozen at `0:00` so videos never get marked watched behind your back. If you start a video and switch away, the timeline shows how much time is actually left on it.
 - **On-video controls:** Volume slider and mute (`M`), closed captions toggle (`C`), **Thumbs Up / Thumbs Down** rating buttons, **Subscribe / Unsubscribe** button right on the player, live-edge jump for livestreams, and AirPlay 2 output selection.
@@ -141,6 +142,7 @@ Every request must include `Authorization: Bearer <token>`. Missing or wrong tok
 | `POST` | `/api/v1/player/audio-norm` | Cycle volume normalization mode |
 | `POST` | `/api/v1/player/voice-enhance` | Cycle AI voice isolation / dialogue clarity mode |
 | `POST` | `/api/v1/player/subscribe` | Toggle subscribe / unsubscribe on current channel |
+| `POST` | `/api/v1/guide/regenerate` | Regenerate all channels with a completely fresh lineup of videos |
 
 **Status & JSON-Parameterized Endpoints:**
 
@@ -159,6 +161,7 @@ Every request must include `Authorization: Bearer <token>`. Missing or wrong tok
 | `POST` | `/api/v1/player/subscribe` | `{"subscribed": true \| false, "channelId": "..."}` | Explicitly subscribe/unsubscribe on current (or specified) channel |
 | `POST` | `/api/v1/player/record-history` | `{"enabled": true \| false}` | Explicitly enable or pause watch history recording |
 | `POST` | `/api/v1/player/mark-watched` | `{"videoId": "..."}` | Mark a specific video (or active video) 100% watched |
+| `POST` | `/api/v1/guide/regenerate` | `{"themeId": "...", "channelNumber": 6, "fetchFresh": true}` | Regenerate all channels (or one channel) with fresh videos |
 
 ### Example `curl` commands
 

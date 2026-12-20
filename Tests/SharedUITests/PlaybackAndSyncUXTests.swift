@@ -854,4 +854,69 @@ struct PlaybackAndSyncUXTests {
         #expect(vm.activeSlot?.segments.map(\.segmentUUID) == ["b-intro", "b-sponsor"])
         #expect(try await store.fetchSponsorFetchMetadata(forVideo: "vid_surf_B")?.queriedAllCategories == true)
     }
+
+    @Test("GuideViewModel.regenerateGuide replaces all channels and regenerateChannel preserves unrelated active playback")
+    @MainActor
+    func guideViewModelRegenerateAllAndSingleChannel() async throws {
+        let store = try SQLiteDatabaseStore(inMemory: true)
+        let now = 1_765_960_000
+        let clock = FixedClock(nowUnix: now)
+        let scheduler = EPGScheduler(store: store, segmentProvider: MockSegmentProvider(), prefetchSponsorBlockOnSchedule: false)
+
+        let tA = TestFixtures.theme(id: "t-a", channelNumber: 2, name: "Alpha", maxDurationSec: 14_400)
+        let tB = TestFixtures.theme(id: "t-b", channelNumber: 4, name: "Beta", maxDurationSec: 14_400)
+        try await store.upsertTheme(tA)
+        try await store.upsertTheme(tB)
+
+        for i in 0..<3 {
+            try await store.upsertChannel(TestFixtures.channel(id: "UC_A_\(i)", isSubscribed: true))
+            try await store.assignChannel("UC_A_\(i)", toTheme: tA.themeId)
+            try await store.upsertChannel(TestFixtures.channel(id: "UC_B_\(i)", isSubscribed: true))
+            try await store.assignChannel("UC_B_\(i)", toTheme: tB.themeId)
+        }
+        for i in 0..<30 {
+            try await store.upsertVideo(TestFixtures.video(
+                id: "va_\(i)",
+                channelId: "UC_A_\(i % 3)",
+                publishedAt: now - (i + 1) * 1800,
+                rawDurationSec: 10_800
+            ))
+            try await store.upsertVideo(TestFixtures.video(
+                id: "vb_\(i)",
+                channelId: "UC_B_\(i % 3)",
+                publishedAt: now - (i + 1) * 1800,
+                rawDurationSec: 10_800
+            ))
+        }
+        try await store.saveCurationSettings(CurationSettings(preferSubscribedRatio: 1.0, dynamicCreatorVariety: true), updatedAt: now)
+
+        let vm = GuideViewModel(store: store, scheduler: scheduler, clock: clock, autoTuneOnLoad: true)
+        await vm.loadGuide(ensureSchedule: true)
+
+        let initialAIds = Set((vm.slotsByTheme[tA.themeId] ?? []).map(\.video.videoId))
+        let initialBIds = Set((vm.slotsByTheme[tB.themeId] ?? []).map(\.video.videoId))
+        #expect(initialAIds.count == 8)
+        #expect(initialBIds.count == 8)
+        let initialActiveId = try #require(vm.activeSlot?.video.videoId)
+        let initialRequestId = vm.playbackRequestId
+        #expect(vm.activeThemeId == tA.themeId)
+
+        // Regenerating non-active channel B must NOT interrupt active playback on channel A
+        await vm.regenerateChannel(themeId: tB.themeId, seed: 101)
+        let afterSingleBIds = Set((vm.slotsByTheme[tB.themeId] ?? []).map(\.video.videoId))
+        #expect(afterSingleBIds.count == 8)
+        #expect(afterSingleBIds.intersection(initialBIds).isEmpty)
+        #expect(vm.activeSlot?.video.videoId == initialActiveId)
+        #expect(vm.playbackRequestId == initialRequestId)
+
+        // Regenerating ALL channels replaces both A and B with fresh videos
+        await vm.regenerateGuide(seed: 202)
+        let afterAllAIds = Set((vm.slotsByTheme[tA.themeId] ?? []).map(\.video.videoId))
+        let afterAllBIds = Set((vm.slotsByTheme[tB.themeId] ?? []).map(\.video.videoId))
+        #expect(afterAllAIds.count == 8)
+        #expect(afterAllBIds.count == 8)
+        #expect(afterAllAIds.intersection(initialAIds).isEmpty)
+        #expect(afterAllBIds.intersection(afterSingleBIds).isEmpty)
+        #expect(vm.activeSlot?.video.videoId != initialActiveId)
+    }
 }

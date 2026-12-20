@@ -335,6 +335,8 @@ public protocol EPGScheduling: Sendable {
     func ensureRollingSchedule(now: Int, preservingActiveVideo: (themeId: String, videoId: String)?) async throws
     func rebuildSchedule(now: Int) async throws
     func rebuildSchedule(forTheme themeId: String, now: Int) async throws
+    func regenerateSchedule(now: Int, seed: UInt64?) async throws
+    func regenerateSchedule(forTheme themeId: String, now: Int, seed: UInt64?) async throws
     func skipCurrentVideo(themeId: String, videoId: String, watchedSec: Int, now: Int) async throws -> CurationUndoAction
     func skipCurrentVideo(themeId: String, videoId: String, scope: VideoSkipScope, now: Int) async throws -> CurationUndoAction
     func dismissVideo(themeId: String, videoId: String, now: Int) async throws -> CurationUndoAction
@@ -350,6 +352,24 @@ public extension EPGScheduling {
         preservingActiveVideo: (themeId: String, videoId: String)?
     ) async throws {
         try await ensureRollingSchedule(now: now)
+    }
+
+    func regenerateSchedule(now: Int, seed: UInt64?) async throws {
+        _ = seed
+        try await rebuildSchedule(now: now)
+    }
+
+    func regenerateSchedule(forTheme themeId: String, now: Int, seed: UInt64?) async throws {
+        _ = seed
+        try await rebuildSchedule(forTheme: themeId, now: now)
+    }
+
+    func regenerateSchedule(now: Int) async throws {
+        try await regenerateSchedule(now: now, seed: nil)
+    }
+
+    func regenerateSchedule(forTheme themeId: String, now: Int) async throws {
+        try await regenerateSchedule(forTheme: themeId, now: now, seed: nil)
     }
 
     func skipCurrentVideo(

@@ -1512,6 +1512,282 @@ final class AppContainer {
         markLocalScheduleMutationAndPublishSnapshot()
     }
 
+    /// Regenerates all active channels (or a single `themeId`) with a completely fresh list of
+    /// videos: pulls uncached RSS uploads, deeper back-catalog uploads (`playlistItems.list`),
+    /// and fresh paginated/rotated discovery queries (when discovery is enabled), then shuffles
+    /// out previously scheduled videos via `EPGScheduler.regenerateSchedule`.
+    func handleRegenerateGuideAction(
+        themeId: String? = nil,
+        fetchFreshFromYouTube: Bool = true
+    ) async {
+        guard !isShutDown else { return }
+        if let existingTask = inFlightGuideSyncTask {
+            try? await existingTask.value
+            return
+        }
+        let task = Task<Void, Error> { @MainActor [weak self] in
+            guard let self else { return }
+            await self.performRegenerateGuideAction(
+                themeId: themeId,
+                fetchFreshFromYouTube: fetchFreshFromYouTube
+            )
+        }
+        inFlightGuideSyncTask = task
+        defer { inFlightGuideSyncTask = nil }
+        try? await task.value
+    }
+
+    private func performRegenerateGuideAction(
+        themeId: String?,
+        fetchFreshFromYouTube: Bool
+    ) async {
+        guideViewModel.beginExternalLoading()
+        defer { guideViewModel.endExternalLoading() }
+
+        let targetTheme: Theme?
+        if let themeId {
+            targetTheme = try? await store.fetchTheme(id: themeId)
+            guard targetTheme != nil else {
+                guideViewModel.errorMessage = "Channel not found."
+                return
+            }
+        } else {
+            targetTheme = nil
+        }
+
+        let targetLabel = targetTheme?.name ?? "all channels"
+        let footerPrefix = targetTheme.map { "Regenerating \($0.name)" } ?? "Generating new lineup"
+        var signedInOAuth = isOAuthSignedIn
+        if fetchFreshFromYouTube && !signedInOAuth {
+            signedInOAuth = await authService.isSignedIn()
+        }
+        let shouldFetchRemote = fetchFreshFromYouTube && signedInOAuth
+
+        var steps: [(id: String, title: String)] = []
+        if shouldFetchRemote {
+            steps.append((id: "rss", title: "Latest Channel Feeds"))
+            steps.append((id: "catalog", title: "Deeper Back-Catalog Uploads"))
+            steps.append((id: "discovery", title: "Fresh Discovery Queries"))
+        }
+        steps.append((id: "epg", title: "Shuffle Fresh Lineup"))
+
+        syncActivityTracker.beginPipeline(
+            headline: "Generating a completely new video lineup for \(targetLabel)…",
+            steps: steps,
+            footerPrefix: footerPrefix
+        )
+
+        var newlyFetchedCount = 0
+
+        if shouldFetchRemote {
+            let nowUnix = Int(Date().timeIntervalSince1970)
+            let allSubscribed = (try? await store.fetchSubscribedChannels()) ?? []
+            let targetChannels: [Channel]
+            if let targetTheme {
+                let assignedIds = (try? await store.fetchChannelIds(forTheme: targetTheme.themeId)) ?? []
+                targetChannels = allSubscribed.filter { assignedIds.contains($0.channelId) }
+            } else {
+                targetChannels = allSubscribed
+            }
+
+            // 1. Zero-quota RSS poll for newest uploads
+            if !targetChannels.isEmpty {
+                syncActivityTracker.updateStep(
+                    id: "rss",
+                    state: .running,
+                    detail: "Checking \(targetChannels.count) channel feeds for newest uploads…",
+                    progressFraction: 0.4
+                )
+                let pollResults = await rssPoller.pollChannels(targetChannels)
+                lastRSSPollCompletedAt = nowUnix
+                var rssCandidateIds: [String] = []
+                var seenRssIds: Set<String> = []
+                for result in pollResults {
+                    if case .updated(let stubs, let etag, let lastModified) = result.status {
+                        try? await store.updateChannelRSSMetadata(
+                            channelId: result.channelId,
+                            etag: etag,
+                            lastModified: lastModified,
+                            lastPolledAt: result.polledAt
+                        )
+                        for stub in stubs where seenRssIds.insert(stub.videoId).inserted {
+                            rssCandidateIds.append(stub.videoId)
+                        }
+                    }
+                }
+                if !rssCandidateIds.isEmpty {
+                    if let enriched = try? await apiClient.enrichUncachedVideos(videoIds: Array(rssCandidateIds.prefix(300))) {
+                        newlyFetchedCount += enriched.newlyFetched.count
+                    }
+                }
+                syncActivityTracker.updateStep(
+                    id: "rss",
+                    state: .completed,
+                    detail: "Checked \(targetChannels.count) feeds."
+                )
+            } else {
+                syncActivityTracker.updateStep(
+                    id: "rss",
+                    state: .completed,
+                    detail: "No subscribed channels to poll."
+                )
+            }
+
+            // 2. Deeper back-catalog uploads via playlistItems.list (1 unit per 50 video IDs)
+            if !targetChannels.isEmpty {
+                let deepLimit = targetTheme == nil ? 25 : 50
+                syncActivityTracker.updateStep(
+                    id: "catalog",
+                    state: .running,
+                    detail: "Pulling older back-catalog uploads (up to \(min(deepLimit, targetChannels.count)) creators)…",
+                    progressFraction: 0.45
+                )
+                do {
+                    let deepResult = try await apiClient.fetchDeeperUploads(
+                        forChannels: targetChannels,
+                        maxChannels: deepLimit
+                    )
+                    newlyFetchedCount += deepResult.newlyFetched.count
+                    syncActivityTracker.updateStep(
+                        id: "catalog",
+                        state: .completed,
+                        detail: "Scanned \(deepResult.channelsFetched) creators • \(deepResult.newlyFetched.count) new videos cached."
+                    )
+                } catch {
+                    syncActivityTracker.updateStep(
+                        id: "catalog",
+                        state: .failed,
+                        detail: "Back-catalog fetch skipped: \(error.localizedDescription)"
+                    )
+                }
+            } else {
+                syncActivityTracker.updateStep(
+                    id: "catalog",
+                    state: .completed,
+                    detail: "No subscribed channels for back-catalog fetch."
+                )
+            }
+
+            // 3. Fresh paginated/rotated discovery queries (when discovery is enabled)
+            let settings = (try? await store.fetchCurationSettings()) ?? CurationSettings()
+            if settings.preferSubscribedRatio < 1.0 {
+                let candidateThemes: [Theme]
+                if let targetTheme {
+                    candidateThemes = targetTheme.discoveryQueries.isEmpty ? [] : [targetTheme]
+                } else {
+                    let allActive = (try? await store.fetchActiveThemes()) ?? []
+                    let queryable = allActive.filter { !$0.discoveryQueries.isEmpty }
+                    let allVideos = (try? await store.fetchCandidateVideos()) ?? []
+                    var countsByTheme: [String: Int] = [:]
+                    for video in allVideos {
+                        if let discThemeId = video.discoveryThemeId {
+                            countsByTheme[discThemeId, default: 0] += 1
+                        }
+                    }
+                    candidateThemes = Array(
+                        queryable.sorted { lhs, rhs in
+                            let lCount = countsByTheme[lhs.themeId] ?? 0
+                            let rCount = countsByTheme[rhs.themeId] ?? 0
+                            if lCount != rCount { return lCount < rCount }
+                            return lhs.channelNumber < rhs.channelNumber
+                        }.prefix(6)
+                    )
+                }
+
+                if candidateThemes.isEmpty {
+                    syncActivityTracker.updateStep(
+                        id: "discovery",
+                        state: .completed,
+                        detail: "No discovery queries configured."
+                    )
+                } else {
+                    var discThemesUpdated = 0
+                    let perThemeQueries = targetTheme == nil ? 1 : 2
+                    for (idx, theme) in candidateThemes.enumerated() {
+                        let frac = 0.2 + (0.75 * Double(idx + 1) / Double(max(1, candidateThemes.count)))
+                        syncActivityTracker.updateStep(
+                            id: "discovery",
+                            state: .running,
+                            detail: "Discovering fresh videos for \(theme.name)…",
+                            progressFraction: frac
+                        )
+                        do {
+                            let discovered = try await apiClient.discoverVideos(
+                                forTheme: theme,
+                                preferSubscribedRatio: settings.preferSubscribedRatio,
+                                forceRefresh: true,
+                                maxQueries: perThemeQueries
+                            )
+                            if !discovered.isEmpty {
+                                discThemesUpdated += 1
+                                newlyFetchedCount += discovered.count
+                            }
+                        } catch {
+                            syncActivityTracker.appendLog(
+                                stage: "Discovery",
+                                message: "Skipped fresh discovery for \(theme.name): \(error.localizedDescription)",
+                                isError: true
+                            )
+                        }
+                    }
+                    syncActivityTracker.updateStep(
+                        id: "discovery",
+                        state: .completed,
+                        detail: "Refreshed discovery queries for \(discThemesUpdated) theme(s)."
+                    )
+                }
+            } else {
+                syncActivityTracker.updateStep(
+                    id: "discovery",
+                    state: .completed,
+                    detail: "Skipped (subscribed-only mode)."
+                )
+            }
+
+            if newlyFetchedCount > 0, let allStoredVideos = try? await store.fetchAllVideos() {
+                try? await StarterThemesCatalog.assignSubscribedChannels(
+                    allSubscribed,
+                    videos: allStoredVideos,
+                    in: store
+                )
+            }
+        }
+
+        // 4. Shuffle a completely fresh lineup preferring unseen videos
+        syncActivityTracker.updateStep(
+            id: "epg",
+            state: .running,
+            detail: "Shuffling brand-new lineup for \(targetLabel)…",
+            progressFraction: 0.6
+        )
+        if let targetTheme {
+            await guideViewModel.regenerateChannel(themeId: targetTheme.themeId)
+        } else {
+            await guideViewModel.regenerateGuide()
+        }
+
+        if let regenError = guideViewModel.errorMessage {
+            syncActivityTracker.updateStep(id: "epg", state: .failed, detail: regenError)
+            syncActivityTracker.finishPipeline(headline: "Lineup regeneration failed", error: regenError)
+            return
+        }
+
+        settingsViewModel.markScheduleRebuilt()
+        await themeEditorViewModel.load()
+        await settingsViewModel.load(preserveFeedback: true)
+        await sponsorBlockStatsViewModel.load()
+        prefetchSponsorBlockInBackground()
+        markLocalScheduleMutationAndPublishSnapshot()
+
+        let channelCount = targetTheme == nil ? guideViewModel.themes.count : 1
+        let summary = shouldFetchRemote
+            ? "Generated new lineup across \(channelCount) channel(s) (\(newlyFetchedCount) new videos fetched)."
+            : "Shuffled new lineup across \(channelCount) channel(s) from local cache."
+        settingsViewModel.statusMessage = summary
+        syncActivityTracker.updateStep(id: "epg", state: .completed, detail: summary)
+        syncActivityTracker.finishPipeline(headline: summary)
+    }
+
     private func loadLastSubscriptionsSyncAt() async -> Int? {
         guard let stored = try? await store.fetchSetting(key: "last_subscriptions_sync_at") else {
             return nil
@@ -3317,6 +3593,41 @@ private final class AppContainerRemoteAPIHandler: RemoteAPIControlHandler {
         return RemoteAPICommandResult(
             action: "mark-watched",
             message: "Marked \"\(active.video.title)\" as watched (100%).",
+            status: Self.buildStatus(from: container)
+        )
+    }
+
+    func regenerateGuide(
+        themeId: String?,
+        channelNumber: Int?,
+        fetchFresh: Bool
+    ) async throws -> RemoteAPICommandResult {
+        guard let container else {
+            throw RemoteAPIActionError.conflict("TubeGuide app container is unavailable.")
+        }
+        let resolvedThemeId: String?
+        if let themeId {
+            resolvedThemeId = themeId
+        } else if let channelNumber {
+            guard let matched = container.guideViewModel.themes.first(where: { $0.channelNumber == channelNumber }) else {
+                throw RemoteAPIActionError.notFound("Channel number \(channelNumber) not found.")
+            }
+            resolvedThemeId = matched.themeId
+        } else {
+            resolvedThemeId = nil
+        }
+
+        await container.handleRegenerateGuideAction(
+            themeId: resolvedThemeId,
+            fetchFreshFromYouTube: fetchFresh
+        )
+        if let error = container.guideViewModel.errorMessage {
+            throw RemoteAPIActionError.conflict(error)
+        }
+        let scopeLabel = resolvedThemeId != nil ? "channel lineup" : "all channel lineups"
+        return RemoteAPICommandResult(
+            action: "guide-regenerate",
+            message: "Regenerated \(scopeLabel).",
             status: Self.buildStatus(from: container)
         )
     }

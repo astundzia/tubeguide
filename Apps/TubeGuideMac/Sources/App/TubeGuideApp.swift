@@ -228,6 +228,9 @@ struct TubeGuideRootView: View {
                         onRebuildGuide: {
                             Task { await container.handleRebuildGuideAction() }
                         },
+                        onRegenerateGuide: {
+                            Task { await container.handleRegenerateGuideAction() }
+                        },
                         onToggleRecordWatchHistory: {
                             Task { await container.toggleRecordWatchHistory() }
                         },
@@ -264,6 +267,9 @@ struct TubeGuideRootView: View {
                                 },
                                 onSlotAction: { action, slot in
                                     container.handleSlotContextAction(action, slot: slot)
+                                },
+                                onRegenerateChannel: { theme in
+                                    Task { await container.handleRegenerateGuideAction(themeId: theme.themeId) }
                                 },
                                 onOpenSetup: {
                                     if container.isOAuthSignedIn {
@@ -407,6 +413,11 @@ struct TubeGuideRootView: View {
                         } else {
                             await container.handleRebuildGuideAction()
                         }
+                    }
+                },
+                onRegenerateGuide: {
+                    Task {
+                        await container.handleRegenerateGuideAction()
                     }
                 },
                 onRunICloudSync: {

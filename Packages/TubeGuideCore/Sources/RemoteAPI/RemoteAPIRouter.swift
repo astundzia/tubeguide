@@ -20,6 +20,7 @@ public protocol RemoteAPIControlHandler: Sendable {
     func setChannelSubscription(channelId: String?, subscribed: Bool?) async throws -> RemoteAPICommandResult
     func setOrToggleRecordWatchHistory(_ enabled: Bool?) async -> RemoteAPICommandResult
     func markWatched(videoId: String?) async throws -> RemoteAPICommandResult
+    func regenerateGuide(themeId: String?, channelNumber: Int?, fetchFresh: Bool) async throws -> RemoteAPICommandResult
 }
 
 public extension RemoteAPIControlHandler {
@@ -41,6 +42,11 @@ public extension RemoteAPIControlHandler {
 
     func markWatched(videoId: String?) async throws -> RemoteAPICommandResult {
         RemoteAPICommandResult(ok: false, action: "mark-watched", message: "Mark watched control not implemented.")
+    }
+
+    func regenerateGuide(themeId: String?, channelNumber: Int?, fetchFresh: Bool) async throws -> RemoteAPICommandResult {
+        _ = (themeId, channelNumber, fetchFresh)
+        return RemoteAPICommandResult(ok: false, action: "guide-regenerate", message: "Guide regeneration not implemented.")
     }
 }
 
@@ -532,6 +538,15 @@ public enum RemoteAPIRouter {
                 let result = try await handler.markWatched(videoId: nonEmpty(body.videoId))
                 return .json(statusCode: 200, payload: result)
 
+            case ("POST", "/api/v1/guide/regenerate"):
+                let body: RemoteAPIRegenerateGuideRequest = try decodeOptionalJSON(request.body) ?? RemoteAPIRegenerateGuideRequest()
+                let result = try await handler.regenerateGuide(
+                    themeId: nonEmpty(body.themeId),
+                    channelNumber: body.channelNumber,
+                    fetchFresh: body.fetchFresh ?? true
+                )
+                return .json(statusCode: 200, payload: result)
+
             default:
                 if let channelNumber = parseDirectChannelNumberPath(normalizedPath) {
                     if request.method == "POST" {
@@ -624,7 +639,8 @@ public enum RemoteAPIRouter {
              "/api/v1/player/record-history",
              "/api/v1/player/record-history/on",
              "/api/v1/player/record-history/off",
-             "/api/v1/player/mark-watched":
+             "/api/v1/player/mark-watched",
+             "/api/v1/guide/regenerate":
             return "POST"
         default:
             return nil

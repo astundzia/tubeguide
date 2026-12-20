@@ -20,6 +20,7 @@ public struct MainWindowChromeView<
     public let syncActivitySubtitle: String?
     public let onToggleFullScreen: (() -> Void)?
     public let onRebuildGuide: (() -> Void)?
+    public let onRegenerateGuide: (() -> Void)?
     public let onToggleRecordWatchHistory: (() -> Void)?
     public let onSelectSearchSlot: ((EnrichedEPGSlot) -> Void)?
     public let onSelectActiveTheme: ((Theme) -> Void)?
@@ -51,6 +52,7 @@ public struct MainWindowChromeView<
         syncActivitySubtitle: String? = nil,
         onToggleFullScreen: (() -> Void)? = nil,
         onRebuildGuide: (() -> Void)? = nil,
+        onRegenerateGuide: (() -> Void)? = nil,
         onToggleRecordWatchHistory: (() -> Void)? = nil,
         onSelectSearchSlot: ((EnrichedEPGSlot) -> Void)? = nil,
         onSelectActiveTheme: ((Theme) -> Void)? = nil,
@@ -71,6 +73,7 @@ public struct MainWindowChromeView<
         self.syncActivitySubtitle = syncActivitySubtitle
         self.onToggleFullScreen = onToggleFullScreen
         self.onRebuildGuide = onRebuildGuide
+        self.onRegenerateGuide = onRegenerateGuide
         self.onToggleRecordWatchHistory = onToggleRecordWatchHistory
         self.onSelectSearchSlot = onSelectSearchSlot
         self.onSelectActiveTheme = onSelectActiveTheme
@@ -311,7 +314,7 @@ public struct MainWindowChromeView<
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
-            .frame(width: 280)
+            .frame(width: 236)
             .background(
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
                     .fill(BroadcastTheme.surfaceBackground)
@@ -375,6 +378,39 @@ public struct MainWindowChromeView<
                     ? "Record Watch History Enabled"
                     : "Watch History Recording Paused"
             )
+
+            // New Lineup (Fresh Videos) Action
+            Button(action: triggerRegenerateGuide) {
+                HStack(spacing: 6) {
+                    if guideViewModel.isLoading {
+                        ProgressView()
+                            .controlSize(.small)
+                            .scaleEffect(0.75)
+                    } else {
+                        Image(systemName: "shuffle")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(BroadcastTheme.accentBlue)
+                    }
+
+                    Text("New Lineup")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .foregroundStyle(BroadcastTheme.textPrimary)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(BroadcastTheme.accentBlue.opacity(0.16))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(BroadcastTheme.accentBlue.opacity(0.45), lineWidth: 1)
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(guideViewModel.isLoading)
+            .help("Generate a completely new list of videos across all channels (fetches fresh uploads and shuffles out current videos)")
+            .accessibilityLabel("New Lineup")
 
             // Rebuild Guide Action
             Button(action: triggerRebuildGuide) {
@@ -895,6 +931,16 @@ public struct MainWindowChromeView<
         } else {
             Task {
                 await guideViewModel.rebuildGuide()
+            }
+        }
+    }
+
+    private func triggerRegenerateGuide() {
+        if let onRegenerateGuide {
+            onRegenerateGuide()
+        } else {
+            Task {
+                await guideViewModel.regenerateGuide()
             }
         }
     }

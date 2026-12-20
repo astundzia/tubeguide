@@ -1788,4 +1788,177 @@ struct EPGSchedulerTests {
         // Subsequent uncancelled call must acquire and release the gate cleanly
         try await gateSched.ensureRollingSchedule(now: now + 10)
     }
+
+    // MARK: - Full Fresh-Lineup Regeneration
+
+    @Test("regenerateSchedule produces a completely disjoint lineup when unseen videos exist and rebuildSchedule stays deterministic")
+    func regenerateScheduleDisjointAndRebuildDeterministic() async throws {
+        let store = try SQLiteDatabaseStore(inMemory: true)
+        let now = 1_765_900_000
+        let theme = TestFixtures.theme(id: "t_regen", channelNumber: 2, name: "Regen Channel")
+        try await store.upsertTheme(theme)
+
+        var channels: [Channel] = []
+        for i in 0..<4 {
+            channels.append(TestFixtures.channel(id: "UC_RG_\(i)", title: "Creator \(i)", isSubscribed: true, medianViews: 50_000))
+        }
+        try await store.upsertChannels(channels)
+        for ch in channels {
+            try await store.assignChannel(ch.channelId, toTheme: theme.themeId)
+        }
+
+        // 120 videos of 1800s each (60h total; 24h needs 48 videos -> plenty for 2 completely disjoint lineups)
+        var videos: [Video] = []
+        for i in 0..<120 {
+            videos.append(TestFixtures.video(
+                id: "rg_v_\(i)",
+                channelId: "UC_RG_\(i % 4)",
+                publishedAt: now - (i + 1) * 1800,
+                rawDurationSec: 1800,
+                viewCount: 50_000 + i * 500
+            ))
+        }
+        try await store.upsertVideos(videos)
+        try await store.saveCurationSettings(CurationSettings(preferSubscribedRatio: 1.0, dynamicCreatorVariety: true), updatedAt: now)
+
+        let scheduler = EPGScheduler(store: store, segmentProvider: MockSegmentProvider(), prefetchSponsorBlockOnSchedule: false)
+
+        // rebuildSchedule must remain 100% deterministic at the same `now`
+        try await scheduler.rebuildSchedule(now: now)
+        let initialSlots = try await store.fetchSlots(forTheme: theme.themeId, from: now, to: now + 86_400)
+        try await scheduler.rebuildSchedule(now: now)
+        let rebuiltSlots = try await store.fetchSlots(forTheme: theme.themeId, from: now, to: now + 86_400)
+        #expect(initialSlots.count == 48)
+        #expect(rebuiltSlots.map(\.videoId) == initialSlots.map(\.videoId))
+
+        // First regenerateSchedule must produce ZERO overlap with the prior 48-slot lineup
+        let initialIds = Set(initialSlots.map(\.videoId))
+        try await scheduler.regenerateSchedule(now: now)
+        let regen1Slots = try await store.fetchSlots(forTheme: theme.themeId, from: now, to: now + 86_400)
+        let regen1Ids = Set(regen1Slots.map(\.videoId))
+        #expect(regen1Slots.count == 48)
+        #expect(regen1Ids.intersection(initialIds).isEmpty)
+
+        // Second consecutive regenerateSchedule at the exact same `now` produces a different lineup
+        try await scheduler.regenerateSchedule(now: now)
+        let regen2Slots = try await store.fetchSlots(forTheme: theme.themeId, from: now, to: now + 86_400)
+        let regen2Ids = Set(regen2Slots.map(\.videoId))
+        #expect(regen2Slots.count == 48)
+        #expect(regen2Ids.intersection(regen1Ids).isEmpty)
+        #expect(regen2Slots.map(\.videoId) != regen1Slots.map(\.videoId))
+    }
+
+    @Test("regenerateSchedule falls back gracefully to reshuffled prior videos when unseen pool cannot fill 24h")
+    func regenerateScheduleSmallPoolFallback() async throws {
+        let store = try SQLiteDatabaseStore(inMemory: true)
+        let now = 1_765_900_000
+        let theme = TestFixtures.theme(
+            id: "t_small_rg",
+            channelNumber: 4,
+            name: "Small Regen",
+            maxDurationSec: 28_800
+        )
+        try await store.upsertTheme(theme)
+
+        for i in 0..<3 {
+            try await store.upsertChannel(TestFixtures.channel(id: "UC_SM_\(i)", isSubscribed: true, medianViews: 10_000))
+            try await store.assignChannel("UC_SM_\(i)", toTheme: theme.themeId)
+        }
+
+        // Only 6 videos of 6h each (36h total; 24h uses 4 videos, leaving 2 unseen for Pass 1 and 2 reshuffled for Pass 2)
+        var videos: [Video] = []
+        for i in 0..<6 {
+            videos.append(TestFixtures.video(
+                id: "sm_v_\(i)",
+                channelId: "UC_SM_\(i % 3)",
+                publishedAt: now - (i + 1) * 3600,
+                rawDurationSec: 21_600,
+                viewCount: 10_000 + i * 1_000
+            ))
+        }
+        try await store.upsertVideos(videos)
+        // Also add a watched video that must NEVER reappear even during Pass 2 fallback
+        try await store.upsertVideo(TestFixtures.video(
+            id: "sm_watched",
+            channelId: "UC_SM_0",
+            publishedAt: now - 100,
+            rawDurationSec: 21_600,
+            viewCount: 999_999
+        ))
+        try await store.upsertWatchHistory(WatchHistoryEntry(
+            videoId: "sm_watched",
+            watchedAt: now - 50,
+            progressSec: 21_600,
+            percentWatched: 100,
+            allowReplay: false,
+            source: .local
+        ))
+        try await store.saveCurationSettings(CurationSettings(doNotReplayWatched: true, preferSubscribedRatio: 1.0, dynamicCreatorVariety: true), updatedAt: now)
+
+        let scheduler = EPGScheduler(store: store, segmentProvider: MockSegmentProvider(), prefetchSponsorBlockOnSchedule: false)
+        try await scheduler.rebuildSchedule(now: now)
+        let first = try await store.fetchSlots(forTheme: theme.themeId, from: now, to: now + 86_400)
+        let firstIds = Set(first.map(\.videoId))
+        #expect(first.count == 4)
+        #expect(!firstIds.contains("sm_watched"))
+
+        try await scheduler.regenerateSchedule(now: now, seed: 42)
+        let regen = try await store.fetchSlots(forTheme: theme.themeId, from: now, to: now + 86_400)
+        #expect(regen.count == 4)
+        // First 2 slots MUST be the 2 previously unseen videos
+        let unseenIds = Set(videos.map(\.videoId)).subtracting(firstIds)
+        #expect(Set(regen.prefix(2).map(\.videoId)) == unseenIds)
+        #expect(!regen.contains { $0.videoId == "sm_watched" })
+        // No duplicate videos within the regenerated schedule
+        #expect(Set(regen.map(\.videoId)).count == regen.count)
+    }
+
+    @Test("regenerateSchedule(forTheme:) replaces only the requested theme and leaves other themes untouched")
+    func regenerateSingleThemePreservesOtherThemes() async throws {
+        let store = try SQLiteDatabaseStore(inMemory: true)
+        let now = 1_765_900_000
+        let t1 = TestFixtures.theme(id: "t_one", channelNumber: 2, name: "One", maxDurationSec: 14_400)
+        let t2 = TestFixtures.theme(id: "t_two", channelNumber: 4, name: "Two", maxDurationSec: 14_400)
+        try await store.upsertTheme(t1)
+        try await store.upsertTheme(t2)
+
+        for chId in ["UC_T1_A", "UC_T1_B", "UC_T1_C"] {
+            try await store.upsertChannel(TestFixtures.channel(id: chId, isSubscribed: true))
+            try await store.assignChannel(chId, toTheme: t1.themeId)
+        }
+        for chId in ["UC_T2_A", "UC_T2_B", "UC_T2_C"] {
+            try await store.upsertChannel(TestFixtures.channel(id: chId, isSubscribed: true))
+            try await store.assignChannel(chId, toTheme: t2.themeId)
+        }
+        for i in 0..<24 {
+            try await store.upsertVideo(TestFixtures.video(
+                id: "t1_v_\(i)",
+                channelId: ["UC_T1_A", "UC_T1_B", "UC_T1_C"][i % 3],
+                publishedAt: now - (i + 1) * 3600,
+                rawDurationSec: 10_800
+            ))
+            try await store.upsertVideo(TestFixtures.video(
+                id: "t2_v_\(i)",
+                channelId: ["UC_T2_A", "UC_T2_B", "UC_T2_C"][i % 3],
+                publishedAt: now - (i + 1) * 3600,
+                rawDurationSec: 10_800
+            ))
+        }
+        try await store.saveCurationSettings(CurationSettings(preferSubscribedRatio: 1.0, dynamicCreatorVariety: true), updatedAt: now)
+
+        let scheduler = EPGScheduler(store: store, segmentProvider: MockSegmentProvider(), prefetchSponsorBlockOnSchedule: false)
+        try await scheduler.rebuildSchedule(now: now)
+        let t1Before = try await store.fetchSlots(forTheme: t1.themeId, from: now, to: now + 86_400)
+        let t2Before = try await store.fetchSlots(forTheme: t2.themeId, from: now, to: now + 86_400)
+
+        try await scheduler.regenerateSchedule(forTheme: t1.themeId, now: now, seed: 99)
+        let t1After = try await store.fetchSlots(forTheme: t1.themeId, from: now, to: now + 86_400)
+        let t2After = try await store.fetchSlots(forTheme: t2.themeId, from: now, to: now + 86_400)
+
+        #expect(t1Before.count == 8)
+        #expect(t2Before.count == 8)
+        #expect(t1After.count == 8)
+        #expect(Set(t1After.map(\.videoId)).intersection(Set(t1Before.map(\.videoId))).isEmpty)
+        #expect(t2After.map(\.videoId) == t2Before.map(\.videoId))
+    }
 }

@@ -12,6 +12,7 @@ struct RemoteAPITests {
         var isSubscribed = false
         var recordWatchHistory = true
         var lastMarkedWatchedVideoId: String?
+        var lastRegenerateRequest: (themeId: String?, channelNumber: Int?, fetchFresh: Bool)?
         var volume = 0.8
         var activeThemeId = "t-science"
         var audioMode: AudioNormalizationMode = .standardBroadcast
@@ -175,6 +176,12 @@ struct RemoteAPITests {
             lastMarkedWatchedVideoId = videoId ?? "vid_q1"
             lastAction = "mark-watched"
             return RemoteAPICommandResult(action: "mark-watched", message: "Marked watched", status: await getStatus())
+        }
+
+        func regenerateGuide(themeId: String?, channelNumber: Int?, fetchFresh: Bool) async throws -> RemoteAPICommandResult {
+            lastRegenerateRequest = (themeId: themeId, channelNumber: channelNumber, fetchFresh: fetchFresh)
+            lastAction = "guide-regenerate"
+            return RemoteAPICommandResult(action: "guide-regenerate", message: "Regenerated lineup", status: await getStatus())
         }
     }
 
@@ -698,5 +705,49 @@ struct RemoteAPITests {
         #expect(store.load()?.bearerToken == "secret-tok")
         #expect(Darwin.chmod(fileURL.path, mode_t(0o644)) == 0)
         #expect(store.load() == nil)
+    }
+
+    @Test("POST /api/v1/guide/regenerate handles zero-body KISS call, JSON parameters, and returns 405 for GET")
+    func guideRegenerateEndpoint() async throws {
+        let token = "regen-tok-999"
+        let handler = MockControlHandler()
+        let headers = ["Authorization": "Bearer \(token)"]
+
+        // GET -> 405 Method Not Allowed
+        let getResp = await RemoteAPIRouter.handle(
+            RemoteHTTPRequest(method: "GET", path: "/api/v1/guide/regenerate", headers: headers),
+            expectedToken: token,
+            handler: handler
+        )
+        #expect(getResp.statusCode == 405)
+        #expect(getResp.headers["Allow"] == "POST")
+
+        // Zero-body POST -> regenerates all channels with fetchFresh = true
+        let defaultResp = await RemoteAPIRouter.handle(
+            RemoteHTTPRequest(method: "POST", path: "/api/v1/guide/regenerate", headers: headers),
+            expectedToken: token,
+            handler: handler
+        )
+        #expect(defaultResp.statusCode == 200)
+        let firstReq = try #require(await handler.lastRegenerateRequest)
+        #expect(firstReq.themeId == nil)
+        #expect(firstReq.channelNumber == nil)
+        #expect(firstReq.fetchFresh == true)
+
+        // JSON body -> scoped single channel without remote fetch
+        let scopedResp = await RemoteAPIRouter.handle(
+            RemoteHTTPRequest(
+                method: "POST",
+                path: "/api/v1/guide/regenerate",
+                headers: headers,
+                body: Data("{\"themeId\":\"t-science\",\"fetchFresh\":false}".utf8)
+            ),
+            expectedToken: token,
+            handler: handler
+        )
+        #expect(scopedResp.statusCode == 200)
+        let secondReq = try #require(await handler.lastRegenerateRequest)
+        #expect(secondReq.themeId == "t-science")
+        #expect(secondReq.fetchFresh == false)
     }
 }

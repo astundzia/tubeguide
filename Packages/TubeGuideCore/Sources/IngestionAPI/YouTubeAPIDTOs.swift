@@ -147,6 +147,32 @@ internal struct YouTubeVideoItem: Decodable, Sendable {
     let liveStreamingDetails: LiveStreamingDetails?
 }
 
+// MARK: - playlistItems.list
+
+internal struct YouTubePlaylistItemListResponse: Decodable, Sendable {
+    let nextPageToken: String?
+    let items: [YouTubePlaylistItem]
+
+    enum CodingKeys: String, CodingKey {
+        case nextPageToken
+        case items
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.nextPageToken = try container.decodeIfPresent(String.self, forKey: .nextPageToken)
+        self.items = try container.decodeIfPresent([YouTubePlaylistItem].self, forKey: .items) ?? []
+    }
+}
+
+internal struct YouTubePlaylistItem: Decodable, Sendable {
+    struct ContentDetails: Decodable, Sendable {
+        let videoId: String?
+    }
+
+    let contentDetails: ContentDetails?
+}
+
 // MARK: - search.list
 
 internal struct YouTubeSearchListResponse: Decodable, Sendable {

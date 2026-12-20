@@ -76,6 +76,39 @@ public struct DeterministicPRNG: Sendable, Equatable {
         return hash
     }
 
+    /// Variant of `slotSeedPrefix` that mixes an optional regeneration seed so full lineup
+    /// regenerations produce a fresh ordering while keeping `regenerationSeed == nil`
+    /// bit-for-bit identical to the deterministic daily schedule.
+    public static func slotSeedPrefix(
+        utcDateString: String,
+        themeId: String,
+        slotIndex: Int,
+        regenerationSeed: UInt64?
+    ) -> UInt64 {
+        let base = slotSeedPrefix(
+            utcDateString: utcDateString,
+            themeId: themeId,
+            slotIndex: slotIndex
+        )
+        guard let regenSeed = regenerationSeed else {
+            return base
+        }
+        var hash = base
+        hash ^= UInt64(UInt8(ascii: "r"))
+        hash &*= fnvPrime
+        hash ^= 0x1F
+        hash &*= fnvPrime
+        var remaining = regenSeed
+        for _ in 0..<8 {
+            hash ^= remaining & 0xFF
+            hash &*= fnvPrime
+            remaining >>= 8
+        }
+        hash ^= 0x1F
+        hash &*= fnvPrime
+        return hash
+    }
+
     /// Extends a precomputed `slotSeedPrefix` with the `"d"` discriminator domain marker so
     /// per-candidate jitter draws only need to mix each candidate's `videoId`.
     public static func jitterSeedPrefix(fromSlotPrefix slotPrefix: UInt64) -> UInt64 {

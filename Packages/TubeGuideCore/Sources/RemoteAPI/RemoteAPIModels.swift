@@ -396,6 +396,18 @@ public struct RemoteAPIMarkWatchedRequest: Sendable, Codable, Equatable {
     }
 }
 
+public struct RemoteAPIRegenerateGuideRequest: Sendable, Codable, Equatable {
+    public var themeId: String?
+    public var channelNumber: Int?
+    public var fetchFresh: Bool?
+
+    public init(themeId: String? = nil, channelNumber: Int? = nil, fetchFresh: Bool? = nil) {
+        self.themeId = themeId
+        self.channelNumber = channelNumber
+        self.fetchFresh = fetchFresh
+    }
+}
+
 public struct RemoteAPIChannelSummary: Sendable, Codable, Equatable {
     public var themeId: String
     public var channelNumber: Int

@@ -141,6 +141,7 @@ public struct LiveGuideSplitDeckView<PlayerSurface: View>: View {
     public let onToggleAudioNormalization: (() -> Void)?
     public let onMarkCurrentAsWatched: (() -> Void)?
     public let onSlotAction: ((EPGSlotContextAction, EnrichedEPGSlot) -> Void)?
+    public let onRegenerateChannel: ((Theme) -> Void)?
     public let onOpenSetup: (() -> Void)?
     public let timeZone: TimeZone
 
@@ -193,6 +194,7 @@ public struct LiveGuideSplitDeckView<PlayerSurface: View>: View {
         onToggleAudioNormalization: (() -> Void)? = nil,
         onMarkCurrentAsWatched: (() -> Void)? = nil,
         onSlotAction: ((EPGSlotContextAction, EnrichedEPGSlot) -> Void)? = nil,
+        onRegenerateChannel: ((Theme) -> Void)? = nil,
         onOpenSetup: (() -> Void)? = nil,
         @ViewBuilder playerSurface: @escaping () -> PlayerSurface
     ) {
@@ -202,6 +204,7 @@ public struct LiveGuideSplitDeckView<PlayerSurface: View>: View {
         self.onToggleAudioNormalization = onToggleAudioNormalization
         self.onMarkCurrentAsWatched = onMarkCurrentAsWatched
         self.onSlotAction = onSlotAction
+        self.onRegenerateChannel = onRegenerateChannel
         self.onOpenSetup = onOpenSetup
         self.playerSurface = playerSurface
     }
@@ -579,6 +582,19 @@ public struct LiveGuideSplitDeckView<PlayerSurface: View>: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Channel \(theme.formattedChannelNumber), \(theme.name)")
+        .contextMenu {
+            Button {
+                if let onRegenerateChannel {
+                    onRegenerateChannel(theme)
+                } else {
+                    Task {
+                        await guideViewModel.regenerateChannel(themeId: theme.themeId)
+                    }
+                }
+            } label: {
+                Label("Regenerate Channel Lineup", systemImage: "shuffle")
+            }
+        }
     }
 
     // MARK: - Horizontally Positioned Program Row

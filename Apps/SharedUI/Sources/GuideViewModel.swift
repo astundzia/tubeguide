@@ -319,6 +319,68 @@ public final class GuideViewModel {
         }
     }
 
+    /// Regenerates every active channel with a completely fresh lineup of videos, preferring
+    /// unseen videos over the previous upcoming schedule and shuffling with `seed` (or random).
+    public func regenerateGuide(seed: UInt64? = nil) async {
+        beginExternalLoading()
+        errorMessage = nil
+        defer { endExternalLoading() }
+
+        let startTuningGeneration = bumpTuningGeneration()
+
+        do {
+            let now = clock.nowUnix
+            try await scheduler.regenerateSchedule(now: now, seed: seed)
+            lastRollingScheduleRefreshAt = now
+            lastLowQueueRefreshAt = nil
+            try await reloadGuideSnapshot(
+                now: now,
+                forceRetune: autoTuneOnLoad || activeThemeId != nil,
+                preferredThemeId: nil,
+                preferredVideoId: nil,
+                tuneToLiveClock: false,
+                expectedTuningGeneration: startTuningGeneration
+            )
+            if !themesNeedingQueueTopUp(at: now).isEmpty {
+                lastLowQueueRefreshAt = now
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    /// Regenerates a single channel's 24-hour lineup with fresh videos without disrupting
+    /// playback on any other channel.
+    public func regenerateChannel(themeId: String, seed: UInt64? = nil) async {
+        beginExternalLoading()
+        errorMessage = nil
+        defer { endExternalLoading() }
+
+        let isActiveChannel = activeThemeId == themeId
+        let startTuningGeneration = isActiveChannel ? bumpTuningGeneration() : tuningGeneration
+
+        do {
+            let now = clock.nowUnix
+            try await scheduler.regenerateSchedule(forTheme: themeId, now: now, seed: seed)
+            if isActiveChannel {
+                lastRollingScheduleRefreshAt = now
+            }
+            try await reloadGuideSnapshot(
+                now: now,
+                forceRetune: isActiveChannel,
+                preferredThemeId: activeThemeId,
+                preferredVideoId: nil,
+                tuneToLiveClock: isActiveChannel ? false : nil,
+                expectedTuningGeneration: startTuningGeneration
+            )
+            if !themesNeedingQueueTopUp(at: now).isEmpty {
+                lastLowQueueRefreshAt = now
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
     /// Remaining future scheduled queue duration (in seconds) for `themeId` relative to `now`.
     public func remainingQueueSeconds(for themeId: String, at now: Int? = nil) -> Int {
         let refNow = now ?? clock.nowUnix
