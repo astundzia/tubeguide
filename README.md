@@ -10,7 +10,8 @@ A macOS app that turns your YouTube subscriptions into an old-school cable TV gu
 
 **TV Guide & Video Player**
 - **Numbered themed channels** (`CH 02`, `CH 04`, `CH 06`, etc.) with a 24-hour scrolling Electronic Program Guide (EPG).
-- **Split-Deck and native macOS Full Screen:** Watch in the top-left 16:9 player with the live video description, next-up preview, and SponsorBlock log beside it, or hit `F` to go into real macOS Full Screen without reloading or resetting the video position. Includes a slide-up Mini-Guide (`G`), channel-surf banner, and `0-9` channel number tuning.
+- **Split-Deck and native macOS Full Screen:** Watch in the top-left 16:9 player with the live video description, next-up preview, and SponsorBlock log beside it, or **double-click the video** (or hit `F`) to go into real macOS Full Screen and back without reloading or resetting the video position. Includes a slide-up Mini-Guide (`G`), channel-surf banner, and `0-9` channel number tuning.
+- **Automatic startup channel refresh:** If you open TubeGuide and any channels are empty or have less than 3 hours of queued content, it immediately starts refreshing them (RSS feeds, local cache, and discovery when enabled) and shows live progress in the bottom status bar.
 - **Mid-video resume & end-screen skip:** Close the app mid-video and reopening puts the TV Guide right back on that channel and timestamp (even if SponsorBlock has a `0:00` intro segment). Optional settings let you resume partially watched videos you started earlier (even months ago) and skip the last few seconds before YouTube's "Recommended for you" end-screen while still marking the video 100% watched. Also automatically recovers if video frames freeze after buffering while audio keeps going.
 - **Untuned channels stay paused:** Any channel you aren't tuned into stays frozen at `0:00` so videos never get marked watched behind your back. If you start a video and switch away, the timeline shows how much time is actually left on it.
 - **On-video controls:** Volume slider and mute (`M`), closed captions toggle (`C`), **Thumbs Up / Thumbs Down** rating buttons, **Subscribe / Unsubscribe** button right on the player, live-edge jump for livestreams, and AirPlay 2 output selection.
@@ -54,10 +55,14 @@ I wanted that same experience for my YouTube subscriptions on macOS: pick a them
 
 1. Grab the latest `.dmg` or `.zip` from the [GitHub Releases](https://github.com/astundzia/tubeguide/releases) page (Apple Silicon `arm64`, macOS 14+).
 2. Open the `.dmg` and drag **TubeGuide.app** into **Applications**.
-3. Because the precompiled builds are ad-hoc signed (no paid Apple Developer ID cert), Gatekeeper will block it the first time you double-click it. Either right-click **TubeGuide.app** -> **Open** -> **Open**, or run:
-   ```bash
-   xattr -dr com.apple.quarantine /Applications/TubeGuide.app
-   ```
+3. Because the precompiled builds are **ad-hoc signed** (no paid Apple Developer ID certificate or Apple notarization), macOS Gatekeeper blocks downloaded builds on first launch with an *"unverified"* / *"Apple could not verify TubeGuide"* warning. Skipping this warning for downloaded builds requires signing and notarizing with a paid Apple Developer ID. To allow a downloaded build:
+   - **macOS 15 (Sequoia) and newer:** Try opening **TubeGuide.app** once and click **Done** on the warning, then open **System Settings → Privacy & Security**, scroll to **Security**, click **Open Anyway** next to TubeGuide, and confirm.
+   - **macOS 14 (Sonoma):** Right-click **TubeGuide.app** → **Open** → **Open**.
+   - **Faster Terminal option:** Remove the quarantine attribute once:
+     ```bash
+     xattr -dr com.apple.quarantine /Applications/TubeGuide.app
+     ```
+   - **Skip Gatekeeper by building locally:** Compiling from source on your own Mac (`make install` or `make open`, see [Building From Source](#building-from-source)) produces a local bundle with no quarantine attribute, so it opens immediately without the Gatekeeper prompt.
 
 ## Google API Usage & Creating Your `client_secret.json`
 
@@ -203,11 +208,11 @@ Please read [`DISCLAIMER.md`](DISCLAIMER.md) before enabling iCloud auth sync or
 
 | Key | Action |
 | --- | --- |
-| `Space` / `K` | Play / Pause |
+| `Space` / `K` / `Click Video` | Play / Pause |
 | `M` | Mute / Unmute |
 | `Mouse Wheel` | Volume Up / Down (Full Screen) |
 | `C` | Toggle Closed Captions |
-| `F` | Toggle native macOS Full Screen |
+| `F` / `Double-Click Video` | Toggle native macOS Full Screen |
 | `N` / `W` | Open Skip menu (Once / 30 Days / Forever) |
 | `S` | Confirm prompted SponsorBlock skip (or Undo last skip) |
 | `Shift+A` | Cycle Audio Normalization mode |
@@ -226,14 +231,26 @@ Requires macOS 14+ and Swift 6.0+ (Command Line Tools or Xcode 16+). No external
 git clone https://github.com/astundzia/tubeguide.git
 cd tubeguide
 
-# Run the offline Swift Testing suite
-./Scripts/test.sh
+# Build release dist/TubeGuide.app (default target)
+make
 
-# Build TubeGuide.app and a local DMG
-./Scripts/Release/build_app_bundle.sh --version 1.0.5
-./Scripts/Release/package_dmg.sh --version 1.0.5 --skip-notarize
-open dist/TubeGuide.app
+# Build and install to /Applications (clears quarantine attributes)
+make install
+
+# Build and launch dist/TubeGuide.app
+make open
+
+# Run the offline Swift Testing suite
+make test
+
+# Build a local DMG + SHA-256 + Homebrew Cask
+make dmg SKIP_NOTARIZE=1
+
+# List all targets and configurable variables
+make help
 ```
+
+Building locally avoids the Gatekeeper warning on the Mac that built the app because locally compiled bundles do not carry `com.apple.quarantine`. You can also invoke the underlying scripts directly (e.g., `./Scripts/test.sh`, `./Scripts/Release/build_app_bundle.sh`, and `./Scripts/Release/package_dmg.sh`).
 
 ## License
 

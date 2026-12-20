@@ -210,12 +210,17 @@ Release scripts live in `Scripts/Release/` and output artifacts into `dist/` (wh
 ### Local Unsigned (Ad-Hoc Signed) Build & DMG
 
 ```bash
-# 1. Build release binary and package dist/TubeGuide.app (ad-hoc signed)
-./Scripts/Release/build_app_bundle.sh --version 1.0.0
+# Quick Makefile shortcuts (defaults VERSION to latest git tag or 1.0.0)
+make app                    # Build release dist/TubeGuide.app (ad-hoc signed)
+make install                # Install dist/TubeGuide.app to /Applications (clears xattr)
+make dmg SKIP_NOTARIZE=1    # Package dist/TubeGuide-<version>.dmg, .sha256, and tubeguide.rb
 
-# 2. Package dist/TubeGuide-1.0.0.dmg, .sha256, and Homebrew Cask dist/tubeguide.rb
+# Or invoke the release scripts directly:
+./Scripts/Release/build_app_bundle.sh --version 1.0.0
 ./Scripts/Release/package_dmg.sh --version 1.0.0
 ```
+
+> **Gatekeeper behavior:** Locally built `.app` bundles open immediately on the Mac that built them because they do not carry macOS's `com.apple.quarantine` extended attribute. If you download or share an unsigned/ad-hoc `.dmg` or `.zip`, macOS Gatekeeper blocks it on first launch—allow it via **System Settings → Privacy & Security → Open Anyway** (macOS 15+), right-click → **Open** (macOS 14), or `xattr -dr com.apple.quarantine /Applications/TubeGuide.app`. To eliminate Gatekeeper prompts on distributed builds, follow **Signed & Notarized Local Release** below.
 
 Pass `--skip-build` to `build_app_bundle.sh` if you already ran `swift build -c release --product TubeGuideMac`.
 

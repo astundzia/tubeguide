@@ -47,6 +47,9 @@ public struct PlayerHoverHUDOverlay: View {
     private var pendingModerationState = State<PendingModerationAction?>(initialValue: nil)
     private var tapPlaybackSymbolState = State<String?>(initialValue: nil)
     private var tapFeedbackTaskState = State<Task<Void, Never>?>(initialValue: nil)
+    private var clickDisambiguatorState = State<VideoSurfaceClickDisambiguator>(
+        initialValue: VideoSurfaceClickDisambiguator()
+    )
 
     private var localAllowReplay: Bool {
         get { localAllowReplayState.wrappedValue }
@@ -71,6 +74,10 @@ public struct PlayerHoverHUDOverlay: View {
     private var tapFeedbackTask: Task<Void, Never>? {
         get { tapFeedbackTaskState.wrappedValue }
         nonmutating set { tapFeedbackTaskState.wrappedValue = newValue }
+    }
+
+    private var clickDisambiguator: VideoSurfaceClickDisambiguator {
+        clickDisambiguatorState.wrappedValue
     }
 
     public init(
@@ -225,12 +232,12 @@ public struct PlayerHoverHUDOverlay: View {
 
     private var activeOverlayBody: some View {
         ZStack {
-            // 1. Click anywhere on the video surface to toggle Play/Pause cleanly
-            if guideViewModel.activeSlot != nil && onTogglePlayPause != nil {
+            // 1. Click to toggle Play/Pause, double-click to toggle native macOS Full Screen
+            if guideViewModel.activeSlot != nil {
                 Color.clear
                     .contentShape(Rectangle())
-                    .onTapGesture {
-                        handleVideoSurfaceTap()
+                    .onTapGesture(count: 1, coordinateSpace: .local) { location in
+                        handleVideoSurfaceTap(at: location)
                     }
             }
 
@@ -341,10 +348,18 @@ public struct PlayerHoverHUDOverlay: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .modifier(PointerHoverTrackingModifier(enabled: tracksPointerHover, controller: controller))
         .onChange(of: guideViewModel.activeSlot?.video.videoId) { _, _ in
+            clickDisambiguator.cancel()
             localAllowReplay = false
             copiedFeedback = false
         }
+        .onChange(of: guideViewModel.isFullScreen) { _, _ in
+            clickDisambiguator.cancel()
+        }
         .onDisappear {
+            clickDisambiguator.cancel()
+            tapFeedbackTask?.cancel()
+            tapFeedbackTask = nil
+            tapPlaybackSymbol = nil
             controller.dismissAllMenus()
         }
         .alert(
@@ -364,14 +379,35 @@ public struct PlayerHoverHUDOverlay: View {
         )
     }
 
-    private func handleVideoSurfaceTap() {
+    private func handleVideoSurfaceTap(at location: CGPoint) {
         if controller.isSkipMenuPresented
             || controller.isOverflowMenuPresented
             || controller.isBlockMenuPresented
             || controller.isAirPlayMenuPresented {
+            clickDisambiguator.cancel()
             controller.dismissAllMenus()
             return
         }
+        let tappedVideoId = guideViewModel.activeSlot?.video.videoId
+        let tappedFullScreen = guideViewModel.isFullScreen
+        clickDisambiguator.registerTap(
+            at: location,
+            onSingleTap: {
+                guard !controller.isAnyMenuPresented,
+                      guideViewModel.activeSlot?.video.videoId == tappedVideoId,
+                      guideViewModel.isFullScreen == tappedFullScreen else {
+                    return
+                }
+                performSingleTapPlayPause()
+            },
+            onDoubleTap: {
+                performDoubleTapFullScreenToggle()
+            }
+        )
+    }
+
+    private func performSingleTapPlayPause() {
+        guard onTogglePlayPause != nil else { return }
         let nextSymbol = guideViewModel.telemetry.isPlaying ? "pause.fill" : "play.fill"
         onTogglePlayPause?()
         controller.handlePointerMoved()
@@ -386,6 +422,21 @@ public struct PlayerHoverHUDOverlay: View {
             withAnimation(.easeIn(duration: 0.2)) {
                 tapPlaybackSymbol = nil
             }
+        }
+    }
+
+    private func performDoubleTapFullScreenToggle() {
+        tapFeedbackTask?.cancel()
+        tapFeedbackTask = nil
+        tapPlaybackSymbol = nil
+        triggerToggleFullScreen()
+    }
+
+    private func triggerToggleFullScreen() {
+        if let onToggleFullScreen {
+            onToggleFullScreen()
+        } else {
+            guideViewModel.isFullScreen.toggle()
         }
     }
 
@@ -1017,14 +1068,11 @@ public struct PlayerHoverHUDOverlay: View {
         .opacity(disabled ? 0.45 : 1.0)
     }
 
-    // 7. Full Screen (F) Toggle Button
+    // 7. Full Screen (F or Double-Click) Toggle Button
     private var fullScreenToggleButton: some View {
         Button {
-            if let onToggleFullScreen {
-                onToggleFullScreen()
-            } else {
-                guideViewModel.isFullScreen.toggle()
-            }
+            clickDisambiguator.cancel()
+            triggerToggleFullScreen()
         } label: {
             HStack(spacing: 4) {
                 Image(
@@ -1041,7 +1089,11 @@ public struct PlayerHoverHUDOverlay: View {
             .background(pillBackground(accent: BroadcastTheme.elevatedPanel))
         }
         .buttonStyle(.plain)
-        .help(guideViewModel.isFullScreen ? "Exit Full Screen (F)" : "Enter Full Screen (F)")
+        .help(
+            guideViewModel.isFullScreen
+                ? "Exit Full Screen (F or Double-Click)"
+                : "Enter Full Screen (F or Double-Click)"
+        )
     }
 
     // MARK: - Prompted SponsorBlock Skip Pill

@@ -355,4 +355,31 @@ public enum GuideGridFormatting: Sendable {
         }
         return "Premium Active"
     }
+
+    /// Formats the bottom-left footer text, avoiding redundant "Refreshing Guide…" prefixes
+    /// when a live sync activity subtitle is already displayed.
+    public static func footerStatusDisplayText(
+        isPremiumSignedIn: Bool,
+        syncStatus: CloudSyncStatus,
+        isLoading: Bool,
+        syncActivitySubtitle: String?
+    ) -> String {
+        let trimmedSubtitle = syncActivitySubtitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmedSubtitle.isEmpty {
+            if isLoading {
+                return trimmedSubtitle
+            }
+            let base = footerSyncLabel(
+                isPremiumSignedIn: isPremiumSignedIn,
+                syncStatus: syncStatus,
+                isLoading: false
+            )
+            return "\(base) • \(trimmedSubtitle)"
+        }
+        return footerSyncLabel(
+            isPremiumSignedIn: isPremiumSignedIn,
+            syncStatus: syncStatus,
+            isLoading: isLoading
+        )
+    }
 }

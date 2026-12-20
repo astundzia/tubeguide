@@ -776,18 +776,14 @@ public struct MainWindowChromeView<
     // MARK: - Status Footer (28 pt height)
 
     private var statusFooter: some View {
-        let baseStatusLabel = GuideGridFormatting.footerSyncLabel(
+        let trimmedSubtitle = syncActivitySubtitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let isActivelyRefreshing = guideViewModel.isLoading || !trimmedSubtitle.isEmpty
+        let displayedStatusLabel = GuideGridFormatting.footerStatusDisplayText(
             isPremiumSignedIn: isPremiumSignedIn,
             syncStatus: syncStatus,
-            isLoading: guideViewModel.isLoading
+            isLoading: guideViewModel.isLoading,
+            syncActivitySubtitle: syncActivitySubtitle
         )
-        let displayedStatusLabel: String = {
-            if let subtitle = syncActivitySubtitle?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !subtitle.isEmpty {
-                return "\(baseStatusLabel) • \(subtitle)"
-            }
-            return baseStatusLabel
-        }()
 
         return HStack(spacing: 12) {
             // Clickable Sync Status Pill -> opens Sync & Activity Progress sheet
@@ -795,7 +791,7 @@ public struct MainWindowChromeView<
                 onSyncStatusTap?()
             } label: {
                 HStack(spacing: 6) {
-                    if guideViewModel.isLoading {
+                    if isActivelyRefreshing {
                         ProgressView()
                             .controlSize(.mini)
                             .scaleEffect(0.7)
@@ -807,7 +803,7 @@ public struct MainWindowChromeView<
 
                     Text(displayedStatusLabel)
                         .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(guideViewModel.isLoading ? BroadcastTheme.textPrimary : BroadcastTheme.textSecondary)
+                        .foregroundStyle(isActivelyRefreshing ? BroadcastTheme.textPrimary : BroadcastTheme.textSecondary)
                         .lineLimit(1)
                         .truncationMode(.tail)
 
@@ -821,13 +817,13 @@ public struct MainWindowChromeView<
                 .padding(.vertical, 3)
                 .background(
                     RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .fill(guideViewModel.isLoading ? BroadcastTheme.elevatedPanel : Color.clear)
+                        .fill(isActivelyRefreshing ? BroadcastTheme.elevatedPanel : Color.clear)
                 )
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("Click to view live sync progress and activity log")
-            .frame(maxWidth: 360, alignment: .leading)
+            .frame(maxWidth: 480, alignment: .leading)
 
             Rectangle()
                 .fill(BroadcastTheme.hairlineBorder)

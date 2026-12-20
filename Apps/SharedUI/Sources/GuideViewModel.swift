@@ -2,6 +2,53 @@ import Foundation
 import Observation
 import TubeGuideDomain
 
+/// Snapshot of active channel queue health used to trigger immediate startup refreshes
+/// when channels are empty or have less than the low-queue threshold (default: 3 hours) queued.
+public struct ChannelQueueAudit: Sendable, Equatable {
+    public let totalActiveChannelCount: Int
+    public let emptyThemeIds: [String]
+    public let lowContentThemeIds: [String]
+    public let thresholdSec: Int
+
+    public init(
+        totalActiveChannelCount: Int,
+        emptyThemeIds: [String],
+        lowContentThemeIds: [String],
+        thresholdSec: Int = ConfigConstants.epgLowQueueThresholdSec
+    ) {
+        self.totalActiveChannelCount = max(0, totalActiveChannelCount)
+        self.emptyThemeIds = emptyThemeIds
+        self.lowContentThemeIds = lowContentThemeIds
+        self.thresholdSec = max(0, thresholdSec)
+    }
+
+    public var affectedThemeIds: [String] {
+        emptyThemeIds + lowContentThemeIds
+    }
+
+    public var affectedCount: Int {
+        affectedThemeIds.count
+    }
+
+    public var needsImmediateRefresh: Bool {
+        !affectedThemeIds.isEmpty
+    }
+
+    public var footerRefreshPrefix: String {
+        let noun = affectedCount == 1 ? "channel" : "channels"
+        return "Actively refreshing \(affectedCount) \(noun)"
+    }
+
+    public var refreshingStatusMessage: String {
+        let noun = affectedCount == 1 ? "channel" : "channels"
+        if emptyThemeIds.count == affectedCount && affectedCount > 0 {
+            return "Actively refreshing \(affectedCount) empty \(noun)…"
+        }
+        let hours = max(1, thresholdSec / 3600)
+        return "Actively refreshing \(affectedCount) \(noun) (< \(hours)h queued)…"
+    }
+}
+
 /// Shared main-actor ViewModel coordinating the Live EPG Guide, active playback selection,
 /// numeric & surf channel tuning, mid-stream curation with undo, SponsorBlock skip logging,
 /// watch-history telemetry, and audio normalization toggling.
@@ -291,6 +338,30 @@ public final class GuideViewModel {
         return themes.compactMap { theme in
             remainingQueueSeconds(for: theme.themeId, at: refNow) <= thresholdSec ? theme.themeId : nil
         }
+    }
+
+    /// Audits active channels into empty (`<= 0s` queued) vs. low-content (`< thresholdSec` queued).
+    public func auditChannelQueues(
+        at now: Int? = nil,
+        thresholdSec: Int = ConfigConstants.epgLowQueueThresholdSec
+    ) -> ChannelQueueAudit {
+        let refNow = now ?? clock.nowUnix
+        var emptyIds: [String] = []
+        var lowIds: [String] = []
+        for theme in themes {
+            let remaining = remainingQueueSeconds(for: theme.themeId, at: refNow)
+            if remaining <= 0 {
+                emptyIds.append(theme.themeId)
+            } else if remaining < thresholdSec {
+                lowIds.append(theme.themeId)
+            }
+        }
+        return ChannelQueueAudit(
+            totalActiveChannelCount: themes.count,
+            emptyThemeIds: emptyIds,
+            lowContentThemeIds: lowIds,
+            thresholdSec: thresholdSec
+        )
     }
 
     /// Returns `true` when either the 30-minute periodic guide refresh interval has elapsed OR

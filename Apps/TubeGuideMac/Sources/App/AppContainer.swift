@@ -99,6 +99,7 @@ final class AppContainer {
     @ObservationIgnored private var historySyncStartTask: Task<Void, Never>?
     @ObservationIgnored private var historySyncedTask: Task<Void, Never>?
     @ObservationIgnored private var initialICloudSyncTask: Task<Void, Never>?
+    @ObservationIgnored private var startupChannelRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var rssPollTask: Task<Void, Never>?
     @ObservationIgnored private var guideAutoRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var sponsorPrefetchTask: Task<Void, Never>?
@@ -111,8 +112,10 @@ final class AppContainer {
     @ObservationIgnored private var activeOAuthToken: UUID?
     @ObservationIgnored private var pendingICloudTail: Task<Void, Never>?
     @ObservationIgnored private var latestLocalScheduleMutationAt: Int = 0
+    @ObservationIgnored private var lastRSSPollCompletedAt: Int = 0
     @ObservationIgnored private var didCompleteBootstrapPhase1: Bool = false
     @ObservationIgnored private var didStartBackgroundWorkers: Bool = false
+    @ObservationIgnored private var didRunStartupChannelRefresh: Bool = false
     @ObservationIgnored private var didUserAdvanceOnboarding: Bool = false
     @ObservationIgnored private var isShutDown: Bool = false
     private static let cachedMediaSessionReadyKey = "last_known_media_session_ready"
@@ -447,9 +450,41 @@ final class AppContainer {
         bootstrapPhase2Task = Task { [weak self] in
             guard let self, !Task.isCancelled, !self.isShutDown else { return }
 
+            let initialAudit = self.guideViewModel.auditChannelQueues()
+            let didBeginStartupBanner = initialAudit.needsImmediateRefresh && self.startupAuthStep == .ready
+            if didBeginStartupBanner {
+                self.guideViewModel.beginExternalLoading()
+                self.syncActivityTracker.beginPipeline(
+                    headline: initialAudit.refreshingStatusMessage,
+                    steps: [
+                        (id: "local", title: "Local Guide Schedule"),
+                        (id: "remote", title: "YouTube Channels & Feeds")
+                    ],
+                    footerPrefix: initialAudit.footerRefreshPrefix
+                )
+                self.syncActivityTracker.updateStep(
+                    id: "local",
+                    state: .running,
+                    detail: "Checking local cache for \(initialAudit.affectedCount) channel(s)…",
+                    progressFraction: 0.4
+                )
+            }
+            defer {
+                if didBeginStartupBanner {
+                    self.guideViewModel.endExternalLoading()
+                }
+            }
+
             // Top up the 24-hour rolling horizon purely from local SQLite (~10ms).
             await self.guideViewModel.loadGuide(ensureSchedule: true)
             guard !Task.isCancelled, !self.isShutDown else { return }
+            if didBeginStartupBanner {
+                self.syncActivityTracker.updateStep(
+                    id: "local",
+                    state: .completed,
+                    detail: "Checked local schedule across \(self.guideViewModel.themes.count) active channels."
+                )
+            }
 
             // Verify real WebKit media session health and iCloud status asynchronously.
             await self.refreshAccountAndSyncState()
@@ -483,6 +518,12 @@ final class AppContainer {
 
             if self.startupAuthStep == .ready {
                 self.startBackgroundWorkers()
+                self.launchStartupLowContentChannelRefreshIfNeeded(
+                    hadInitialLowChannels: didBeginStartupBanner,
+                    initialAffectedCount: initialAudit.affectedCount
+                )
+            } else if didBeginStartupBanner && self.inFlightGuideSyncTask == nil {
+                self.syncActivityTracker.finishPipeline(headline: "Guide Ready")
             }
         }
         didCompleteBootstrapPhase1 = true
@@ -527,6 +568,8 @@ final class AppContainer {
         historySyncedTask = nil
         initialICloudSyncTask?.cancel()
         initialICloudSyncTask = nil
+        startupChannelRefreshTask?.cancel()
+        startupChannelRefreshTask = nil
         pendingICloudTail?.cancel()
         pendingICloudTail = nil
         inFlightGuideSyncTask?.cancel()
@@ -1189,14 +1232,24 @@ final class AppContainer {
     /// 3. Cache-first batch enrichment (`enrichUncachedVideos`) storing ALL playable videos permanently in SQLite
     /// 4. Assign subscribed channels to starter themes & optionally fill sparse discovery themes within daily budget
     /// 5. Rebuild the rolling 24-hour Live Guide EPG purely from locally stored videos
-    func syncSubscriptionsAndBuildGuide(forceSubscriptionSync: Bool = true) async throws {
+    func syncSubscriptionsAndBuildGuide(
+        forceSubscriptionSync: Bool = true,
+        customHeadline: String? = nil,
+        footerPrefix: String? = nil,
+        prioritizedLowContentThemeIds: Set<String> = []
+    ) async throws {
         if let existingTask = inFlightGuideSyncTask {
             try await existingTask.value
             return
         }
         let task = Task<Void, Error> { @MainActor [weak self] in
             guard let self else { throw CancellationError() }
-            try await self.performSyncSubscriptionsAndBuildGuide(forceSubscriptionSync: forceSubscriptionSync)
+            try await self.performSyncSubscriptionsAndBuildGuide(
+                forceSubscriptionSync: forceSubscriptionSync,
+                customHeadline: customHeadline,
+                footerPrefix: footerPrefix,
+                prioritizedLowContentThemeIds: prioritizedLowContentThemeIds
+            )
         }
         inFlightGuideSyncTask = task
         defer {
@@ -1205,18 +1258,24 @@ final class AppContainer {
         try await task.value
     }
 
-    private func performSyncSubscriptionsAndBuildGuide(forceSubscriptionSync: Bool) async throws {
+    private func performSyncSubscriptionsAndBuildGuide(
+        forceSubscriptionSync: Bool,
+        customHeadline: String? = nil,
+        footerPrefix: String? = nil,
+        prioritizedLowContentThemeIds: Set<String> = []
+    ) async throws {
         guideViewModel.beginExternalLoading()
         settingsViewModel.errorMessage = nil
         syncActivityTracker.beginPipeline(
-            headline: "Syncing YouTube subscriptions & refreshing Live Guide…",
+            headline: customHeadline ?? "Syncing YouTube subscriptions & refreshing Live Guide…",
             steps: [
                 (id: "subs", title: "YouTube Subscriptions"),
                 (id: "rss", title: "Zero-Quota RSS Feeds"),
                 (id: "cache", title: "Local Video Metadata Cache"),
                 (id: "themes", title: "Theme Assignment & Discovery"),
                 (id: "epg", title: "24-Hour Live Guide Schedule")
-            ]
+            ],
+            footerPrefix: footerPrefix
         )
         defer { guideViewModel.endExternalLoading() }
 
@@ -1306,6 +1365,7 @@ final class AppContainer {
                     state: .completed,
                     detail: "Polled \(subscribedChannels.count) feeds (\(updatedFeeds) updated, \(notModifiedFeeds) cached 304) • \(candidateIds.count) candidate videos."
                 )
+                lastRSSPollCompletedAt = Int(Date().timeIntervalSince1970)
 
                 if !candidateIds.isEmpty {
                     settingsViewModel.statusMessage = "Caching metadata for new videos (reusing locally stored videos)…"
@@ -1346,7 +1406,7 @@ final class AppContainer {
                     let localCount = allStoredVideos.filter {
                         assignedIds.contains($0.channelId) || $0.discoveryThemeId == theme.themeId
                     }.count
-                    if localCount < 8 {
+                    if localCount < 8 || prioritizedLowContentThemeIds.contains(theme.themeId) {
                         let frac = 0.3 + (0.65 * Double(index + 1) / Double(max(1, queryableThemes.count)))
                         settingsViewModel.statusMessage = "Discovering & caching videos for \(theme.name)…"
                         syncActivityTracker.updateStep(
@@ -1498,6 +1558,148 @@ final class AppContainer {
         didUserAdvanceOnboarding = true
         startupAuthStep = .ready
         startBackgroundWorkers()
+        if inFlightGuideSyncTask == nil {
+            launchStartupLowContentChannelRefreshIfNeeded(
+                hadInitialLowChannels: false,
+                initialAffectedCount: 0
+            )
+        }
+    }
+
+    /// Immediately refreshes channels that are empty or have less than 3 hours of content queued
+    /// at startup, surfacing active progress in the bottom status bar via `SyncActivityTracker`.
+    private func launchStartupLowContentChannelRefreshIfNeeded(
+        hadInitialLowChannels: Bool,
+        initialAffectedCount: Int
+    ) {
+        guard !didRunStartupChannelRefresh, !isShutDown, startupAuthStep == .ready else {
+            if hadInitialLowChannels && syncActivityTracker.isSyncing && inFlightGuideSyncTask == nil {
+                syncActivityTracker.finishPipeline(headline: "Guide Ready")
+            }
+            return
+        }
+        didRunStartupChannelRefresh = true
+
+        let currentAudit = guideViewModel.auditChannelQueues()
+        guard currentAudit.needsImmediateRefresh else {
+            if hadInitialLowChannels && syncActivityTracker.isSyncing && inFlightGuideSyncTask == nil {
+                syncActivityTracker.updateStep(
+                    id: "remote",
+                    state: .completed,
+                    detail: "All channels now have 3+ hours queued."
+                )
+                syncActivityTracker.finishPipeline(
+                    headline: "Refreshed \(initialAffectedCount) channels from local cache."
+                )
+            }
+            return
+        }
+
+        // Increment loading synchronously before `bootstrapPhase2Task`'s `defer` exits so
+        // the bottom-bar spinner never flickers off between Phase 2 and the startup refresh.
+        guideViewModel.beginExternalLoading()
+        if !syncActivityTracker.isSyncing {
+            syncActivityTracker.beginPipeline(
+                headline: currentAudit.refreshingStatusMessage,
+                steps: [
+                    (id: "local", title: "Local Guide Schedule"),
+                    (id: "remote", title: "YouTube Channels & Feeds")
+                ],
+                footerPrefix: currentAudit.footerRefreshPrefix
+            )
+            syncActivityTracker.updateStep(
+                id: "local",
+                state: .completed,
+                detail: "Checked local schedule across \(guideViewModel.themes.count) active channels."
+            )
+        }
+        syncActivityTracker.updateStep(
+            id: "remote",
+            state: .running,
+            detail: currentAudit.refreshingStatusMessage,
+            progressFraction: 0.35
+        )
+
+        let pendingICloud = initialICloudSyncTask
+        startupChannelRefreshTask?.cancel()
+        startupChannelRefreshTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.guideViewModel.endExternalLoading()
+                self.startupChannelRefreshTask = nil
+            }
+            if let pendingICloud {
+                await pendingICloud.value
+            }
+            guard !Task.isCancelled, !self.isShutDown else { return }
+
+            let postICloudAudit = self.guideViewModel.auditChannelQueues()
+            guard postICloudAudit.needsImmediateRefresh else {
+                if self.syncActivityTracker.isSyncing && self.inFlightGuideSyncTask == nil {
+                    self.syncActivityTracker.updateStep(
+                        id: "remote",
+                        state: .completed,
+                        detail: "Restored channels from iCloud sync."
+                    )
+                    self.syncActivityTracker.finishPipeline(
+                        headline: "Channels refreshed from iCloud sync."
+                    )
+                }
+                return
+            }
+
+            var signedInOAuth = self.isOAuthSignedIn
+            if !signedInOAuth {
+                signedInOAuth = await self.authService.isSignedIn()
+            }
+            guard !Task.isCancelled, !self.isShutDown else { return }
+
+            if signedInOAuth {
+                do {
+                    try await self.syncSubscriptionsAndBuildGuide(
+                        forceSubscriptionSync: false,
+                        customHeadline: postICloudAudit.refreshingStatusMessage,
+                        footerPrefix: postICloudAudit.footerRefreshPrefix,
+                        prioritizedLowContentThemeIds: Set(postICloudAudit.affectedThemeIds)
+                    )
+                } catch {
+                    self.syncActivityTracker.appendLog(
+                        stage: "Startup Refresh",
+                        message: "Automatic low-content channel refresh failed: \(error.localizedDescription)",
+                        isError: true
+                    )
+                }
+            } else {
+                self.syncActivityTracker.updateStep(
+                    id: "remote",
+                    state: .running,
+                    detail: "Rebuilding \(postICloudAudit.affectedCount) channel(s) from local cache (sign in with OAuth to fetch new videos)…",
+                    progressFraction: 0.7
+                )
+                let now = Int(Date().timeIntervalSince1970)
+                try? await self.scheduler.ensureRollingSchedule(
+                    now: now,
+                    preservingActiveVideo: self.currentPreservingActiveVideo()
+                )
+                guard !Task.isCancelled, !self.isShutDown else { return }
+                await self.guideViewModel.loadGuide(ensureSchedule: false)
+                guard !Task.isCancelled, !self.isShutDown else { return }
+                self.prefetchSponsorBlockInBackground()
+                let remainingAudit = self.guideViewModel.auditChannelQueues()
+                let summary: String
+                if remainingAudit.needsImmediateRefresh {
+                    summary = "\(remainingAudit.affectedCount) channel(s) still under 3h (sign in with Google OAuth to fetch new videos)."
+                } else {
+                    summary = "Refreshed \(postICloudAudit.affectedCount) channel(s) from local cache."
+                }
+                self.syncActivityTracker.updateStep(
+                    id: "remote",
+                    state: .completed,
+                    detail: summary
+                )
+                self.syncActivityTracker.finishPipeline(headline: summary)
+            }
+        }
     }
 
     private func loadDidSkipOAuthPreference() async -> Bool {
@@ -2051,6 +2253,7 @@ final class AppContainer {
     }
 
     func setFullScreen(_ enabled: Bool) {
+        guard !isNativeFullScreenTransitionInProgress else { return }
         guard guideViewModel.isFullScreen != enabled else { return }
         preserveLivePlaybackTimestampIfActive()
         guideViewModel.isFullScreen = enabled
@@ -2177,6 +2380,8 @@ final class AppContainer {
         // and NOT running on the emergency fallback DB.
         initialICloudSyncTask?.cancel()
         initialICloudSyncTask = nil
+        startupChannelRefreshTask?.cancel()
+        startupChannelRefreshTask = nil
         if !isUsingEphemeralFallbackDB {
             initialICloudSyncTask = Task { [weak self] in
                 guard let self, !Task.isCancelled, !self.isShutDown else { return }
@@ -2227,7 +2432,14 @@ final class AppContainer {
                 let nextInterval: Int? = await {
                     guard let container = self, !container.isShutDown else { return nil }
                     let interval = max(300, container.guideViewModel.settings.rssPollIntervalSec)
-                    await container.pollRSSOnce()
+                    let nowUnix = Int(Date().timeIntervalSince1970)
+                    let recentlyPolled = container.lastRSSPollCompletedAt > 0
+                        && (nowUnix - container.lastRSSPollCompletedAt) < 60
+                    if container.startupChannelRefreshTask == nil
+                        && container.inFlightGuideSyncTask == nil
+                        && !recentlyPolled {
+                        await container.pollRSSOnce()
+                    }
                     return interval
                 }()
                 guard let interval = nextInterval, !Task.isCancelled else { break }
@@ -2402,12 +2614,13 @@ final class AppContainer {
     }
 
     private func pollRSSOnce() async {
-        guard !isShutDown, !Task.isCancelled else { return }
+        guard !isShutDown, !Task.isCancelled, inFlightGuideSyncTask == nil else { return }
         guard let channels = try? await store.fetchSubscribedChannels(), !channels.isEmpty else {
             return
         }
         guard !isShutDown, !Task.isCancelled else { return }
         let results = await rssPoller.pollChannels(channels)
+        lastRSSPollCompletedAt = Int(Date().timeIntervalSince1970)
         guard !isShutDown, !Task.isCancelled else { return }
 
         var candidateStubIds: [String] = []

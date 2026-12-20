@@ -369,6 +369,39 @@ struct GuideGridMathTests {
                 isLoading: true
             ) == "Refreshing Guide…"
         )
+
+        #expect(
+            GuideGridFormatting.footerStatusDisplayText(
+                isPremiumSignedIn: true,
+                syncStatus: CloudSyncStatus(),
+                isLoading: true,
+                syncActivitySubtitle: "Actively refreshing 3 channels — Zero-Quota RSS Feeds"
+            ) == "Actively refreshing 3 channels — Zero-Quota RSS Feeds"
+        )
+        #expect(
+            GuideGridFormatting.footerStatusDisplayText(
+                isPremiumSignedIn: true,
+                syncStatus: CloudSyncStatus(),
+                isLoading: true,
+                syncActivitySubtitle: nil
+            ) == "Refreshing Guide…"
+        )
+        #expect(
+            GuideGridFormatting.footerStatusDisplayText(
+                isPremiumSignedIn: true,
+                syncStatus: CloudSyncStatus(isEnabled: true, accountAvailable: true),
+                isLoading: false,
+                syncActivitySubtitle: "Actively refreshing 2 channels"
+            ) == "Premium & iCloud Synced • Actively refreshing 2 channels"
+        )
+        #expect(
+            GuideGridFormatting.footerStatusDisplayText(
+                isPremiumSignedIn: true,
+                syncStatus: CloudSyncStatus(isEnabled: true, accountAvailable: true),
+                isLoading: false,
+                syncActivitySubtitle: "   "
+            ) == "Premium & iCloud Synced"
+        )
     }
 
     @Test("makeFutureWindow starts strictly at now with zero past timeline and clips airing slots at x = 0")

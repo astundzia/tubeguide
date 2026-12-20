@@ -65,6 +65,7 @@ public struct SyncActivityLogEntry: Sendable, Identifiable, Equatable {
 public final class SyncActivityTracker {
     public var isSyncing: Bool = false
     public var currentHeadline: String = "Guide Ready"
+    public var footerStatusPrefix: String?
     public var activeStepDetail: String?
     public var overallProgress: Double?
     public var steps: [SyncActivityStep] = []
@@ -82,10 +83,12 @@ public final class SyncActivityTracker {
     public func beginPipeline(
         headline: String,
         steps stageSpecs: [(id: String, title: String)],
+        footerPrefix: String? = nil,
         at date: Date = Date()
     ) {
         isSyncing = true
         currentHeadline = headline
+        footerStatusPrefix = footerPrefix
         activeStepDetail = nil
         lastError = nil
         overallProgress = stageSpecs.isEmpty ? nil : 0.0
@@ -150,6 +153,7 @@ public final class SyncActivityTracker {
     ) {
         isSyncing = false
         currentHeadline = headline
+        footerStatusPrefix = nil
         activeStepDetail = nil
         lastError = error
         if let error {
@@ -174,7 +178,11 @@ public final class SyncActivityTracker {
     /// Compact summary shown inline in the footer status bar while syncing.
     public var footerSubtitle: String? {
         guard isSyncing else { return nil }
+        let trimmedPrefix = footerStatusPrefix?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if let running = steps.first(where: { $0.state == .running }) {
+            if !trimmedPrefix.isEmpty {
+                return "\(trimmedPrefix) — \(running.title)"
+            }
             return running.detail.isEmpty ? running.title : "\(running.title) — \(running.detail)"
         }
         return currentHeadline

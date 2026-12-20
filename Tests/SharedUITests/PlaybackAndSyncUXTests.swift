@@ -41,6 +41,104 @@ struct PlaybackAndSyncUXTests {
         #expect(tracker.recentLogs.count >= 4)
     }
 
+    @Test("SyncActivityTracker formats footerPrefix alongside running step and clears it on finish")
+    @MainActor
+    func syncActivityTrackerFooterPrefix() {
+        let tracker = SyncActivityTracker()
+        #expect(tracker.footerSubtitle == nil)
+
+        tracker.beginPipeline(
+            headline: "Actively refreshing 3 channels (< 3h queued)…",
+            steps: [
+                (id: "local", title: "Local Guide Schedule"),
+                (id: "rss", title: "Zero-Quota RSS Feeds")
+            ],
+            footerPrefix: "Actively refreshing 3 channels"
+        )
+        #expect(tracker.footerStatusPrefix == "Actively refreshing 3 channels")
+        #expect(tracker.footerSubtitle == "Actively refreshing 3 channels (< 3h queued)…")
+
+        tracker.updateStep(id: "rss", state: .running, detail: "Polling feeds…", progressFraction: 0.4)
+        #expect(tracker.footerSubtitle == "Actively refreshing 3 channels — Zero-Quota RSS Feeds")
+
+        tracker.finishPipeline(headline: "Done")
+        #expect(tracker.footerStatusPrefix == nil)
+        #expect(tracker.footerSubtitle == nil)
+    }
+
+    @Test("GuideViewModel.auditChannelQueues classifies empty, <3h, exact 3h boundary, and healthy channels")
+    @MainActor
+    func auditChannelQueuesClassificationAndFormatting() throws {
+        let store = try SQLiteDatabaseStore(inMemory: true)
+        let now = 1_765_950_000
+        let clock = FixedClock(nowUnix: now)
+        let scheduler = EPGScheduler(store: store, segmentProvider: MockSegmentProvider())
+        let vm = GuideViewModel(store: store, scheduler: scheduler, clock: clock)
+
+        let tEmpty = TestFixtures.theme(id: "t-empty", channelNumber: 2, name: "Empty")
+        let tLow = TestFixtures.theme(id: "t-low", channelNumber: 4, name: "Low")
+        let tExact = TestFixtures.theme(id: "t-exact", channelNumber: 6, name: "Exact Three Hours")
+        let tHealthy = TestFixtures.theme(id: "t-healthy", channelNumber: 8, name: "Healthy")
+        let channel = TestFixtures.channel(id: "UC_TEST", title: "Creator")
+
+        func makeSlot(themeId: String, videoId: String, durationSec: Int) -> EnrichedEPGSlot {
+            let video = TestFixtures.video(
+                id: videoId,
+                channelId: channel.channelId,
+                title: "Video \(videoId)",
+                publishedAt: now - 3600,
+                rawDurationSec: durationSec
+            )
+            let slot = EPGSlot(
+                themeId: themeId,
+                videoId: videoId,
+                startTime: now,
+                endTime: now + durationSec,
+                curationScore: 0.8
+            )
+            return EnrichedEPGSlot(slot: slot, video: video, channel: channel, segments: [])
+        }
+
+        // All healthy (>= 3h) -> no refresh needed
+        vm.themes = [tExact, tHealthy]
+        vm.slotsByTheme = [
+            tExact.themeId: [makeSlot(themeId: tExact.themeId, videoId: "v_exact", durationSec: 10_800)],
+            tHealthy.themeId: [makeSlot(themeId: tHealthy.themeId, videoId: "v_healthy", durationSec: 21_600)]
+        ]
+        let healthyAudit = vm.auditChannelQueues(at: now)
+        #expect(healthyAudit.needsImmediateRefresh == false)
+        #expect(healthyAudit.emptyThemeIds.isEmpty)
+        #expect(healthyAudit.lowContentThemeIds.isEmpty)
+        #expect(healthyAudit.affectedCount == 0)
+
+        // Mix of empty (0s), < 3h (5400s), exact 3h (10800s -> NOT lacking), and 6h healthy
+        vm.themes = [tEmpty, tLow, tExact, tHealthy]
+        vm.slotsByTheme = [
+            tEmpty.themeId: [],
+            tLow.themeId: [makeSlot(themeId: tLow.themeId, videoId: "v_low", durationSec: 5_400)],
+            tExact.themeId: [makeSlot(themeId: tExact.themeId, videoId: "v_exact", durationSec: 10_800)],
+            tHealthy.themeId: [makeSlot(themeId: tHealthy.themeId, videoId: "v_healthy", durationSec: 21_600)]
+        ]
+        let mixedAudit = vm.auditChannelQueues(at: now)
+        #expect(mixedAudit.totalActiveChannelCount == 4)
+        #expect(mixedAudit.emptyThemeIds == [tEmpty.themeId])
+        #expect(mixedAudit.lowContentThemeIds == [tLow.themeId])
+        #expect(mixedAudit.affectedThemeIds == [tEmpty.themeId, tLow.themeId])
+        #expect(mixedAudit.affectedCount == 2)
+        #expect(mixedAudit.needsImmediateRefresh == true)
+        #expect(mixedAudit.footerRefreshPrefix == "Actively refreshing 2 channels")
+        #expect(mixedAudit.refreshingStatusMessage == "Actively refreshing 2 channels (< 3h queued)…")
+
+        // Singular empty channel wording
+        let singleEmpty = ChannelQueueAudit(
+            totalActiveChannelCount: 4,
+            emptyThemeIds: [tEmpty.themeId],
+            lowContentThemeIds: []
+        )
+        #expect(singleEmpty.footerRefreshPrefix == "Actively refreshing 1 channel")
+        #expect(singleEmpty.refreshingStatusMessage == "Actively refreshing 1 empty channel…")
+    }
+
     @Test("swapAndPlaySlot swaps clicked future program into NOW slot contiguously without gaps and activates it")
     @MainActor
     func swapAndPlaySlotSwapsIntoNowSlot() async throws {
