@@ -354,7 +354,9 @@ if [[ -n "${DEVELOPER_ID_APPLICATION:-}" ]]; then
   echo "==> Codesigning $APP_BUNDLE with Developer ID identity..."
   shopt -s nullglob
   for res_bundle in "$RESOURCES_DIR"/*.bundle; do
-    codesign --force --options runtime --timestamp --sign "$DEVELOPER_ID_APPLICATION" "$res_bundle"
+    if [[ -f "$res_bundle/Contents/Info.plist" || -f "$res_bundle/Info.plist" ]]; then
+      codesign --force --options runtime --timestamp --sign "$DEVELOPER_ID_APPLICATION" "$res_bundle"
+    fi
   done
   shopt -u nullglob
 
@@ -363,7 +365,9 @@ else
   echo "==> DEVELOPER_ID_APPLICATION not set; applying ad-hoc signature for local use..."
   shopt -s nullglob
   for res_bundle in "$RESOURCES_DIR"/*.bundle; do
-    codesign --force --sign - "$res_bundle"
+    if [[ -f "$res_bundle/Contents/Info.plist" || -f "$res_bundle/Info.plist" ]]; then
+      codesign --force --sign - "$res_bundle"
+    fi
   done
   shopt -u nullglob
 
