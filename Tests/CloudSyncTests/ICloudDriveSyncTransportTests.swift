@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Testing
 import TubeGuideCloudSync
@@ -462,8 +463,17 @@ struct ICloudDriveSyncTransportTests {
 
         let now = 1_766_200_000
         let nowDate = Date(timeIntervalSince1970: TimeInterval(now))
-        let mac1 = ICloudDriveSyncTransport(customSyncDirectoryURL: sharedDir, deviceId: "mac-studio")
-        let mac2 = ICloudDriveSyncTransport(customSyncDirectoryURL: sharedDir, deviceId: "mac-mini-tv")
+        let sharedKey = SymmetricKey(size: .bits256)
+        let mac1 = ICloudDriveSyncTransport(
+            customSyncDirectoryURL: sharedDir,
+            deviceId: "mac-studio",
+            authSessionKeyProvider: { sharedKey }
+        )
+        let mac2 = ICloudDriveSyncTransport(
+            customSyncDirectoryURL: sharedDir,
+            deviceId: "mac-mini-tv",
+            authSessionKeyProvider: { sharedKey }
+        )
 
         let oauthTokens = OAuthTokenSet(
             accessToken: "ya29.mac1-token",
@@ -502,5 +512,81 @@ struct ICloudDriveSyncTransportTests {
         // Clear Cloud Sessions deletes all synced auth session files
         try await mac2.deleteAllAuthSessions()
         #expect(await mac1.loadLatestAuthSession(now: nowDate) == nil)
+    }
+
+    @Test("ICloudDriveSyncTransport encrypts auth sessions, scopes cookies to .youtube.com, removes .icloud stubs, enforces OAuth LWW, and rejects evicted ledgers")
+    func iCloudDrivePhase4SecurityAndEvictionHardening() async throws {
+        let sharedDir = try makeTempSyncDirectory()
+        defer { try? FileManager.default.removeItem(at: sharedDir) }
+
+        let now = 1_766_300_000
+        let nowDate = Date(timeIntervalSince1970: TimeInterval(now))
+        let sharedKey = SymmetricKey(size: .bits256)
+        let wrongKey = SymmetricKey(size: .bits256)
+        let mac1 = ICloudDriveSyncTransport(
+            customSyncDirectoryURL: sharedDir,
+            deviceId: "mac-a",
+            authSessionKeyProvider: { sharedKey }
+        )
+        let mac2 = ICloudDriveSyncTransport(
+            customSyncDirectoryURL: sharedDir,
+            deviceId: "mac-b",
+            authSessionKeyProvider: { sharedKey }
+        )
+        let macWrongKey = ICloudDriveSyncTransport(
+            customSyncDirectoryURL: sharedDir,
+            deviceId: "mac-wrong",
+            authSessionKeyProvider: { wrongKey }
+        )
+
+        // 1. Auth session is encrypted on disk (no plaintext tokens or cookies) and excludes `.google.com` cookies
+        let oauth = OAuthTokenSet(accessToken: "ya29.plaintext-must-not-appear", refreshToken: "1//secret-refresh-never-plain", expiresAt: now + 3600)
+        let cookies = [
+            SyncedHTTPCookie(name: "LOGIN_INFO", value: "yt-secret-cookie", domain: ".youtube.com", expiresAt: Double(now + 3600)),
+            SyncedHTTPCookie(name: "SID", value: "google-cookie-blocked", domain: ".google.com", expiresAt: Double(now + 3600))
+        ]
+        try await mac1.saveAuthSession(oauthTokens: oauth, mediaCookies: cookies, updatedAt: now)
+
+        let sessionURL = sharedDir
+            .appendingPathComponent("auth-sessions", isDirectory: true)
+            .appendingPathComponent("mac-a.json")
+        let rawText = String(decoding: try Data(contentsOf: sessionURL), as: UTF8.self)
+        #expect(rawText.contains("tg-auth-aesgcm-v2"))
+        #expect(!rawText.contains("plaintext-must-not-appear"))
+        #expect(!rawText.contains("secret-refresh-never-plain"))
+        #expect(!rawText.contains("yt-secret-cookie"))
+
+        // Peer with wrong Keychain key cannot decrypt the auth session (no hardcoded key seed fallback)
+        #expect(await macWrongKey.loadLatestAuthSession(now: nowDate) == nil)
+
+        let restored = try #require(await mac2.loadLatestAuthSession(now: nowDate))
+        #expect(restored.oauthTokens == oauth)
+        #expect(restored.mediaCookies.map(\.name) == ["LOGIN_INFO"])
+
+        // 2. deleteAllAuthSessions also deletes evicted `.icloud` placeholders
+        let evictedSession = sharedDir
+            .appendingPathComponent("auth-sessions", isDirectory: true)
+            .appendingPathComponent(".mac-c.json.icloud")
+        try Data("stub".utf8).write(to: evictedSession)
+        try await mac2.deleteAllAuthSessions()
+        #expect(!FileManager.default.fileExists(atPath: evictedSession.path))
+
+        // 3. OAuth client config enforces updatedAt LWW & deletes `.icloud` placeholder
+        try await mac1.saveOAuthClientConfiguration(CloudSyncedOAuthClient(clientId: "newer-id", clientSecret: "s2", updatedAt: now + 100))
+        try await mac2.saveOAuthClientConfiguration(CloudSyncedOAuthClient(clientId: "stale-id", clientSecret: "s1", updatedAt: now))
+        #expect(await mac1.loadOAuthClientConfiguration()?.clientId == "newer-id")
+
+        let oauthPlaceholder = sharedDir.appendingPathComponent(".oauth-client-v1.json.icloud")
+        try Data("stub".utf8).write(to: oauthPlaceholder)
+        try await mac1.deleteOAuthClientConfiguration()
+        #expect(!FileManager.default.fileExists(atPath: oauthPlaceholder.path))
+
+        // 4. Evicted peer ledger `.icloud` causes pullRecords to throw retryable DomainError.syncError instead of silent partial pull
+        let devicesDir = sharedDir.appendingPathComponent("devices", isDirectory: true)
+        try FileManager.default.createDirectory(at: devicesDir, withIntermediateDirectories: true)
+        try Data("evicted-peer".utf8).write(to: devicesDir.appendingPathComponent(".peer-mac.json.icloud"))
+        await #expect(throws: DomainError.self) {
+            _ = try await mac2.pullRecords(sinceToken: nil)
+        }
     }
 }

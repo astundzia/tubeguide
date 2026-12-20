@@ -68,7 +68,7 @@ struct TubeGuideTVRootView: View {
                     }
                     .tag(TVAppTab.liveGuide)
 
-                    fullScreenPlayerView
+                    fullScreenTabPlaceholder
                         .tabItem {
                             Label("Full Screen", systemImage: "play.tv.fill")
                         }
@@ -107,6 +107,15 @@ struct TubeGuideTVRootView: View {
         }
         .task {
             await container.bootstrap()
+        }
+    }
+
+    private var fullScreenTabPlaceholder: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            ProgressView("Opening Full Screen…")
+                .font(.system(size: 28, weight: .semibold))
+                .foregroundStyle(Color.white)
         }
     }
 

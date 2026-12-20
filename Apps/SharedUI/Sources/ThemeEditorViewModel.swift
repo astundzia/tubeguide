@@ -17,6 +17,7 @@ public final class ThemeEditorViewModel {
     public var channelSearchQuery: String = ""
     public var errorMessage: String?
     public var perThemeAudioOverrides: [String: AudioNormalizationMode] = [:]
+    public var inFlightChannelToggleIds: Set<String> = []
 
     // MARK: - Dependencies
 
@@ -24,7 +25,8 @@ public final class ThemeEditorViewModel {
     @ObservationIgnored private let scheduler: any EPGScheduling
     @ObservationIgnored private let clock: any ClockProviding
     @ObservationIgnored private var selectionGeneration: UInt64 = 0
-    @ObservationIgnored private var settingsMutationTail: Task<Void, Never>?
+    @ObservationIgnored private var mutationTail: Task<Void, Never>?
+    @ObservationIgnored private var themeRebuildGenerations: [String: UInt64] = [:]
     @ObservationIgnored public var onDidMutateThemes: (@MainActor () async -> Void)?
 
     public init(
@@ -189,32 +191,66 @@ public final class ThemeEditorViewModel {
         normalized.name = trimmedName
         errorMessage = nil
 
-        do {
-            try await store.upsertTheme(normalized)
-            themes = try await store.fetchAllThemes()
-            try await scheduler.rebuildSchedule(forTheme: normalized.themeId, now: clock.nowUnix)
-            await onDidMutateThemes?()
-        } catch {
-            errorMessage = error.localizedDescription
+        let rebuildGen = bumpRebuildGeneration(for: normalized.themeId)
+        await runSerializedMutation {
+            do {
+                try await self.store.upsertTheme(normalized)
+                self.themes = try await self.store.fetchAllThemes()
+                if self.themeRebuildGenerations[normalized.themeId] == rebuildGen {
+                    try await self.scheduler.rebuildSchedule(forTheme: normalized.themeId, now: self.clock.nowUnix)
+                    await self.onDidMutateThemes?()
+                }
+            } catch {
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    /// Patches only `discoveryQueries` onto the currently persisted theme row so adding or removing
+    /// a discovery query never commits or wipes unrelated unsaved draft fields in the Theme Editor.
+    public func updateDiscoveryQueries(forTheme themeId: String, queries: [String]) async {
+        errorMessage = nil
+        let rebuildGen = bumpRebuildGeneration(for: themeId)
+        await runSerializedMutation {
+            do {
+                guard var persisted = try await self.store.fetchTheme(id: themeId) else {
+                    self.errorMessage = "Theme not found."
+                    return
+                }
+                persisted.discoveryQueries = queries
+                try await self.store.upsertTheme(persisted)
+                self.themes = try await self.store.fetchAllThemes()
+                if self.themeRebuildGenerations[themeId] == rebuildGen {
+                    try await self.scheduler.rebuildSchedule(forTheme: themeId, now: self.clock.nowUnix)
+                    await self.onDidMutateThemes?()
+                }
+            } catch {
+                self.errorMessage = error.localizedDescription
+            }
         }
     }
 
     public func deleteTheme(_ themeId: String) async {
         errorMessage = nil
-        do {
-            try await store.deleteTheme(themeId: themeId)
+        await runSerializedMutation {
+            do {
+                try await self.store.deleteTheme(themeId: themeId)
 
-            try await runSerializedSettingsUpdate { settings in
-                settings.perThemeAudioOverrides.removeValue(forKey: themeId) != nil
-            }
+                let updatedSettings = try await self.store.updateCurationSettings(now: self.clock.nowUnix) { settings in
+                    var updated = settings
+                    updated.perThemeAudioOverrides.removeValue(forKey: themeId)
+                    return updated
+                }
+                self.perThemeAudioOverrides = updatedSettings.perThemeAudioOverrides
 
-            themes = try await store.fetchAllThemes()
-            if selectedThemeId == themeId {
-                await selectTheme(themes.first?.themeId)
+                self.themes = try await self.store.fetchAllThemes()
+                if self.selectedThemeId == themeId {
+                    await self.selectTheme(self.themes.first?.themeId)
+                }
+                await self.onDidMutateThemes?()
+            } catch {
+                self.errorMessage = error.localizedDescription
             }
-            await onDidMutateThemes?()
-        } catch {
-            errorMessage = error.localizedDescription
         }
     }
 
@@ -222,26 +258,34 @@ public final class ThemeEditorViewModel {
 
     public func toggleChannelAssignment(_ channelId: String) async {
         guard let themeId = selectedThemeId else { return }
+        guard inFlightChannelToggleIds.insert(channelId).inserted else { return }
         let generation = selectionGeneration
-        let wasAssigned = assignedChannelIds.contains(channelId)
+        let rebuildGen = bumpRebuildGeneration(for: themeId)
         errorMessage = nil
 
-        do {
-            if wasAssigned {
-                try await store.removeChannel(channelId, fromTheme: themeId)
-                if selectionGeneration == generation && selectedThemeId == themeId {
-                    assignedChannelIds.remove(channelId)
+        await runSerializedMutation {
+            defer { self.inFlightChannelToggleIds.remove(channelId) }
+            do {
+                let currentAssigned = try await self.store.fetchChannelIds(forTheme: themeId)
+                let wasAssigned = currentAssigned.contains(channelId)
+                if wasAssigned {
+                    try await self.store.removeChannel(channelId, fromTheme: themeId)
+                    if self.selectionGeneration == generation && self.selectedThemeId == themeId {
+                        self.assignedChannelIds.remove(channelId)
+                    }
+                } else {
+                    try await self.store.assignChannel(channelId, toTheme: themeId)
+                    if self.selectionGeneration == generation && self.selectedThemeId == themeId {
+                        self.assignedChannelIds.insert(channelId)
+                    }
                 }
-            } else {
-                try await store.assignChannel(channelId, toTheme: themeId)
-                if selectionGeneration == generation && selectedThemeId == themeId {
-                    assignedChannelIds.insert(channelId)
+                if self.themeRebuildGenerations[themeId] == rebuildGen {
+                    try await self.scheduler.rebuildSchedule(forTheme: themeId, now: self.clock.nowUnix)
+                    await self.onDidMutateThemes?()
                 }
+            } catch {
+                self.errorMessage = error.localizedDescription
             }
-            try await scheduler.rebuildSchedule(forTheme: themeId, now: clock.nowUnix)
-            await onDidMutateThemes?()
-        } catch {
-            errorMessage = error.localizedDescription
         }
     }
 
@@ -255,21 +299,26 @@ public final class ThemeEditorViewModel {
         }
 
         errorMessage = nil
-        do {
-            let rule = ThemeKeywordRule(
-                themeId: themeId,
-                ruleType: type,
-                pattern: trimmed
-            )
-            _ = try await store.addKeywordRule(rule)
-            let updatedRules = try await store.fetchKeywordRules(forTheme: themeId)
-            if selectionGeneration == generation && selectedThemeId == themeId {
-                keywordRules = updatedRules
+        let rebuildGen = bumpRebuildGeneration(for: themeId)
+        await runSerializedMutation {
+            do {
+                let rule = ThemeKeywordRule(
+                    themeId: themeId,
+                    ruleType: type,
+                    pattern: trimmed
+                )
+                _ = try await self.store.addKeywordRule(rule)
+                let updatedRules = try await self.store.fetchKeywordRules(forTheme: themeId)
+                if self.selectionGeneration == generation && self.selectedThemeId == themeId {
+                    self.keywordRules = updatedRules
+                }
+                if self.themeRebuildGenerations[themeId] == rebuildGen {
+                    try await self.scheduler.rebuildSchedule(forTheme: themeId, now: self.clock.nowUnix)
+                    await self.onDidMutateThemes?()
+                }
+            } catch {
+                self.errorMessage = error.localizedDescription
             }
-            try await scheduler.rebuildSchedule(forTheme: themeId, now: clock.nowUnix)
-            await onDidMutateThemes?()
-        } catch {
-            errorMessage = error.localizedDescription
         }
     }
 
@@ -277,17 +326,22 @@ public final class ThemeEditorViewModel {
         let targetThemeId = keywordRules.first(where: { $0.ruleId == ruleId })?.themeId ?? selectedThemeId
         let generation = selectionGeneration
         errorMessage = nil
-        do {
-            try await store.deleteKeywordRule(ruleId: ruleId)
-            if selectionGeneration == generation && selectedThemeId == targetThemeId {
-                keywordRules.removeAll { $0.ruleId == ruleId }
+        let rebuildGen = targetThemeId.map { bumpRebuildGeneration(for: $0) }
+        await runSerializedMutation {
+            do {
+                try await self.store.deleteKeywordRule(ruleId: ruleId)
+                if self.selectionGeneration == generation && self.selectedThemeId == targetThemeId {
+                    self.keywordRules.removeAll { $0.ruleId == ruleId }
+                }
+                if let targetThemeId, self.themeRebuildGenerations[targetThemeId] == rebuildGen {
+                    try await self.scheduler.rebuildSchedule(forTheme: targetThemeId, now: self.clock.nowUnix)
+                    await self.onDidMutateThemes?()
+                } else if targetThemeId == nil {
+                    await self.onDidMutateThemes?()
+                }
+            } catch {
+                self.errorMessage = error.localizedDescription
             }
-            if let targetThemeId {
-                try await scheduler.rebuildSchedule(forTheme: targetThemeId, now: clock.nowUnix)
-            }
-            await onDidMutateThemes?()
-        } catch {
-            errorMessage = error.localizedDescription
         }
     }
 
@@ -297,36 +351,40 @@ public final class ThemeEditorViewModel {
         guard let themeId = selectedThemeId else { return }
         errorMessage = nil
 
-        do {
-            try await runSerializedSettingsUpdate { settings in
-                if let mode {
-                    settings.perThemeAudioOverrides[themeId] = mode
-                } else {
-                    settings.perThemeAudioOverrides.removeValue(forKey: themeId)
+        await runSerializedMutation {
+            do {
+                let updated = try await self.store.updateCurationSettings(now: self.clock.nowUnix) { settings in
+                    var next = settings
+                    if let mode {
+                        next.perThemeAudioOverrides[themeId] = mode
+                    } else {
+                        next.perThemeAudioOverrides.removeValue(forKey: themeId)
+                    }
+                    return next
                 }
-                return true
+                self.perThemeAudioOverrides = updated.perThemeAudioOverrides
+                await self.onDidMutateThemes?()
+            } catch {
+                self.errorMessage = error.localizedDescription
             }
-            await onDidMutateThemes?()
-        } catch {
-            errorMessage = error.localizedDescription
         }
     }
 
-    private func runSerializedSettingsUpdate(
-        _ mutate: @escaping @MainActor @Sendable (inout CurationSettings) -> Bool
-    ) async throws {
-        let previous = settingsMutationTail
-        let task = Task<Void, Error> { @MainActor in
+    private func bumpRebuildGeneration(for themeId: String) -> UInt64 {
+        let next = (themeRebuildGenerations[themeId] ?? 0) &+ 1
+        themeRebuildGenerations[themeId] = next
+        return next
+    }
+
+    private func runSerializedMutation(
+        _ operation: @escaping @MainActor () async -> Void
+    ) async {
+        let previous = mutationTail
+        let task = Task<Void, Never> { @MainActor in
             _ = await previous?.value
-            var settings = try await self.store.fetchCurationSettings()
-            if mutate(&settings) {
-                try await self.store.saveCurationSettings(settings, updatedAt: self.clock.nowUnix)
-                self.perThemeAudioOverrides = settings.perThemeAudioOverrides
-            }
+            await operation()
         }
-        settingsMutationTail = Task { @MainActor in
-            _ = try? await task.value
-        }
-        try await task.value
+        mutationTail = task
+        await task.value
     }
 }

@@ -422,4 +422,38 @@ struct LoopbackOAuthServerTests {
         let cancelElapsed = ProcessInfo.processInfo.systemUptime - cancelStart
         #expect(cancelElapsed < 3.0, "Slowloris hung Task cancellation (elapsed: \(cancelElapsed)s)")
     }
+
+    @Test("Multiplexed poll loop serves legitimate OAuth callback immediately while idle Slowloris sockets are held open")
+    func concurrentSlowlorisSocketsNeverBlockLegitimateCallback() async throws {
+        let server = try LoopbackOAuthServer()
+        defer { server.close() }
+
+        let callbackTask = Task {
+            try await server.awaitCallback(expectedState: "multi-state", timeoutSec: 10)
+        }
+
+        // Open 3 idle Slowloris / preconnect sockets that send partial or zero bytes and stay open.
+        let slowFD1 = try connectLoopbackSocket(port: server.port)
+        let slowFD2 = try connectLoopbackSocket(port: server.port)
+        let slowFD3 = try connectLoopbackSocket(port: server.port)
+        defer {
+            Darwin.close(slowFD1)
+            Darwin.close(slowFD2)
+            Darwin.close(slowFD3)
+        }
+        sendAllBytes(Data("GET /oauth2callback?partial".utf8), to: slowFD1)
+        try await Task.sleep(for: .milliseconds(40))
+
+        // Now send the real OAuth callback on a 4th socket; it MUST succeed immediately without waiting 2s!
+        let start = ProcessInfo.processInfo.systemUptime
+        let validReq = Data(
+            "GET /oauth2callback?code=fast-code&state=multi-state HTTP/1.1\r\nHost: 127.0.0.1:\(server.port)\r\n\r\n".utf8
+        )
+        let response = try await sendRawHTTPRequest(port: server.port, rawBytes: validReq)
+        #expect(response.hasPrefix("HTTP/1.1 200 OK"))
+
+        let code = try await callbackTask.value
+        #expect(code == "fast-code")
+        #expect(ProcessInfo.processInfo.systemUptime - start < 1.0)
+    }
 }

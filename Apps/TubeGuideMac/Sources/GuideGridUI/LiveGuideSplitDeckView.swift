@@ -265,27 +265,14 @@ public struct LiveGuideSplitDeckView<PlayerSurface: View>: View {
                 }
             }
             .overlay(alignment: .topLeading) {
-                if let hovered = hoverController.activePreview {
-                    let cardWidth: CGFloat = 370
-                    let estimatedHeight: CGFloat = 158
-                    let margin: CGFloat = 12
-                    let preferredX = hovered.cellFrame.minX + 20
-                    let clampedX = min(
-                        max(margin, preferredX),
-                        max(margin, geometry.size.width - cardWidth - margin)
-                    )
-                    let belowY = hovered.cellFrame.maxY + 8
-                    let aboveY = max(margin, hovered.cellFrame.minY - estimatedHeight - 8)
-                    let clampedY = (belowY + estimatedHeight <= geometry.size.height - margin)
-                        ? belowY
-                        : aboveY
-
-                    hoveredProgramPreviewCard(hovered, cardWidth: cardWidth)
-                        .offset(x: clampedX, y: clampedY)
-                        .allowsHitTesting(false)
-                        .transition(.opacity)
-                        .zIndex(35)
-                }
+                LiveGuideHoverPreviewLayer(
+                    hoverController: hoverController,
+                    containerSize: geometry.size,
+                    cardBuilder: { hovered, cardWidth in
+                        hoveredProgramPreviewCard(hovered, cardWidth: cardWidth)
+                    }
+                )
+                .zIndex(35)
             }
             .onDisappear {
                 hoverController.cancelAll()
@@ -554,9 +541,16 @@ public struct LiveGuideSplitDeckView<PlayerSurface: View>: View {
                         .fill(isActiveTheme ? themeColor : Color.clear)
                         .frame(width: 3, height: 34)
 
-                    VStack(alignment: .leading, spacing: 4) {
+                    ChannelThemeIconView(
+                        theme: theme,
+                        size: 30,
+                        cornerRadius: 7,
+                        showBorder: true
+                    )
+
+                    VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 6) {
-                            ChannelBadgeView(theme: theme, size: .compact)
+                            ChannelBadgeView(theme: theme, size: .compact, showIcon: false)
 
                             if isActiveTheme {
                                 Circle()
@@ -604,8 +598,26 @@ public struct LiveGuideSplitDeckView<PlayerSurface: View>: View {
                 (isActiveTheme ? BroadcastTheme.elevatedPanel.opacity(0.28) : Color.clear)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                ForEach(slots, id: \.video.videoId) { enriched in
-                    if let frame = GuideGridMath.slotFrame(for: enriched.slot, in: window),
+                let visibleOrdered = slots
+                    .filter { $0.slot.endTime > $0.slot.startTime && $0.slot.endTime > window.startUnix && $0.slot.startTime < window.endUnix }
+                    .sorted { lhs, rhs in
+                        if lhs.slot.startTime != rhs.slot.startTime {
+                            return lhs.slot.startTime < rhs.slot.startTime
+                        }
+                        return lhs.video.videoId < rhs.video.videoId
+                    }
+                ForEach(Array(visibleOrdered.enumerated()), id: \.element.video.videoId) { idx, enriched in
+                    let nextSlotStartX: CGFloat? = (idx + 1 < visibleOrdered.count)
+                        ? GuideGridMath.xOffset(
+                            for: max(visibleOrdered[idx + 1].slot.startTime, window.startUnix),
+                            in: window
+                        )
+                        : nil
+                    if let frame = GuideGridMath.slotFrame(
+                        for: enriched.slot,
+                        in: window,
+                        maxEndX: nextSlotStartX
+                    ),
                        frame.x + frame.width >= visibleMinX,
                        frame.x <= visibleMaxX {
                         let cellWidth = max(4, frame.width - 3)
@@ -639,8 +651,9 @@ public struct LiveGuideSplitDeckView<PlayerSurface: View>: View {
         let isAiring = isSelected || (theme.themeId == guideViewModel.activeThemeId && enriched.slot.isAiring(at: nowUnix))
         let isPast = theme.themeId == guideViewModel.activeThemeId && enriched.slot.endTime <= nowUnix
         let themeColor = Color(hex: theme.colorHex)
-        let hasSegments = !enriched.segments.isEmpty
-        let primarySegmentCategory = enriched.segments.first?.category ?? .sponsor
+        let visibleSegments = guideViewModel.settings.visibleSponsorSegments(in: enriched.segments)
+        let hasSegments = !visibleSegments.isEmpty
+        let primarySegmentCategory = visibleSegments.first?.category ?? .sponsor
 
         let backgroundFill: Color = {
             if isSelected {
@@ -702,7 +715,7 @@ public struct LiveGuideSplitDeckView<PlayerSurface: View>: View {
                                 RoundedRectangle(cornerRadius: 3, style: .continuous)
                                     .fill(BroadcastTheme.sponsorColor(for: primarySegmentCategory).opacity(0.16))
                             )
-                            .accessibilityLabel("\(enriched.segments.count) SponsorBlock segments")
+                            .accessibilityLabel("\(visibleSegments.count) SponsorBlock segments")
                         }
                     }
 
@@ -1151,18 +1164,43 @@ private struct ActiveSlotProgressBar: View {
     }
 }
 
-/// Isolated Top Deck view containing the 16:9 player surface, scrub bar, and Now Airing card.
-/// Scopes 1 Hz live telemetry observation exclusively to this compact deck so the bottom EPG grid stays idle.
-private struct LiveGuideTopDeckView<PlayerSurface: View>: View {
+/// Isolated hover preview overlay observing `hoverController.activePreview` so EPG cell hover
+/// changes never invalidate `LiveGuideSplitDeckView` or its embedded player/grid rows.
+private struct LiveGuideHoverPreviewLayer<Card: View>: View {
+    let hoverController: ProgramHoverDelayController
+    let containerSize: CGSize
+    let cardBuilder: (ProgramHoverDelayController.HoveredPreview, CGFloat) -> Card
+
+    var body: some View {
+        if let hovered = hoverController.activePreview {
+            let cardWidth: CGFloat = 370
+            let estimatedHeight: CGFloat = 158
+            let margin: CGFloat = 12
+            let preferredX = hovered.cellFrame.minX + 20
+            let clampedX = min(
+                max(margin, preferredX),
+                max(margin, containerSize.width - cardWidth - margin)
+            )
+            let belowY = hovered.cellFrame.maxY + 8
+            let aboveY = max(margin, hovered.cellFrame.minY - estimatedHeight - 8)
+            let clampedY = (belowY + estimatedHeight <= containerSize.height - margin)
+                ? belowY
+                : aboveY
+
+            cardBuilder(hovered, cardWidth)
+                .offset(x: clampedX, y: clampedY)
+                .allowsHitTesting(false)
+                .transition(.opacity)
+        }
+    }
+}
+
+/// Tiny leaf view observing 1 Hz telemetry for the Top Deck scrub bar so `LiveGuideTopDeckView`
+/// (and `playerSurface()` / description `ScrollView`) never rebuild on telemetry ticks.
+private struct LiveGuideTopDeckScrubBarLeaf: View {
     let guideViewModel: GuideViewModel
-    let timeZone: TimeZone
-    let availableHeight: CGFloat
-    let availableWidth: CGFloat
+    let width: CGFloat
     let onSeek: (Double) -> Void
-    let onToggleAudioNormalization: () -> Void
-    let onMarkCurrentAsWatched: () -> Void
-    let onSwapSlot: (EnrichedEPGSlot) -> Void
-    let playerSurface: () -> PlayerSurface
 
     private var activeDurationSeconds: Double {
         if guideViewModel.telemetry.durationSec.isFinite && guideViewModel.telemetry.durationSec > 0 {
@@ -1178,6 +1216,120 @@ private struct LiveGuideTopDeckView<PlayerSurface: View>: View {
         }
         return guideViewModel.requestedStartSeconds
     }
+
+    var body: some View {
+        SponsorBlockScrubBar(
+            currentTimeSec: activeElapsedSeconds,
+            durationSec: activeDurationSeconds,
+            segments: guideViewModel.activeSlot?.segments ?? [],
+            settings: guideViewModel.settings,
+            isInteractive: guideViewModel.activeSlot != nil,
+            showTimeLabels: true,
+            onSeek: onSeek
+        )
+        .frame(width: width)
+    }
+}
+
+/// Tiny leaf view observing 1 Hz elapsed/duration/remaining readout decoupled from Top Deck layout.
+private struct LiveGuideTopDeckClockLeaf: View {
+    let guideViewModel: GuideViewModel
+
+    private var activeDurationSeconds: Double {
+        if guideViewModel.telemetry.durationSec.isFinite && guideViewModel.telemetry.durationSec > 0 {
+            return guideViewModel.telemetry.durationSec
+        }
+        return Double(guideViewModel.activeSlot?.video.rawDurationSec ?? 0)
+    }
+
+    private var activeElapsedSeconds: Double {
+        if let activeSlot = guideViewModel.activeSlot,
+           guideViewModel.telemetry.videoId == activeSlot.video.videoId {
+            return guideViewModel.telemetry.currentTimeSec
+        }
+        return guideViewModel.requestedStartSeconds
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(
+                "\(DurationFormatter.formatPlaybackTime(activeElapsedSeconds)) / \(DurationFormatter.formatDuration(activeDurationSeconds))"
+            )
+            .font(.system(size: 11, weight: .medium, design: .monospaced))
+            .foregroundStyle(BroadcastTheme.textSecondary)
+
+            Text("(\(DurationFormatter.formatRemaining(elapsed: activeElapsedSeconds, duration: activeDurationSeconds)))")
+                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                .foregroundStyle(BroadcastTheme.textMuted)
+        }
+    }
+}
+
+/// Tiny leaf view observing 1-4 Hz audio gain telemetry decoupled from Top Deck layout.
+private struct LiveGuideTopDeckAudioBadgeLeaf: View {
+    let guideViewModel: GuideViewModel
+    let onToggleAudioNormalization: () -> Void
+
+    var body: some View {
+        let audioMode = guideViewModel.activeAudioMode
+        let audioBadgeText = GuideGridFormatting.audioNormalizationBadge(
+            mode: audioMode,
+            telemetry: guideViewModel.telemetry
+        )
+
+        Button(action: onToggleAudioNormalization) {
+            HStack(spacing: 5) {
+                Image(systemName: audioMode == .off ? "speaker.slash" : "waveform")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(
+                        audioMode == .off ? BroadcastTheme.textMuted : BroadcastTheme.accentBlue
+                    )
+
+                Text(audioBadgeText)
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(
+                        audioMode == .off ? BroadcastTheme.textSecondary : BroadcastTheme.textPrimary
+                    )
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(
+                Capsule()
+                    .fill(
+                        audioMode == .off
+                            ? BroadcastTheme.surfaceBackground
+                            : BroadcastTheme.accentBlue.opacity(0.16)
+                    )
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        audioMode == .off
+                            ? BroadcastTheme.hairlineBorder
+                            : BroadcastTheme.accentBlue.opacity(0.5),
+                        lineWidth: 1
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Audio normalization telemetry: \(audioBadgeText)")
+    }
+}
+
+/// Isolated Top Deck view containing the 16:9 player surface, scrub bar, and Now Airing card.
+/// Scopes 1-4 Hz live telemetry observation exclusively to tiny leaf subviews so neither the
+/// embedded player surface, the description ScrollView, nor the bottom EPG grid rebuilds on ticks.
+private struct LiveGuideTopDeckView<PlayerSurface: View>: View {
+    let guideViewModel: GuideViewModel
+    let timeZone: TimeZone
+    let availableHeight: CGFloat
+    let availableWidth: CGFloat
+    let onSeek: (Double) -> Void
+    let onToggleAudioNormalization: () -> Void
+    let onMarkCurrentAsWatched: () -> Void
+    let onSwapSlot: (EnrichedEPGSlot) -> Void
+    let playerSurface: () -> PlayerSurface
 
     var body: some View {
         let verticalPadding: CGFloat = 12
@@ -1200,16 +1352,11 @@ private struct LiveGuideTopDeckView<PlayerSurface: View>: View {
                         .strokeBorder(BroadcastTheme.hairlineBorder, lineWidth: 1)
                 )
 
-                SponsorBlockScrubBar(
-                    currentTimeSec: activeElapsedSeconds,
-                    durationSec: activeDurationSeconds,
-                    segments: guideViewModel.activeSlot?.segments ?? [],
-                    settings: guideViewModel.settings,
-                    isInteractive: guideViewModel.activeSlot != nil,
-                    showTimeLabels: true,
+                LiveGuideTopDeckScrubBarLeaf(
+                    guideViewModel: guideViewModel,
+                    width: idealVideoWidth,
                     onSeek: onSeek
                 )
-                .frame(width: idealVideoWidth)
             }
             .frame(maxHeight: .infinity, alignment: .center)
 
@@ -1225,11 +1372,6 @@ private struct LiveGuideTopDeckView<PlayerSurface: View>: View {
         let activeTheme = guideViewModel.activeTheme
         let activeSlot = guideViewModel.activeSlot
         let nextSlot = guideViewModel.nextSlot
-        let audioMode = guideViewModel.activeAudioMode
-        let audioBadgeText = GuideGridFormatting.audioNormalizationBadge(
-            mode: audioMode,
-            telemetry: guideViewModel.telemetry
-        )
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 8) {
@@ -1292,43 +1434,10 @@ private struct LiveGuideTopDeckView<PlayerSurface: View>: View {
                     .help("Stop watching this channel and browse the Live Guide without marking videos watched")
                 }
 
-                Button(action: onToggleAudioNormalization) {
-                    HStack(spacing: 5) {
-                        Image(systemName: audioMode == .off ? "speaker.slash" : "waveform")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(
-                                audioMode == .off ? BroadcastTheme.textMuted : BroadcastTheme.accentBlue
-                            )
-
-                        Text(audioBadgeText)
-                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(
-                                audioMode == .off ? BroadcastTheme.textSecondary : BroadcastTheme.textPrimary
-                            )
-                            .lineLimit(1)
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(
-                        Capsule()
-                            .fill(
-                                audioMode == .off
-                                    ? BroadcastTheme.surfaceBackground
-                                    : BroadcastTheme.accentBlue.opacity(0.16)
-                            )
-                    )
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(
-                                audioMode == .off
-                                    ? BroadcastTheme.hairlineBorder
-                                    : BroadcastTheme.accentBlue.opacity(0.5),
-                                lineWidth: 1
-                            )
-                    )
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Audio normalization telemetry: \(audioBadgeText)")
+                LiveGuideTopDeckAudioBadgeLeaf(
+                    guideViewModel: guideViewModel,
+                    onToggleAudioNormalization: onToggleAudioNormalization
+                )
             }
 
             if let activeSlot {
@@ -1348,15 +1457,7 @@ private struct LiveGuideTopDeckView<PlayerSurface: View>: View {
                             .font(.system(size: 11))
                             .foregroundStyle(BroadcastTheme.textMuted)
 
-                        Text(
-                            "\(DurationFormatter.formatPlaybackTime(activeElapsedSeconds)) / \(DurationFormatter.formatDuration(activeDurationSeconds))"
-                        )
-                        .font(.system(size: 11, weight: .medium, design: .monospaced))
-                        .foregroundStyle(BroadcastTheme.textSecondary)
-
-                        Text("(\(DurationFormatter.formatRemaining(elapsed: activeElapsedSeconds, duration: activeDurationSeconds)))")
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
-                            .foregroundStyle(BroadcastTheme.textMuted)
+                        LiveGuideTopDeckClockLeaf(guideViewModel: guideViewModel)
 
                         Spacer(minLength: 0)
                     }

@@ -34,10 +34,10 @@ struct SQLiteSchemaAndCascadeTests {
         #expect(FileManager.default.fileExists(atPath: dbURL.path))
         #expect(try await store.journalMode().lowercased() == "wal")
         #expect(try await store.foreignKeysEnabled() == true)
-        #expect(DatabaseMigrator.latestVersion == 3)
+        #expect(DatabaseMigrator.latestVersion == 5)
         #expect(try await store.schemaVersion() == DatabaseMigrator.latestVersion)
 
-        // Verify all 13 tables exist
+        // Verify all 15 tables exist
         let expectedTables = [
             "channels",
             "themes",
@@ -46,12 +46,14 @@ struct SQLiteSchemaAndCascadeTests {
             "theme_keyword_rules",
             "videos",
             "sponsor_segments",
+            "sponsor_fetch_metadata",
             "watch_history",
             "epg_schedule",
             "sponsorblock_stats",
             "settings",
             "api_quota_ledger",
-            "discovery_cache"
+            "discovery_cache",
+            "sync_dirty_timestamps"
         ]
         for table in expectedTables {
             let found = try await store.queryScalarString(
@@ -60,11 +62,9 @@ struct SQLiteSchemaAndCascadeTests {
             #expect(found == table, "Expected table '\(table)' to exist")
         }
 
-        // Verify required v1, v2, and v3 performance indexes exist (redundant v1 duplicates dropped in v3)
+        // Verify required active performance indexes exist (redundant v1/v2 indexes pruned in v3 & v5)
         let expectedIndexes = [
-            "idx_videos_channel_id",
             "idx_sponsor_segments_video_id",
-            "idx_watch_history_source_pct",
             "idx_watch_history_watched_at",
             "idx_videos_channel_flags",
             "idx_videos_discovery_theme_id",
@@ -75,13 +75,20 @@ struct SQLiteSchemaAndCascadeTests {
             "idx_epg_schedule_start_end",
             "idx_sponsorblock_stats_skipped_at",
             "idx_channels_blocked",
-            "idx_channels_subscribed"
+            "idx_channels_subscribed",
+            "idx_sponsor_fetch_metadata_fetched_at"
         ]
         for idx in expectedIndexes {
             let found = try await store.queryScalarString(
                 "SELECT name FROM sqlite_master WHERE type = 'index' AND name = '\(idx)';"
             )
             #expect(found == idx, "Expected index '\(idx)' to exist")
+        }
+        for prunedIdx in ["idx_videos_channel_id", "idx_watch_history_source_pct"] {
+            let found = try await store.queryScalarString(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND name = '\(prunedIdx)';"
+            )
+            #expect(found == nil, "Expected redundant index '\(prunedIdx)' to be pruned in v5")
         }
 
         // Seed a channel and verify reopening is idempotent and preserves data
@@ -160,24 +167,36 @@ struct SQLiteSchemaAndCascadeTests {
             TestFixtures.video(id: "vid_2", channelId: "UC_1")
         ])
 
-        try await store.replaceSegments(forVideo: "vid_1", segments: [
-            SponsorSegment(segmentUUID: "seg-1", videoId: "vid_1", category: .sponsor, actionType: .skip, startSec: 10, endSec: 45, votes: 12),
-            SponsorSegment(segmentUUID: "seg-2", videoId: "vid_1", category: .outro, actionType: .skip, startSec: 850, endSec: 900, votes: 4)
-        ])
-        try await store.replaceSegments(forVideo: "vid_2", segments: [
-            SponsorSegment(segmentUUID: "seg-3", videoId: "vid_2", category: .intro, actionType: .skip, startSec: 0, endSec: 15, votes: 3)
-        ])
+        try await store.replaceSegments(
+            forVideo: "vid_1",
+            segments: [
+                SponsorSegment(segmentUUID: "seg-1", videoId: "vid_1", category: .sponsor, actionType: .skip, startSec: 10, endSec: 45, votes: 12),
+                SponsorSegment(segmentUUID: "seg-2", videoId: "vid_1", category: .outro, actionType: .skip, startSec: 850, endSec: 900, votes: 4)
+            ],
+            fetchedAt: 1_765_900_000,
+            queriedAllCategories: true
+        )
+        try await store.replaceSegments(
+            forVideo: "vid_2",
+            segments: [
+                SponsorSegment(segmentUUID: "seg-3", videoId: "vid_2", category: .intro, actionType: .skip, startSec: 0, endSec: 15, votes: 3)
+            ],
+            fetchedAt: 1_765_900_000,
+            queriedAllCategories: true
+        )
         try await store.replaceAllSlots(forTheme: "theme-1", with: [
             EPGSlot(themeId: "theme-1", videoId: "vid_1", startTime: 1000, endTime: 1900, curationScore: 0.9),
             EPGSlot(themeId: "theme-1", videoId: "vid_2", startTime: 1900, endTime: 2800, curationScore: 0.8)
         ])
 
-        // Delete vid_1 directly and verify ON DELETE CASCADE on sponsor_segments and epg_schedule
+        // Delete vid_1 directly and verify ON DELETE CASCADE on sponsor_segments, sponsor_fetch_metadata, and epg_schedule
         try await store.executeRawSQL("DELETE FROM videos WHERE video_id = 'vid_1';")
 
         #expect(try await store.fetchVideo(id: "vid_1") == nil)
         #expect(try await store.fetchSegments(forVideo: "vid_1").isEmpty)
+        #expect(try await store.fetchSponsorFetchMetadata(forVideo: "vid_1") == nil)
         #expect(try await store.fetchSegments(forVideo: "vid_2").count == 1)
+        #expect(try await store.fetchSponsorFetchMetadata(forVideo: "vid_2")?.segmentCount == 1)
 
         let remainingSlots = try await store.fetchSlots(forTheme: "theme-1", from: 0, to: 5000)
         #expect(remainingSlots.count == 1)
@@ -268,15 +287,15 @@ struct SQLiteSchemaAndCascadeTests {
         }
 
         let upgraded = try SQLiteDatabaseStore(url: dbURL)
-        #expect(try await upgraded.schemaVersion() == 3)
+        #expect(try await upgraded.schemaVersion() == DatabaseMigrator.latestVersion)
         #expect(try await upgraded.fetchChannel(id: "UC_V1")?.title == "Legacy V1 Channel")
 
         for idx in [
-            "idx_watch_history_source_pct",
             "idx_videos_channel_flags",
             "idx_epg_schedule_theme_end",
             "idx_channels_blocked",
-            "idx_channels_subscribed"
+            "idx_channels_subscribed",
+            "idx_sponsor_fetch_metadata_fetched_at"
         ] {
             let found = try await upgraded.queryScalarString(
                 "SELECT name FROM sqlite_master WHERE type = 'index' AND name = '\(idx)';"
@@ -406,5 +425,58 @@ struct SQLiteSchemaAndCascadeTests {
         // In-memory store remains unaffected.
         let memStore = try SQLiteDatabaseStore(inMemory: true)
         #expect(memStore.corruptionRecovery == nil)
+    }
+
+    @Test("DatabaseMigrator rejects downgrades, SQLiteConnection guards read-to-write nesting & NaN bindDouble, and atomic registries recover corrupt JSON")
+    func persistencePhase4Hardening() async throws {
+        // 1. Future schema downgrade guard
+        let conn = try SQLiteConnection(path: ":memory:")
+        try conn.execute("PRAGMA user_version = 999;")
+        #expect(throws: DomainError.self) {
+            try DatabaseMigrator.migrate(conn)
+        }
+
+        // 2. Reject starting write inTransaction inside inReadTransaction
+        let txConn = try SQLiteConnection(path: ":memory:")
+        try DatabaseMigrator.migrate(txConn)
+        #expect(throws: DomainError.self) {
+            try txConn.inReadTransaction {
+                try txConn.inTransaction {
+                    try txConn.execute("SELECT 1;")
+                }
+            }
+        }
+        #expect(txConn.transactionDepth == 0)
+
+        // 3. bindDouble rejects NaN and Infinity
+        let stmt = try txConn.prepare("SELECT ?;")
+        #expect(throws: DomainError.self) {
+            try stmt.bindDouble(Double.nan, at: 1)
+        }
+        #expect(throws: DomainError.self) {
+            try stmt.bindDouble(Double.infinity, at: 1)
+        }
+
+        // 4. Corrupt-JSON self-recovery & concurrent atomic updates in PausedWatchHistoryRegistry & PlaybackResumeStore
+        let store = try SQLiteDatabaseStore(inMemory: true)
+        try await store.saveSetting(key: PausedWatchHistoryRegistry.settingKey, valueJSON: "{corrupt!", updatedAt: 100)
+        let afterPausedRecover = await PausedWatchHistoryRegistry.add(videoId: "vid_ok", in: store, now: 200)
+        #expect(afterPausedRecover == ["vid_ok"])
+
+        try await store.saveSetting(key: PlaybackResumeStore.settingKey, valueJSON: "[corrupt!", updatedAt: 100)
+        await PlaybackResumeStore.save(videoId: "vid_res", positionSec: 90, durationSec: 600, now: 200, in: store)
+        #expect(await PlaybackResumeStore.positionSeconds(for: "vid_res", in: store) == 90)
+
+        // 5. Corrupt curation_settings JSON quarantines raw payload and self-heals on fetch & atomic update
+        try await store.saveSetting(key: "curation_settings", valueJSON: "{broken-json", updatedAt: 300)
+        let recovered = try await store.fetchCurationSettings()
+        #expect(recovered == CurationSettings())
+        let updated = try await store.updateCurationSettings(now: 400) { current in
+            var next = current
+            next.sponsorBlockEnabled = false
+            return next
+        }
+        #expect(updated.sponsorBlockEnabled == false)
+        #expect(try await store.fetchCurationSettings().sponsorBlockEnabled == false)
     }
 }

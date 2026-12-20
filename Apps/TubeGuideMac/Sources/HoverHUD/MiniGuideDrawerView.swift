@@ -22,46 +22,54 @@ public struct MiniGuideDrawerView: View {
         self.onDismiss = onDismiss
     }
 
-    private var rows: [MiniGuideRowSummary] {
-        MiniGuideWindowing.rowSummaries(
+    private func rows(at now: Int) -> [MiniGuideRowSummary] {
+        var displayByTheme: [String: [EnrichedEPGSlot]] = [:]
+        displayByTheme.reserveCapacity(guideViewModel.themes.count)
+        for theme in guideViewModel.themes {
+            displayByTheme[theme.themeId] = guideViewModel.displaySlots(for: theme.themeId, at: now)
+        }
+        return MiniGuideWindowing.rowSummaries(
             allThemes: guideViewModel.themes,
-            slotsByTheme: guideViewModel.slotsByTheme,
+            slotsByTheme: displayByTheme,
             activeThemeId: guideViewModel.activeThemeId,
-            now: guideViewModel.nowUnix,
+            now: now,
             maxRows: maxRows
         )
     }
 
     public var body: some View {
-        let currentRows = rows
-        return VStack(spacing: 0) {
-            headerBar(visibleRowCount: currentRows.count)
-            Divider()
-                .overlay(BroadcastTheme.hairlineBorder)
+        TimelineView(.periodic(from: .now, by: 5)) { _ in
+            let now = guideViewModel.nowUnix
+            let currentRows = rows(at: now)
+            VStack(spacing: 0) {
+                headerBar(visibleRowCount: currentRows.count)
+                Divider()
+                    .overlay(BroadcastTheme.hairlineBorder)
 
-            if currentRows.isEmpty {
-                emptyStateView
-            } else {
-                VStack(spacing: 0) {
-                    ForEach(Array(currentRows.enumerated()), id: \.element.id) { index, summary in
-                        miniGuideRow(summary)
-                        if index < currentRows.count - 1 {
-                            Divider()
-                                .overlay(BroadcastTheme.hairlineBorder.opacity(0.75))
+                if currentRows.isEmpty {
+                    emptyStateView
+                } else {
+                    VStack(spacing: 0) {
+                        ForEach(Array(currentRows.enumerated()), id: \.element.id) { index, summary in
+                            miniGuideRow(summary)
+                            if index < currentRows.count - 1 {
+                                Divider()
+                                    .overlay(BroadcastTheme.hairlineBorder.opacity(0.75))
+                            }
                         }
                     }
                 }
             }
+            .background(BroadcastTheme.panelBackground.opacity(0.95))
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(BroadcastTheme.hairlineBorder, lineWidth: 1)
+            )
+            .shadow(color: Color.black.opacity(0.65), radius: 18, y: -4)
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Live Mini-Guide")
         }
-        .background(BroadcastTheme.panelBackground.opacity(0.95))
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(BroadcastTheme.hairlineBorder, lineWidth: 1)
-        )
-        .shadow(color: Color.black.opacity(0.65), radius: 18, y: -4)
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Live Mini-Guide")
     }
 
     // MARK: - Header Bar

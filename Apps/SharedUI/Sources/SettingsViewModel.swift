@@ -104,6 +104,15 @@ public final class SettingsViewModel {
         hasPendingRebuildChanges = false
     }
 
+    /// Synchronizes externally mutated `CurationSettings` (e.g., keyboard shortcut or Remote API
+    /// toggles of audio normalization, speech enhancement, or watch-history recording) into the
+    /// Settings view model without letting an older in-flight `saveSettings()` overwrite them.
+    public func applyExternalSettingsSync(_ updated: CurationSettings) {
+        localSettingsEditGeneration &+= 1
+        settings = updated
+        recomputePendingRebuildChanges()
+    }
+
     public func saveSettings() async {
         localSettingsEditGeneration &+= 1
         let editGeneration = localSettingsEditGeneration
@@ -121,10 +130,11 @@ public final class SettingsViewModel {
             // Coalesce rapid slider drags: skip superseded writes before touching SQLite or reloading Live Guide.
             guard self.localSettingsEditGeneration == editGeneration else { return }
             do {
-                let latestPersisted = try await self.store.fetchCurationSettings()
-                var merged = snapshot
-                merged.perThemeAudioOverrides = latestPersisted.perThemeAudioOverrides
-                try await self.store.saveCurationSettings(merged, updatedAt: timestamp)
+                let merged = try await self.store.updateCurationSettings(now: timestamp) { persisted in
+                    var next = snapshot
+                    next.perThemeAudioOverrides = persisted.perThemeAudioOverrides
+                    return next
+                }
                 if self.localSettingsEditGeneration == editGeneration {
                     self.settings = merged
                 }
@@ -149,30 +159,44 @@ public final class SettingsViewModel {
         statusMessage = nil
         defer { endBusy() }
 
-        if let pendingSave = saveTailTask {
-            await pendingSave.value
-        }
+        let previous = saveTailTask
+        let token = UUID()
+        saveTailToken = token
 
-        let editGeneration = localSettingsEditGeneration
-        let snapshot = settings
+        // Chain directly onto `saveTailTask` so concurrent edits in Settings cannot interleave
+        // or be overwritten by a stale pre-await snapshot.
+        let task = Task { @MainActor [weak self] in
+            _ = await previous?.value
+            guard let self else { return }
 
-        do {
-            let now = clock.nowUnix
-            let latestPersisted = try await store.fetchCurationSettings()
-            var merged = snapshot
-            merged.perThemeAudioOverrides = latestPersisted.perThemeAudioOverrides
-            try await store.saveCurationSettings(merged, updatedAt: now)
-            try await scheduler.rebuildSchedule(now: now)
-            if localSettingsEditGeneration == editGeneration {
-                self.settings = merged
+            let editGeneration = self.localSettingsEditGeneration
+            let snapshot = self.settings
+
+            do {
+                let now = self.clock.nowUnix
+                let merged = try await self.store.updateCurationSettings(now: now) { persisted in
+                    var next = snapshot
+                    next.perThemeAudioOverrides = persisted.perThemeAudioOverrides
+                    return next
+                }
+                try await self.scheduler.rebuildSchedule(now: now)
+                if self.localSettingsEditGeneration == editGeneration {
+                    self.settings = merged
+                }
+                self.appliedCurationBaseline = merged
+                self.hasNonSettingsPendingRebuildChanges = false
+                self.recomputePendingRebuildChanges()
+                self.statusMessage = "Settings saved and Live Guide rebuilt."
+                await self.onDidApplyToLiveGuide?()
+            } catch {
+                self.errorMessage = error.localizedDescription
             }
-            appliedCurationBaseline = merged
-            hasNonSettingsPendingRebuildChanges = false
-            recomputePendingRebuildChanges()
-            statusMessage = "Settings saved and Live Guide rebuilt."
-            await onDidApplyToLiveGuide?()
-        } catch {
-            errorMessage = error.localizedDescription
+        }
+        saveTailTask = task
+        await task.value
+        if saveTailToken == token {
+            saveTailTask = nil
+            saveTailToken = nil
         }
     }
 

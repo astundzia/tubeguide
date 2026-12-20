@@ -594,4 +594,170 @@ struct InnerTubeBrowseAndProfileTests {
         #expect(channels[2].title == "Broadcast Audio Lab")
         #expect(channels[2].thumbnailURL == "https://yt3.ggpht.com/audio.jpg")
     }
+
+    @Test("Archived livestream VODs are not misclassified as live, URLError.cancelled maps to CancellationError, and HTTP 401 retries once via forced refresh")
+    func archivedLivestreamCancellationAnd401Retry() async throws {
+        // 1. Archived livestream VOD (`isLiveContent: true`, `isLive: false`, `lengthSeconds: "3600"`) -> isLive == false
+        let archivedVODJSON = """
+        {
+          "playabilityStatus": { "status": "OK" },
+          "videoDetails": {
+            "videoId": "dQw4w9WgXcQ",
+            "lengthSeconds": "3600",
+            "isLive": false,
+            "isLiveContent": true
+          },
+          "streamingData": {
+            "hlsManifestUrl": "https://manifest.googlevideo.com/api/manifest/hls_variant/archived.m3u8"
+          }
+        }
+        """
+
+        actor RotatingAuthProvider: AuthProviding {
+            private var currentToken = "expired-token-1"
+            private(set) var refreshCalls = 0
+            func currentTokens() async throws -> OAuthTokenSet? { nil }
+            func validAccessToken() async throws -> String { currentToken }
+            func forceRefreshAccessToken(ifMatching failedAccessToken: String?) async throws -> String {
+                refreshCalls += 1
+                if failedAccessToken == currentToken || failedAccessToken == nil {
+                    currentToken = "fresh-token-2"
+                }
+                return currentToken
+            }
+            func signOut() async throws {}
+            func isSignedIn() async -> Bool { true }
+        }
+
+        let auth = RotatingAuthProvider()
+        let (session, sessionId) = MockURLProtocol.makeSession { request in
+            let url = try #require(request.url)
+            let header = request.value(forHTTPHeaderField: "Authorization") ?? ""
+            if header == "Bearer expired-token-1" {
+                let unauthorized = HTTPURLResponse(
+                    url: url,
+                    statusCode: 401,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: nil
+                )!
+                return (unauthorized, Data("{}".utf8))
+            }
+            #expect(header == "Bearer fresh-token-2")
+            return (makeJSONResponse(url: url), Data(archivedVODJSON.utf8))
+        }
+        defer { MockURLProtocol.unregister(sessionId: sessionId) }
+
+        let store = InnerTubeProfileStore(keyValueStore: InMemoryKeyValueStore(), session: session)
+        let client = InnerTubeClient(auth: auth, profileStore: store, session: session)
+        let resolution = try await client.resolveStream(videoId: "dQw4w9WgXcQ")
+
+        #expect(resolution.isLive == false)
+        #expect(resolution.durationSec == 3600)
+        #expect(await auth.refreshCalls == 1)
+
+        // 2. URLError(.cancelled) maps directly to CancellationError (never DomainError.networkError)
+        let (cancelSession, cancelId) = MockURLProtocol.makeSession { _ in
+            throw URLError(.cancelled)
+        }
+        defer { MockURLProtocol.unregister(sessionId: cancelId) }
+        let cancelClient = InnerTubeClient(auth: StubAuthProvider(), profileStore: store, session: cancelSession)
+        var caughtCancellation = false
+        do {
+            _ = try await cancelClient.resolveStream(videoId: "dQw4w9WgXcQ")
+        } catch is CancellationError {
+            caughtCancellation = true
+        }
+        #expect(caughtCancellation == true)
+
+        // 3. InnerTubeProfileStore respects newer KVS `updatedAt` over older remote JSON
+        let olderRemoteBundle = InnerTubeProfileBundle(
+            updatedAt: 100,
+            primary: InnerTubeProfileBundle.compiledDefault.primary,
+            fallback: InnerTubeProfileBundle.compiledDefault.fallback
+        )
+        let newerKVSBundle = InnerTubeProfileBundle(
+            updatedAt: 500,
+            primary: InnerTubeClientProfile(
+                profileId: .visionOS,
+                clientName: "VISIONOS",
+                clientVersion: "9.99",
+                userAgent: "CustomOverrideUA/9.99",
+                osName: "visionOS",
+                osVersion: "2.0",
+                deviceModel: "RealityDevice14,1",
+                clientNameHeaderId: "101"
+            ),
+            fallback: InnerTubeProfileBundle.compiledDefault.fallback
+        )
+        let remoteData = try JSONEncoder().encode(olderRemoteBundle)
+        let (profileSession, profileSessionId) = MockURLProtocol.makeSession { request in
+            let url = try #require(request.url)
+            return (makeJSONResponse(url: url), remoteData)
+        }
+        defer { MockURLProtocol.unregister(sessionId: profileSessionId) }
+
+        let kvs = InMemoryKeyValueStore()
+        kvs.set(try JSONEncoder().encode(newerKVSBundle), forKey: InnerTubeProfileStore.kvsStorageKey)
+        let profileStore = InnerTubeProfileStore(
+            remoteURL: URL(string: "https://example.com/profiles.json")!,
+            keyValueStore: kvs,
+            session: profileSession
+        )
+        let loaded = await profileStore.loadProfiles(forceRefresh: true)
+        #expect(loaded.primary.clientVersion == "9.99")
+        let loadedSource = await profileStore.lastLoadedSource
+        #expect(loadedSource == .keyValueStore)
+
+        // 4. Paginated browse reuses 401-refreshed accessToken on subsequent pages (no repeat 401 on page 2)
+        let pageAuth = RotatingAuthProvider()
+        let seenHeaders = LockedBox<[String]>([])
+        let page1SubJSON = """
+        {
+          "contents": {
+            "items": [
+              {
+                "channelRenderer": {
+                  "channelId": "UC_PAGED_01",
+                  "title": { "simpleText": "Paged Creator 1" }
+                }
+              },
+              { "continuationItemRenderer": { "continuationEndpoint": { "continuationCommand": { "token": "NEXT_P2" } } } }
+            ]
+          }
+        }
+        """
+        let page2SubJSON = """
+        {
+          "onResponseReceivedActions": [{
+            "appendContinuationItemsAction": {
+              "continuationItems": [{
+                "gridChannelRenderer": {
+                  "channelId": "UC_PAGED_02",
+                  "title": { "runs": [{ "text": "Paged Creator 2" }] }
+                }
+              }]
+            }
+          }]
+        }
+        """
+        let (pagedSession, pagedId) = MockURLProtocol.makeSession { request in
+            let url = try #require(request.url)
+            let header = request.value(forHTTPHeaderField: "Authorization") ?? ""
+            seenHeaders.update { $0.append(header) }
+            if header == "Bearer expired-token-1" {
+                return (makeJSONResponse(url: url, statusCode: 401), Data("{}".utf8))
+            }
+            let json = try decodeJSONObject(from: request)
+            if json["browseId"] as? String == "FEsubscriptions" {
+                return (makeJSONResponse(url: url), Data(page1SubJSON.utf8))
+            }
+            return (makeJSONResponse(url: url), Data(page2SubJSON.utf8))
+        }
+        defer { MockURLProtocol.unregister(sessionId: pagedId) }
+        let pagedClient = InnerTubeClient(auth: pageAuth, profileStore: store, session: pagedSession)
+        let pagedChannels = try await pagedClient.fetchSubscriptions(maxPages: 3)
+        #expect(pagedChannels.count == 2)
+        #expect(await pageAuth.refreshCalls == 1)
+        #expect(seenHeaders.value == ["Bearer expired-token-1", "Bearer fresh-token-2", "Bearer fresh-token-2"])
+    }
 }

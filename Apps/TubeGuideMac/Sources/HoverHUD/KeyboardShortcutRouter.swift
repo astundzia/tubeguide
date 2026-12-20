@@ -48,6 +48,7 @@ public struct KeyEventInput: Sendable, Equatable {
     public var hasUndoableSponsorSkip: Bool
     public var hasDismissibleOverlay: Bool
     public var isModalPresented: Bool
+    public var isPlayerSurfaceActive: Bool
 
     public init(
         characters: String = "",
@@ -58,7 +59,8 @@ public struct KeyEventInput: Sendable, Equatable {
         hasPendingSponsorPrompt: Bool = false,
         hasUndoableSponsorSkip: Bool = false,
         hasDismissibleOverlay: Bool = false,
-        isModalPresented: Bool = false
+        isModalPresented: Bool = false,
+        isPlayerSurfaceActive: Bool = true
     ) {
         self.characters = characters
         self.specialKey = specialKey
@@ -69,6 +71,7 @@ public struct KeyEventInput: Sendable, Equatable {
         self.hasUndoableSponsorSkip = hasUndoableSponsorSkip
         self.hasDismissibleOverlay = hasDismissibleOverlay
         self.isModalPresented = isModalPresented
+        self.isPlayerSurfaceActive = isPlayerSurfaceActive
     }
 
     /// Converts an AppKit `NSEvent` key event into a testable `KeyEventInput` value.
@@ -80,7 +83,8 @@ public struct KeyEventInput: Sendable, Equatable {
         hasPendingSponsorPrompt: Bool,
         hasUndoableSponsorSkip: Bool,
         hasDismissibleOverlay: Bool = false,
-        isModalPresented: Bool = false
+        isModalPresented: Bool = false,
+        isPlayerSurfaceActive: Bool = true
     ) -> KeyEventInput {
         let isKeyEvent = nsEvent.type == .keyDown || nsEvent.type == .keyUp
         let rawChars = isKeyEvent ? (nsEvent.charactersIgnoringModifiers ?? nsEvent.characters ?? "") : ""
@@ -121,8 +125,47 @@ public struct KeyEventInput: Sendable, Equatable {
             hasPendingSponsorPrompt: hasPendingSponsorPrompt,
             hasUndoableSponsorSkip: hasUndoableSponsorSkip,
             hasDismissibleOverlay: hasDismissibleOverlay,
-            isModalPresented: isModalPresented
+            isModalPresented: isModalPresented,
+            isPlayerSurfaceActive: isPlayerSurfaceActive
         )
+    }
+
+    /// Evaluates whether an AppKit responder represents an active text input or embedded WebView
+    /// (including `NSTextView`, `NSTextInputClient`, and `WKWebView`/`WKContentView`), optionally
+    /// excluding a specific view subtree (such as the embedded YouTube playback `WKWebView`) so
+    /// focusing the video player never silences playback shortcuts or `Esc`.
+    @MainActor
+    public static func isResponderTextOrWebInput(
+        _ responder: NSResponder?,
+        excludingView: NSView? = nil
+    ) -> Bool {
+        guard let responder else { return false }
+        if let excluded = excludingView, let view = responder as? NSView {
+            if view === excluded || view.isDescendant(of: excluded) {
+                return false
+            }
+        }
+        if responder is NSTextView || responder is NSTextInputClient {
+            return true
+        }
+        if let textField = responder as? NSTextField, textField.isEditable {
+            return true
+        }
+        let className = NSStringFromClass(type(of: responder))
+        if className.contains("WKWebView") || className.contains("WKContentView") {
+            return true
+        }
+        if let view = responder as? NSView {
+            var current: NSView? = view.superview
+            while let ancestor = current {
+                let ancestorClass = NSStringFromClass(type(of: ancestor))
+                if ancestorClass.contains("WKWebView") {
+                    return true
+                }
+                current = ancestor.superview
+            }
+        }
+        return false
     }
 }
 
@@ -161,19 +204,24 @@ public struct KeyboardShortcutRouter: Sendable {
             return nil
         }
 
-        // Escape routes to player overlay dismissal / Full Screen exit ONLY when no modal sheet/alert
-        // is presented and a HUD menu, Mini-Guide, or Full Screen player is actually active—so Escape
-        // never hijacks modal sheets, alerts, or search popovers.
+        // Never intercept any key (including Escape) while a modal sheet/alert is presented
+        // or while typing in a text field / WKWebView input (e.g., Search field or Google Sign-In).
+        if input.isModalPresented || input.isTextInputFocused {
+            return nil
+        }
+
+        // Only route playback shortcuts when the player surface (Live Guide or Full Screen) is active.
+        guard input.isPlayerSurfaceActive || input.isFullScreen else {
+            return nil
+        }
+
+        // Escape routes to player overlay dismissal / Full Screen exit ONLY when a HUD menu,
+        // Mini-Guide, or Full Screen player is actually active.
         if input.specialKey == .escape || input.characters == "\u{1B}" {
-            guard !input.isModalPresented, (input.isFullScreen || input.hasDismissibleOverlay) else {
+            guard input.isFullScreen || input.hasDismissibleOverlay else {
                 return nil
             }
             return .dismissOverlayOrExitFullScreen
-        }
-
-        // Never intercept player hotkeys while a modal sheet/alert is presented or typing in text inputs.
-        if input.isModalPresented || input.isTextInputFocused {
-            return nil
         }
 
         // Handle explicit special keys first.

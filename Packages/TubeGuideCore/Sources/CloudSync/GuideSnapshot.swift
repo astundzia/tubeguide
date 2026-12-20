@@ -282,6 +282,7 @@ public actor GuideSnapshotCoordinator {
 
     private var localPublishRevision: UInt64 = 0
     private var localCatalogPublishRevision: UInt64 = 0
+    private var latestLocalMutationAtInMemory: Int = 0
     /// Internal FIFO serialization tail eliminating actor reentrancy across `await` boundaries.
     private var pendingTaskTail: Task<Void, Never>?
 
@@ -329,23 +330,21 @@ public actor GuideSnapshotCoordinator {
     }
 
     /// Records the timestamp of an explicit local schedule mutation (skip, swap, hide creator,
-    /// block channel, rebuild guide) so older remote snapshots from another Mac cannot overwrite
-    /// this device's newer schedule.
+    /// block channel, rebuild guide) immediately outside the serialized snapshot queue so an
+    /// in-flight `applyLatestRemoteSnapshot` sees the newer local mutation before writing slots.
     public func recordLocalScheduleMutation(at timestamp: Int? = nil) async {
-        await runSerialized {
-            await self.performRecordLocalScheduleMutation(at: timestamp)
-        }
-    }
-
-    private func performRecordLocalScheduleMutation(at timestamp: Int?) async {
         let ts = timestamp ?? clock.nowUnix
-        let existing = await loadIntSetting(key: GuideSnapshotMetadataKey.lastLocalMutationAt) ?? 0
-        let monotonicTs = max(ts, existing)
-        try? await store.saveSetting(
+        if ts > latestLocalMutationAtInMemory {
+            latestLocalMutationAtInMemory = ts
+        }
+        let targetTs = latestLocalMutationAtInMemory
+        _ = try? await store.updateSetting(
             key: GuideSnapshotMetadataKey.lastLocalMutationAt,
-            valueJSON: String(monotonicTs),
-            updatedAt: monotonicTs
-        )
+            now: targetTs
+        ) { existingJSON in
+            let existing = existingJSON.flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 0
+            return String(max(targetTs, existing))
+        }
     }
 
     /// Captures the live & upcoming EPG schedule (`endTime > now`) together with its referenced
@@ -508,8 +507,9 @@ public actor GuideSnapshotCoordinator {
         return false
     }
 
-    /// Merges remote channel metadata into a local channel row without ever un-blocking locally
-    /// blocked channels, erasing local RSS metadata, or keeping a `UC...` UID placeholder when
+    /// Merges remote channel metadata into a local channel row without ever altering local
+    /// `isBlocked` or `isSubscribed` curation flags (`CloudSyncService` is the sole authority
+    /// for `isBlocked`), erasing local RSS metadata, or keeping a `UC...` UID placeholder when
     /// a real channel name is available.
     public static func mergeChannel(existing: Channel, remote: Channel) -> Channel {
         let existingIsPlaceholder = isPlaceholderChannelTitle(existing.title, channelId: existing.channelId)
@@ -532,8 +532,8 @@ public actor GuideSnapshotCoordinator {
             title: resolvedTitle,
             handle: resolvedHandle,
             thumbnailURL: resolvedThumb,
-            isSubscribed: existing.isSubscribed || remote.isSubscribed,
-            isBlocked: existing.isBlocked || remote.isBlocked,
+            isSubscribed: existing.isSubscribed,
+            isBlocked: existing.isBlocked,
             medianViews: max(existing.medianViews, remote.medianViews),
             rssETag: existing.rssETag ?? remote.rssETag,
             rssLastModified: existing.rssLastModified ?? remote.rssLastModified,
@@ -729,8 +729,10 @@ public actor GuideSnapshotCoordinator {
                         dirtyChannelIds.insert(merged.channelId)
                     }
                 } else {
-                    mergedChannelById[remoteCh.channelId] = remoteCh
-                    dirtyChannelIds.insert(remoteCh.channelId)
+                    var sanitized = remoteCh
+                    sanitized.isBlocked = false
+                    mergedChannelById[sanitized.channelId] = sanitized
+                    dirtyChannelIds.insert(sanitized.channelId)
                 }
             }
 
@@ -974,9 +976,24 @@ public actor GuideSnapshotCoordinator {
                 continue
             }
             if let existing = localById[remoteCh.channelId] {
-                let merged = Self.mergeChannel(existing: existing, remote: remoteCh)
-                if merged != existing {
-                    toUpsert.append(merged)
+                let needsTitleRepair = Self.isPlaceholderChannelTitle(existing.title, channelId: existing.channelId)
+                let needsHandleRepair = (existing.handle?.isEmpty ?? true) && (remoteCh.handle?.isEmpty == false)
+                let needsThumbRepair = (existing.thumbnailURL?.isEmpty ?? true) && (remoteCh.thumbnailURL?.isEmpty == false)
+                guard needsTitleRepair || needsHandleRepair || needsThumbRepair else {
+                    continue
+                }
+                var repaired = existing
+                if needsTitleRepair {
+                    repaired.title = remoteCh.title
+                }
+                if needsHandleRepair {
+                    repaired.handle = remoteCh.handle
+                }
+                if needsThumbRepair {
+                    repaired.thumbnailURL = remoteCh.thumbnailURL
+                }
+                if repaired != existing {
+                    toUpsert.append(repaired)
                 }
             }
         }
@@ -1036,7 +1053,8 @@ public actor GuideSnapshotCoordinator {
 
         let lastAppliedKey = await loadStringSetting(key: GuideSnapshotMetadataKey.lastAppliedKey)
         let lastAppliedAt = await loadIntSetting(key: GuideSnapshotMetadataKey.lastAppliedAt) ?? 0
-        let lastLocalMutationAt = await loadIntSetting(key: GuideSnapshotMetadataKey.lastLocalMutationAt) ?? 0
+        let persistedLocalMutationAt = await loadIntSetting(key: GuideSnapshotMetadataKey.lastLocalMutationAt) ?? 0
+        let lastLocalMutationAt = max(persistedLocalMutationAt, latestLocalMutationAtInMemory)
         let seenRevisionsByDevice = await loadSeenRevisionsByDevice()
 
         if !preferRemote {
@@ -1097,8 +1115,10 @@ public actor GuideSnapshotCoordinator {
                 }
                 mergedChannelById[merged.channelId] = merged
             } else {
-                channelsToUpsert.append(remoteCh)
-                mergedChannelById[remoteCh.channelId] = remoteCh
+                var sanitized = remoteCh
+                sanitized.isBlocked = false
+                channelsToUpsert.append(sanitized)
+                mergedChannelById[sanitized.channelId] = sanitized
             }
         }
         if !channelsToUpsert.isEmpty {
@@ -1177,6 +1197,16 @@ public actor GuideSnapshotCoordinator {
 
         guard !slotsByTheme.isEmpty else {
             return .skipped(.noEligibleSlotsForLocalThemes)
+        }
+
+        // Re-check local mutation watermark immediately before mutating epg_schedule so any user
+        // curation action that raced while this snapshot was loading from iCloud is never clobbered.
+        if !preferRemote {
+            let freshPersistedMutationAt = await loadIntSetting(key: GuideSnapshotMetadataKey.lastLocalMutationAt) ?? 0
+            let freshLocalMutationAt = max(freshPersistedMutationAt, latestLocalMutationAtInMemory)
+            if snapshot.generatedAt <= freshLocalMutationAt {
+                return .skipped(.supersededByLocalMutation)
+            }
         }
 
         // 6. Write slots per theme while preserving any currently-playing active slot mid-playback.

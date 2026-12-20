@@ -422,4 +422,78 @@ struct WatchtimeHeartbeatTests {
         #expect(videoBFinal?.params["et"] == "25.000")
         #expect(videoBFinal?.params["state"] == "paused")
     }
+
+    @Test("Preserves percent-encoded %2B/%2F/%3A tokens, clears activeSession on startup cancel, and drops stale post-pause ticks")
+    func percentEncodingPreservationCancellationAndPauseReentrancy() async throws {
+        // 1. Pre-encoded YouTube tracking tokens must survive URL construction byte-for-byte
+        let encodedPlayback = try #require(URL(string: "https://s.youtube.com/api/stats/playback?vm=a%2Bb%3Dc%26d%2Fe&sdetail=p%3A%2F%2Fwatch"))
+        let encodedWatchtime = try #require(URL(string: "https://s.youtube.com/api/stats/watchtime?vm=a%2Bb%3Dc%26d%2Fe&sdetail=p%3A%2F%2Fwatch"))
+        let res = StreamResolution(
+            videoId: "vidEnc12345",
+            hlsManifestURL: URL(string: "https://manifest.googlevideo.com/hls.m3u8")!,
+            durationSec: 600,
+            playbackTrackingURL: encodedPlayback,
+            watchtimeTrackingURL: encodedWatchtime,
+            cpn: "CPN+TEST/1"
+        )
+        let builtPlayback = try #require(
+            WatchtimeHeartbeatReporter.buildPlaybackURL(resolution: res, currentTimeSec: 12.5)
+        )
+        let builtWatchtime = try #require(
+            WatchtimeHeartbeatReporter.buildWatchtimeURL(resolution: res, startSec: 0, endSec: 30, isPlaying: true)
+        )
+        #expect(builtPlayback.query?.contains("vm=a%2Bb%3Dc%26d%2Fe") == true)
+        #expect(builtPlayback.query?.contains("sdetail=p%3A%2F%2Fwatch") == true)
+        #expect(builtPlayback.query?.contains("cpn=CPN%2BTEST%2F1") == true)
+        #expect(builtWatchtime.query?.contains("vm=a%2Bb%3Dc%26d%2Fe") == true)
+        #expect(builtWatchtime.query?.contains("sdetail=p%3A%2F%2Fwatch") == true)
+
+        // 2. Cancelling startPeriodicHeartbeats during reportPlaybackStart must clear activeSession
+        let (slowSession, slowSessionId) = MockURLProtocol.makeSession { request in
+            let url = try #require(request.url)
+            Thread.sleep(forTimeInterval: 0.15)
+            return (make204Response(url: url), Data())
+        }
+        defer { MockURLProtocol.unregister(sessionId: slowSessionId) }
+        let cancelReporter = WatchtimeHeartbeatReporter(auth: TelemetryStubAuth(), session: slowSession)
+        let startTask = Task {
+            await cancelReporter.startPeriodicHeartbeats(resolution: res, initialTimeSec: 0, intervalSec: 10.0) {
+                (currentTimeSec: 10.0, isPlaying: true)
+            }
+        }
+        try await Task.sleep(for: .milliseconds(25))
+        startTask.cancel()
+        await startTask.value
+        #expect(await cancelReporter.hasActivePeriodicSession == false)
+
+        // 3. reportPause interleaving across positionProvider suspension suppresses stale state=playing tick
+        let emittedStates = TelemetryLockedBox<[String]>([])
+        let (pauseSession, pauseSessionId) = MockURLProtocol.makeSession { request in
+            let url = try #require(request.url)
+            if url.path.hasSuffix("/watchtime"),
+               let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
+               let state = items.first(where: { $0.name == "state" })?.value {
+                emittedStates.update { $0.append(state) }
+            }
+            return (make204Response(url: url), Data())
+        }
+        defer { MockURLProtocol.unregister(sessionId: pauseSessionId) }
+
+        let pauseReporter = WatchtimeHeartbeatReporter(auth: TelemetryStubAuth(), session: pauseSession)
+        let tickEntered = TelemetryLockedBox<Bool>(false)
+        await pauseReporter.startPeriodicHeartbeats(resolution: res, initialTimeSec: 0, intervalSec: 0.02) {
+            tickEntered.value = true
+            try? await Task.sleep(for: .milliseconds(80))
+            return (currentTimeSec: 15.0, isPlaying: true)
+        }
+        for _ in 0..<30 {
+            if tickEntered.value { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        await pauseReporter.reportPause(currentTimeSec: 12.0)
+        try await Task.sleep(for: .milliseconds(100))
+        await pauseReporter.flushAndStop(finalTimeSec: 12.0)
+        #expect(emittedStates.value.first == "paused")
+        #expect(!emittedStates.value.contains("playing"))
+    }
 }

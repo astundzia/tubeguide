@@ -135,6 +135,7 @@ public struct RemoteHTTPResponse: Sendable, Equatable {
         case 200: return "OK"
         case 400: return "Bad Request"
         case 401: return "Unauthorized"
+        case 403: return "Forbidden"
         case 404: return "Not Found"
         case 405: return "Method Not Allowed"
         case 409: return "Conflict"
@@ -197,6 +198,7 @@ public enum RemoteHTTPParser {
             return .invalid(statusCode: 400, message: "Malformed HTTP request line.")
         }
 
+        let httpVersion = String(parts[2])
         let method = String(parts[0]).uppercased()
         let rawTarget = String(parts[1])
         let pathOnly = rawTarget.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? rawTarget
@@ -229,6 +231,13 @@ public enum RemoteHTTPParser {
                 return .invalid(statusCode: 400, message: "Duplicate '\(name)' header is not allowed.")
             }
             headers[name] = value
+        }
+
+        if httpVersion == "HTTP/1.1" {
+            let hostValue = headers["host"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !hostValue.isEmpty else {
+                return .invalid(statusCode: 400, message: "Missing required Host header for HTTP/1.1.")
+            }
         }
 
         let headerTotalBytes = delimiterRange.upperBound - buffer.startIndex
@@ -309,11 +318,68 @@ public enum RemoteAPIAuth {
 // MARK: - REST Router
 
 public enum RemoteAPIRouter {
+    /// Returns `true` when `rawHost` is an allowed loopback `Host` header for `listeningPort`.
+    public static func isAllowedLoopbackHost(_ rawHost: String?, listeningPort: UInt16? = nil) -> Bool {
+        guard let rawHost else { return false }
+        let normalized = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty else { return false }
+
+        if let port = listeningPort {
+            let exactAllowed: Set<String> = [
+                "127.0.0.1:\(port)",
+                "localhost:\(port)",
+                "[::1]:\(port)",
+                "127.0.0.1",
+                "localhost",
+                "[::1]"
+            ]
+            return exactAllowed.contains(normalized)
+        }
+
+        if normalized == "127.0.0.1" || normalized == "localhost" || normalized == "[::1]" {
+            return true
+        }
+        for prefix in ["127.0.0.1:", "localhost:", "[::1]:"] where normalized.hasPrefix(prefix) {
+            let portPart = String(normalized.dropFirst(prefix.count))
+            return UInt16(portPart) != nil
+        }
+        return false
+    }
+
     public static func handle(
         _ request: RemoteHTTPRequest,
         expectedToken: String,
-        handler: any RemoteAPIControlHandler
+        handler: any RemoteAPIControlHandler,
+        allowLAN: Bool = true,
+        listeningPort: UInt16? = nil
     ) async -> RemoteHTTPResponse {
+        // Reject browser cross-origin requests (DNS-rebinding / CSRF protection) before emitting
+        // any authentication headers.
+        if let origin = request.headers["origin"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !origin.isEmpty {
+            return .json(
+                statusCode: 403,
+                payload: RemoteAPIErrorResponse(
+                    error: "forbidden_origin",
+                    message: "Cross-origin browser requests are not permitted."
+                )
+            )
+        }
+
+        // In loopback-only mode, enforce strict loopback Host header matching to prevent
+        // DNS-rebinding fingerprinting and cross-origin local-service probing.
+        if !allowLAN {
+            guard isAllowedLoopbackHost(request.headers["host"], listeningPort: listeningPort) else {
+                return .json(
+                    statusCode: 403,
+                    payload: RemoteAPIErrorResponse(
+                        error: "forbidden_host",
+                        message: "Host header must target localhost / 127.0.0.1 when LAN mode is disabled."
+                    )
+                )
+            }
+        }
+
         // Require a valid Bearer token on EVERY endpoint (including status & channels).
         guard RemoteAPIAuth.isAuthorized(
             authorizationHeader: request.headers["authorization"],
@@ -321,7 +387,7 @@ public enum RemoteAPIRouter {
         ) else {
             return .json(
                 statusCode: 401,
-                extraHeaders: ["WWW-Authenticate": "Bearer realm=\"TubeGuide\""],
+                extraHeaders: ["WWW-Authenticate": "Bearer"],
                 payload: RemoteAPIErrorResponse(
                     error: "unauthorized",
                     message: "Missing or invalid Bearer token."

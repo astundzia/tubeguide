@@ -29,10 +29,11 @@ public final class HoverHUDController {
     public var isOverflowMenuPresented: Bool = false
     public var isAirPlayMenuPresented: Bool = false
     public var isVolumeDragging: Bool = false
+    public var isScrubDragging: Bool = false
     public var isChannelBannerVisible: Bool = false
     public var channelBannerTheme: Theme?
 
-    /// Returns `true` whenever any HUD popover/dropdown menu is open or the volume slider is being dragged,
+    /// Returns `true` whenever any HUD popover/dropdown menu is open or a slider is being dragged,
     /// locking auto-hide off.
     public var isAnyMenuPresented: Bool {
         isSkipMenuPresented
@@ -40,6 +41,7 @@ public final class HoverHUDController {
             || isOverflowMenuPresented
             || isAirPlayMenuPresented
             || isVolumeDragging
+            || isScrubDragging
     }
 
     // MARK: - Internal Timer Tasks
@@ -137,6 +139,12 @@ public final class HoverHUDController {
         reconcileAfterMenuStateChange(presented: dragging)
     }
 
+    /// Locks HUD auto-hide off while the user is actively dragging the timeline scrub bar.
+    public func setScrubDragging(_ dragging: Bool) {
+        if isScrubDragging != dragging { isScrubDragging = dragging }
+        reconcileAfterMenuStateChange(presented: dragging)
+    }
+
     /// Dismisses all open HUD menus and either resumes auto-hide (if pointer inside) or hides HUD.
     public func dismissAllMenus() {
         if isSkipMenuPresented { isSkipMenuPresented = false }
@@ -144,6 +152,7 @@ public final class HoverHUDController {
         if isOverflowMenuPresented { isOverflowMenuPresented = false }
         if isAirPlayMenuPresented { isAirPlayMenuPresented = false }
         if isVolumeDragging { isVolumeDragging = false }
+        if isScrubDragging { isScrubDragging = false }
         if isPointerInside {
             scheduleAutoHideIfAllowed()
         } else {

@@ -91,6 +91,8 @@ targets:
       - package: TubeGuide
         product: TubeGuideTelemetry
       - package: TubeGuide
+        product: TubeGuideRemoteAPI
+      - package: TubeGuide
         product: TubeGuideSharedUI
       - package: TubeGuide
         product: TubeGuideMacWebPlayer
@@ -150,6 +152,7 @@ targets:
         product: TubeGuideTVPlayerEngine
       - package: TubeGuide
         product: TubeGuideTVLogic
+      - sdk: TVServices.framework
       - target: TubeGuideTVTopShelf
         embed: true
 

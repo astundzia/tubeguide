@@ -398,4 +398,27 @@ struct GuideGridMathTests {
         #expect(markers.first == boundary + 1800)
         #expect(abs(GuideGridMath.xOffset(for: markers[0], in: window) - 144.0) < 0.001)
     }
+
+    @Test("rowSlotFrames prevents short-slot ZStack overlap and TimelineWindow/slotFrame guard non-finite widths")
+    func rowSlotFramesPreventOverlapAndGuardNonFiniteWidths() throws {
+        let now = 1_765_900_800
+        // Compact zoom (4 pt/min): a 3-minute slot is only 12 pt wide (< 56 pt default minimumWidth)
+        let window = TimelineWindow(startUnix: now, endUnix: now + 3600, pointsPerMinute: 4.0)
+        let slot1 = EPGSlot(themeId: "t1", videoId: "short_1", startTime: now, endTime: now + 180, curationScore: 0.9)
+        let slot2 = EPGSlot(themeId: "t1", videoId: "next_2", startTime: now + 180, endTime: now + 1980, curationScore: 0.8)
+
+        let rowFrames = GuideGridMath.rowSlotFrames(for: [slot1, slot2], in: window)
+        #expect(rowFrames.count == 2)
+        // Slot 1's right edge MUST NOT extend past Slot 2's left edge
+        #expect(rowFrames[0].x + rowFrames[0].width <= rowFrames[1].x + 0.001)
+        #expect(abs(rowFrames[0].width - 12.0) < 0.001)
+
+        // Non-finite totalWidth and minimumWidth are sanitized cleanly
+        let infWindow = TimelineWindow(startUnix: now, endUnix: now + 3600, pointsPerMinute: 8.0, totalWidth: .infinity)
+        #expect(infWindow.totalWidth.isFinite && infWindow.totalWidth > 0)
+        let safeFrame = try #require(
+            GuideGridMath.slotFrame(for: slot1, in: window, minimumWidth: .infinity)
+        )
+        #expect(safeFrame.width.isFinite && safeFrame.width > 0)
+    }
 }

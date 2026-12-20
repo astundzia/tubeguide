@@ -15,16 +15,23 @@ final class ContentProvider: TVTopShelfContentProvider {
     private let cacheBridge = TopShelfCacheBridge()
 
     override func loadTopShelfContent() async -> (any TVTopShelfContent)? {
-        guard let snapshot = cacheBridge.loadSnapshot(), !snapshot.cards.isEmpty else {
+        guard let snapshot = cacheBridge.loadSnapshot() else {
+            return nil
+        }
+        let now = Int(Date().timeIntervalSince1970)
+        let liveCards = TopShelfCacheBridge.activeCards(in: snapshot, at: now)
+        guard !liveCards.isEmpty else {
             return nil
         }
 
-        let items: [TVTopShelfSectionedItem] = snapshot.cards.map { card in
+        let items: [TVTopShelfSectionedItem] = liveCards.map { card in
             let item = TVTopShelfSectionedItem(identifier: card.id)
             item.title = "\(card.formattedChannelNumber) • \(card.themeName) — \(card.videoTitle)"
             item.imageShape = .hdtv
 
-            if let thumbString = card.thumbnailURL, let thumbURL = URL(string: thumbString) {
+            if let thumbString = card.thumbnailURL,
+               let thumbURL = URL(string: thumbString),
+               thumbURL.scheme?.lowercased() == "https" {
                 item.setImageURL(thumbURL, for: .screenScale1x)
                 item.setImageURL(thumbURL, for: .screenScale2x)
             }

@@ -761,16 +761,32 @@ public struct SettingsRootView: View {
                     }
                 )) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Allow Local Network (LAN) access (0.0.0.0)")
+                        Text("Allow Private Local Network (LAN) access")
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(BroadcastTheme.textPrimary)
-                        Text("Off by default (localhost 127.0.0.1 only). Traffic is unencrypted HTTP protected by Bearer token — enable only on a trusted LAN.")
+                        Text("Off by default (localhost 127.0.0.1 only). Restricted to private RFC 1918 / RFC 4193 / link-local peers; public IPs are rejected.")
                             .font(.system(size: 11))
                             .foregroundStyle(BroadcastTheme.textSecondary)
                     }
                 }
                 .toggleStyle(.switch)
                 .disabled(!remoteAPI.isEnabled)
+
+                if remoteAPI.isEnabled && remoteAPI.allowLAN {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Color(hex: "#F39C12"))
+                            .padding(.top, 1)
+                        Text("Plaintext HTTP LAN warning: Bearer tokens and commands travel unencrypted over your local network. Enable only on a private, trusted home LAN.")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Color(hex: "#F5B041"))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(8)
+                    .background(Color(hex: "#F39C12").opacity(0.12))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                }
 
                 Divider().overlay(BroadcastTheme.hairlineBorder)
 
@@ -1203,7 +1219,7 @@ public struct SettingsRootView: View {
         let continuousPlayBinding = settingBinding(\.continuousPlay)
         let resumePartialBinding = settingBinding(\.resumePartiallyWatchedVideos)
         let skipEndScreenBinding = settingBinding(\.skipEndScreenEnabled)
-        let skipEndLeadBinding = settingBinding(\.skipEndScreenLeadSeconds)
+        let skipEndLeadMsBinding = settingBinding(\.skipEndScreenLeadMs)
         let tuningModeBinding = settingBinding(\.channelTuningMode)
 
         return VStack(alignment: .leading, spacing: 16) {
@@ -1400,7 +1416,7 @@ public struct SettingsRootView: View {
                                 Text("Skip End-Screen (\"Recommended for you\")")
                                     .font(.system(size: 13, weight: .medium))
                                     .foregroundStyle(BroadcastTheme.textPrimary)
-                                Text("Skip the final seconds of a video before YouTube's end-screen recommendations appear, mark it 100% watched, and advance to the next video.")
+                                Text("Advance cleanly in the final milliseconds before YouTube's end-screen appears, mark it 100% watched, and start the next video.")
                                     .font(.system(size: 11))
                                     .foregroundStyle(BroadcastTheme.textSecondary)
                             }
@@ -1413,14 +1429,14 @@ public struct SettingsRootView: View {
                                     .font(.system(size: 12, weight: .medium))
                                     .foregroundStyle(BroadcastTheme.textSecondary)
                                 Spacer()
-                                Picker("Skip Lead Seconds", selection: skipEndLeadBinding) {
-                                    ForEach([2, 3, 5, 8, 12, 15], id: \.self) { sec in
-                                        Text("\(sec)s").tag(sec)
+                                Picker("Skip Lead Milliseconds", selection: skipEndLeadMsBinding) {
+                                    ForEach([200, 400, 750, 1500, 3000, 5000], id: \.self) { ms in
+                                        Text(formatEndScreenLeadLabel(ms)).tag(ms)
                                     }
                                 }
                                 .pickerStyle(.segmented)
                                 .labelsHidden()
-                                .frame(width: 280)
+                                .frame(width: 340)
                             }
                         }
                     }
@@ -2095,10 +2111,10 @@ public struct SettingsRootView: View {
                         }
                     )) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Sync Google & YouTube Sign-In via iCloud Drive (0600)")
+                            Text("Sync Google & YouTube Sign-In via iCloud Drive (Opt-In, Encrypted)")
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(BroadcastTheme.textPrimary)
-                            Text("Lets a second Mac on your Apple ID restore OAuth tokens and YouTube Premium cookies in 1 click without signing in again.")
+                            Text("Off by default. Encrypts OAuth tokens and .youtube.com cookies with AES-256-GCM using a key stored in iCloud Keychain (requires a signed build).")
                                 .font(.system(size: 11))
                                 .foregroundStyle(BroadcastTheme.textSecondary)
                         }
@@ -2426,6 +2442,16 @@ public struct SettingsRootView: View {
                 uiState.historySyncStatus.lastError = error.localizedDescription
             }
         }
+    }
+
+    private func formatEndScreenLeadLabel(_ ms: Int) -> String {
+        if ms < 1000 {
+            return "\(ms) ms"
+        }
+        if ms % 1000 == 0 {
+            return "\(ms / 1000)s"
+        }
+        return String(format: "%.1fs", Double(ms) / 1000.0)
     }
 
     private func formattedLastSyncText(unix: Int?) -> String {

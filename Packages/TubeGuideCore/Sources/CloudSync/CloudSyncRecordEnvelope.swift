@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import TubeGuideDomain
 
@@ -105,18 +106,49 @@ public struct CloudSyncRecordEnvelope: Sendable, Codable, Equatable, Hashable {
     public static func recordName(for payload: Payload) -> String {
         switch payload {
         case .theme(let theme):
-            return "theme:\(escapeIdentifier(theme.themeId))"
+            return SyncRecordKeyFormatter.themeRecordName(themeId: theme.themeId)
         case .themeChannel(let mapping):
-            return "themeChannel:\(escapeIdentifier(mapping.themeId)):\(escapeIdentifier(mapping.channelId))"
+            return SyncRecordKeyFormatter.themeChannelRecordName(themeId: mapping.themeId, channelId: mapping.channelId)
         case .blockedChannel(let channelId, _, _):
-            return "blockedChannel:\(escapeIdentifier(channelId))"
+            return SyncRecordKeyFormatter.blockedChannelRecordName(channelId: channelId)
         case .themeExclusion(let exclusion):
-            return "themeExclusion:\(escapeIdentifier(exclusion.themeId)):\(escapeIdentifier(exclusion.channelId))"
+            return SyncRecordKeyFormatter.themeExclusionRecordName(themeId: exclusion.themeId, channelId: exclusion.channelId)
         case .settings:
-            return "settings:curation_settings"
+            return SyncRecordKeyFormatter.curationSettingsRecordName
         case .watchLedger(let entry):
-            return "watchLedger:\(escapeIdentifier(entry.videoId))"
+            return SyncRecordKeyFormatter.watchLedgerRecordName(videoId: entry.videoId)
         }
+    }
+
+    /// Canonical SHA-256 hex digest of this envelope's payload using sorted-key JSON encoding,
+    /// used as a deterministic tie-breaker when two distinct envelopes share the exact same
+    /// `(updatedAt, isDeleted)` tuple.
+    public func canonicalPayloadSHA256() -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = (try? encoder.encode(payload)) ?? Data(recordName.utf8)
+        let digest = SHA256.hash(data: data)
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Unified strict total-order Last-Write-Wins (LWW) comparator shared across
+    /// `CloudSyncService`, `CloudKitSyncTransport`, `ICloudDriveSyncTransport`, and
+    /// `InMemoryCloudSyncTransport`.
+    ///
+    /// For any two distinct envelopes (`self != other`), exactly one of `a.winsLWW(over: b)`
+    /// or `b.winsLWW(over: a)` returns `true`, eliminating equal-timestamp sync livelocks
+    /// regardless of pull/push direction or device ID ordering.
+    public func winsLWW(over other: CloudSyncRecordEnvelope) -> Bool {
+        if updatedAt != other.updatedAt {
+            return updatedAt > other.updatedAt
+        }
+        if isDeleted != other.isDeleted {
+            return isDeleted && !other.isDeleted
+        }
+        if payload == other.payload {
+            return false
+        }
+        return canonicalPayloadSHA256() > other.canonicalPayloadSHA256()
     }
 
     // MARK: - Convenience Constructors
@@ -177,31 +209,8 @@ public struct CloudSyncRecordEnvelope: Sendable, Codable, Equatable, Hashable {
 
     // MARK: - Identifier Escaping
 
-    /// Escapes delimiter (`:`), percent (`%`), and non-ASCII/control characters so composite
-    /// record names are injective and always satisfy CloudKit's ASCII record-name constraints.
     private static func escapeIdentifier(_ raw: String) -> String {
-        var result = String()
-        result.reserveCapacity(raw.utf8.count)
-        for byte in raw.utf8 {
-            let isSafeUnescaped =
-                (byte >= 0x30 && byte <= 0x39) || // 0-9
-                (byte >= 0x41 && byte <= 0x5A) || // A-Z
-                (byte >= 0x61 && byte <= 0x7A) || // a-z
-                byte == 0x2D || // -
-                byte == 0x5F || // _
-                byte == 0x2E    // .
-            if isSafeUnescaped {
-                result.append(Character(UnicodeScalar(byte)))
-            } else {
-                result.append("%")
-                let hex = String(byte, radix: 16, uppercase: true)
-                if hex.count == 1 {
-                    result.append("0")
-                }
-                result.append(hex)
-            }
-        }
-        return result.isEmpty ? "empty" : result
+        SyncRecordKeyFormatter.escapeIdentifier(raw)
     }
 }
 

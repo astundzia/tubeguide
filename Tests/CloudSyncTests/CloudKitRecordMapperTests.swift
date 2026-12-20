@@ -1,7 +1,7 @@
 import CloudKit
 import Foundation
 import Testing
-import TubeGuideCloudSync
+@testable import TubeGuideCloudSync
 import TubeGuideDomain
 import TubeGuideTestSupport
 
@@ -322,5 +322,98 @@ struct CloudKitRecordMapperTests {
         """
         let decodedDict = try CloudKitRecordMapper.decodeEnvelopeDictionaryResiliently(from: Data(mixedDictJSON.utf8))
         #expect(decodedDict == [validEnvelope.recordName: validEnvelope])
+    }
+
+    @Test("CloudKitEntitlementChecker parses entitlements plists, mobileprovisions, and Mach-O code signatures")
+    func entitlementCheckerParsesPlistsAndCodeSignatures() {
+        let validPlistXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+            <key>com.apple.developer.icloud-services</key>
+            <array><string>CloudKit</string></array>
+            <key>com.apple.developer.icloud-container-identifiers</key>
+            <array><string>iCloud.com.astundzia.tubeguide</string></array>
+        </dict>
+        </plist>
+        """
+        let validData = Data(validPlistXML.utf8)
+        #expect(
+            CloudKitEntitlementChecker.entitlementsPlistGrantsCloudKit(
+                validData,
+                containerIdentifier: "iCloud.com.astundzia.tubeguide"
+            ) == true
+        )
+        #expect(
+            CloudKitEntitlementChecker.entitlementsPlistGrantsCloudKit(
+                validData,
+                containerIdentifier: "iCloud.com.other.app"
+            ) == false
+        )
+
+        let freePersonalTeamPlist = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <plist version="1.0"><dict><key>get-task-allow</key><true/></dict></plist>
+        """
+        #expect(
+            CloudKitEntitlementChecker.entitlementsPlistGrantsCloudKit(
+                Data(freePersonalTeamPlist.utf8),
+                containerIdentifier: "iCloud.com.astundzia.tubeguide"
+            ) == false
+        )
+
+        // Wrap valid entitlements inside a synthetic Apple SuperBlob (0xfade0cc0) -> CSSLOT_ENTITLEMENTS (0xfade7171)
+        var superBlob = Data()
+        func appendBE32(_ val: UInt32) {
+            var big = val.bigEndian
+            withUnsafeBytes(of: &big) { superBlob.append(contentsOf: $0) }
+        }
+        let blobOffset: UInt32 = 20 // 12-byte SuperBlob header + 8-byte single index entry
+        let blobLength = UInt32(8 + validData.count)
+        appendBE32(0xFADE_0CC0)
+        appendBE32(blobOffset + blobLength)
+        appendBE32(1) // 1 blob
+        appendBE32(5) // CSSLOT_ENTITLEMENTS slot type
+        appendBE32(blobOffset)
+        appendBE32(0xFADE_7171)
+        appendBE32(blobLength)
+        superBlob.append(validData)
+
+        let extracted = CloudKitEntitlementChecker.extractEntitlementsFromCodeSignature(superBlob)
+        #expect(extracted == validData)
+        #expect(CloudKitEntitlementChecker.extractEntitlementsFromCodeSignature(Data([0, 1, 2, 3])) == nil)
+
+        // Wrap inside a synthetic CMS-signed embedded.mobileprovision payload
+        let provisionXML = """
+        CMS_HEADER_BYTES<?xml version="1.0" encoding="UTF-8"?>
+        <plist version="1.0"><dict><key>Entitlements</key><dict>
+            <key>com.apple.developer.icloud-services</key><array><string>CloudKit</string></array>
+            <key>com.apple.developer.icloud-container-identifiers</key>
+            <array><string>iCloud.com.astundzia.tubeguide</string></array>
+        </dict></dict></plist>CMS_TRAILER
+        """
+        #expect(
+            CloudKitEntitlementChecker.mobileProvisionGrantsCloudKit(
+                Data(provisionXML.utf8),
+                containerIdentifier: "iCloud.com.astundzia.tubeguide"
+            ) == true
+        )
+    }
+
+    @Test("CloudKitSyncTransport classifies transient CKAccountStatus cleanly and treats zoneNotFound/userDeletedZone as empty zone")
+    func cloudKitTransientStatusAndEmptyZoneClassification() async {
+        #expect(CloudKitSyncTransport.classifyAccountStatus(.available) == .available)
+        #expect(CloudKitSyncTransport.classifyAccountStatus(.temporarilyUnavailable) == .transientError)
+        #expect(CloudKitSyncTransport.classifyAccountStatus(.couldNotDetermine) == .transientError)
+        #expect(CloudKitSyncTransport.classifyAccountStatus(.noAccount) == .unavailable)
+        #expect(CloudKitSyncTransport.classifyAccountStatus(.restricted) == .unavailable)
+
+        let zoneNotFound = CKError(_nsError: NSError(domain: CKErrorDomain, code: CKError.zoneNotFound.rawValue))
+        let userDeleted = CKError(_nsError: NSError(domain: CKErrorDomain, code: CKError.userDeletedZone.rawValue))
+        let networkFailure = CKError(_nsError: NSError(domain: CKErrorDomain, code: CKError.networkFailure.rawValue))
+        #expect(CloudKitSyncTransport.isEmptyZoneFetchError(zoneNotFound) == true)
+        #expect(CloudKitSyncTransport.isEmptyZoneFetchError(userDeleted) == true)
+        #expect(CloudKitSyncTransport.isEmptyZoneFetchError(networkFailure) == false)
     }
 }

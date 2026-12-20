@@ -1565,4 +1565,73 @@ struct YouTubeDataAPIClientTests {
         let finalStatus = try await client.currentQuotaStatus()
         #expect(finalStatus.totalUnitsUsed == ConfigConstants.maxDailyTotalQuotaUnits)
     }
+
+    @Test("Live/upcoming recheck TTL transitions finished premieres to VOD, preserves RFC 3986 '+' encoding, and never clobbers channel state")
+    func liveRecheckTTLPlusEncodingAndNonClobberingEnrichment() async throws {
+        let store = try SQLiteDatabaseStore(inMemory: true)
+        let clock = FixedClock(nowUnix: Self.fixedTimestamp)
+        let auth = StubAuthProvider()
+        let recorder = RequestRecorder()
+
+        // Pre-seed a subscribed channel and a live/upcoming video fetched at `fixedTimestamp`.
+        try await store.upsertChannel(TestFixtures.channel(id: "UC_PREM", title: "Premiere Creator", isSubscribed: true))
+        try await store.upsertVideo(Video(
+            videoId: "vid_prem_01",
+            channelId: "UC_PREM",
+            title: "Upcoming Premiere",
+            publishedAt: Self.fixedTimestamp - 600,
+            rawDurationSec: 0,
+            effectiveDurationSec: 0,
+            isLiveOrUpcoming: true,
+            isUnavailable: false,
+            fetchedAt: Self.fixedTimestamp
+        ))
+
+        let (session, sessionId) = MockURLProtocol.makeSession { request in
+            recorder.record(request)
+            let url = try #require(request.url)
+            if url.path.hasSuffix("/search") {
+                return try makeJSONResponse(url: url, jsonObject: ["items": []])
+            }
+            return try makeJSONResponse(url: url, jsonObject: [
+                "items": [[
+                    "id": "vid_prem_01",
+                    "snippet": [
+                        "channelId": "UC_PREM",
+                        "channelTitle": "Premiere Creator",
+                        "title": "Finished Premiere VOD",
+                        "publishedAt": "2025-12-16T00:00:00Z",
+                        "liveBroadcastContent": "none"
+                    ],
+                    "contentDetails": ["duration": "PT12M30S"],
+                    "statistics": ["viewCount": "42000", "likeCount": "1500"]
+                ]]
+            ])
+        }
+        defer { MockURLProtocol.unregister(sessionId: sessionId) }
+
+        let client = YouTubeDataAPIClient(auth: auth, store: store, session: session, clock: clock, baseURL: Self.testBaseURL)
+
+        // Within live TTL (< 1800s): cached, zero network calls.
+        clock.advance(by: 600)
+        let withinTTL = try await client.enrichUncachedVideos(videoIds: ["vid_prem_01"])
+        #expect(withinTTL.cached.count == 1)
+        #expect(withinTTL.newlyFetched.isEmpty)
+        #expect(recorder.count == 0)
+
+        // Past live TTL (>= 1800s): re-queried and transitions cleanly into playable VOD!
+        clock.advance(by: YouTubeDataAPIClient.liveOrUpcomingRecheckTTLSec)
+        let pastTTL = try await client.enrichUncachedVideos(videoIds: ["vid_prem_01"])
+        #expect(pastTTL.newlyFetched.count == 1)
+        #expect(pastTTL.newlyFetched.first?.rawDurationSec == 750)
+        #expect(pastTTL.newlyFetched.first?.isLiveOrUpcoming == false)
+        #expect(pastTTL.newlyFetched.first?.isUnavailable == false)
+        #expect(try await store.fetchChannel(id: "UC_PREM")?.isSubscribed == true)
+
+        // Search query with '+' must encode '+' as %2B in raw URL query string.
+        let theme = TestFixtures.theme(id: "t_cpp", channelNumber: 5, name: "C++", discoveryQueries: ["C++ tutorial"])
+        _ = try await client.discoverVideos(forTheme: theme, preferSubscribedRatio: 0.5)
+        let searchReq = try #require(recorder.requests.last)
+        #expect(searchReq.url?.query?.contains("q=C%2B%2B%20tutorial") == true)
+    }
 }

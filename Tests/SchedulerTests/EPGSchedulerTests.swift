@@ -360,7 +360,7 @@ struct EPGSchedulerTests {
 
     // MARK: - Rolling Horizon Immutability & Cross-Theme 72h Dedup
 
-    @Test("ensureRollingSchedule preserves past & currently airing slots, prunes >2h past, and extends to +24h")
+    @Test("ensureRollingSchedule preserves past & currently airing slots, retains 72h dedup history, prunes >72h, and extends to +24h")
     func rollingHorizonImmutabilityAndPruning() async throws {
         let store = try SQLiteDatabaseStore(inMemory: true)
         let theme = TestFixtures.theme(id: "t_roll", channelNumber: 7)
@@ -391,23 +391,19 @@ struct EPGSchedulerTests {
         #expect(initialSlots.last?.endTime == now + 86_400)
 
         // Advance 3.5 hours (12600s):
-        // - Past cutoff = now + 12600 - 7200 = now + 5400.
-        // - Slot 0 [now .. now+3600] has endTime <= now+5400 => PRUNED!
-        // - Slot 1 [now+3600 .. now+7200] has endTime > now+5400 => PRESERVED (past)!
+        // - 72-hour dedup retention keeps Slot 0 [now .. now+3600] so Rule 6 still sees it!
         // - Slot 3 [now+10800 .. now+14400] is currently airing at now+12600 => PRESERVED!
         // - Horizon extends from now+86400 through now+12600+86400 = now+99000 (4 new hourly slots: 86400..100800)
         let later = now + 12_600
         try await scheduler.ensureRollingSchedule(now: later)
         let extendedSlots = try await store.fetchSlots(forTheme: theme.themeId, from: Int.min, to: Int.max)
 
-        // Slot 0 pruned, slots 1..23 preserved identically (23 slots), plus 4 new slots => 27 slots
-        #expect(extendedSlots.count == 27)
-        #expect(extendedSlots.first?.startTime == now + 3600)
-        #expect(extendedSlots.first?.videoId == initialSlots[1].videoId)
-        for i in 0..<23 {
-            #expect(extendedSlots[i].videoId == initialSlots[i + 1].videoId)
-            #expect(extendedSlots[i].startTime == initialSlots[i + 1].startTime)
-            #expect(extendedSlots[i].endTime == initialSlots[i + 1].endTime)
+        // All 24 initial slots retained for 72h dedup + 4 new slots => 28 slots
+        #expect(extendedSlots.count == 28)
+        for i in 0..<24 {
+            #expect(extendedSlots[i].videoId == initialSlots[i].videoId)
+            #expect(extendedSlots[i].startTime == initialSlots[i].startTime)
+            #expect(extendedSlots[i].endTime == initialSlots[i].endTime)
         }
         // Currently airing slot at `later` is untouched
         let airing = try #require(extendedSlots.first { $0.isAiring(at: later) })
@@ -417,6 +413,12 @@ struct EPGSchedulerTests {
         #expect((extendedSlots.last?.endTime ?? 0) >= later + 86_400)
         // Zero duplicate videos across the extended rolling schedule
         #expect(Set(extendedSlots.map(\.videoId)).count == extendedSlots.count)
+
+        // Advance past 72h + 1h: Slot 0 [now .. now+3600] is now older than 72h and IS pruned!
+        let farLater = now + (ConfigConstants.scheduleDedupHours * 3600) + 3600
+        try await scheduler.ensureRollingSchedule(now: farLater)
+        let postRetentionSlots = try await store.fetchSlots(forTheme: theme.themeId, from: Int.min, to: Int.max)
+        #expect(!postRetentionSlots.contains { $0.startTime == now && $0.videoId == initialSlots[0].videoId })
     }
 
     @Test("Cross-theme 72h deduplication prevents the same video airing across two themes")
@@ -1624,5 +1626,166 @@ struct EPGSchedulerTests {
         try await scheduler.undoCurationAction(undo, now: now + 62)
         let restoredInactive = try await store.fetchSlots(forTheme: inactiveTheme.themeId, from: Int.min, to: Int.max)
         #expect(restoredInactive.map(\.videoId) == ["bad_inact"])
+    }
+
+    @Test("Blocking, hiding, or dismissing the next video never repeats the just-played creator (even via local watch history)")
+    func blockingNextVideoNeverRepeatsJustPlayedCreator() async throws {
+        let store = try SQLiteDatabaseStore(inMemory: true)
+        let theme = TestFixtures.theme(id: "t_block_cooldown", channelNumber: 8, name: "Cooldown Test")
+        try await store.upsertTheme(theme)
+
+        // Creator A has vastly higher score so without cooldown it would ALWAYS be chosen first.
+        let chA = TestFixtures.channel(id: "CH_A", title: "Creator A", isSubscribed: true, medianViews: 5_000_000)
+        let chB = TestFixtures.channel(id: "CH_B", title: "Creator B", isSubscribed: true, medianViews: 500_000)
+        let chC = TestFixtures.channel(id: "CH_C", title: "Creator C", isSubscribed: true, medianViews: 10_000)
+        try await store.upsertChannels([chA, chB, chC])
+        for ch in [chA, chB, chC] {
+            try await store.assignChannel(ch.channelId, toTheme: theme.themeId)
+        }
+
+        let videos = [
+            TestFixtures.video(id: "a_just_played", channelId: "CH_A", publishedAt: now - 3600, rawDurationSec: 1200, viewCount: 10_000_000, likeCount: 800_000),
+            TestFixtures.video(id: "a_next_huge", channelId: "CH_A", publishedAt: now - 1200, rawDurationSec: 1200, viewCount: 9_000_000, likeCount: 700_000),
+            TestFixtures.video(id: "b_to_block", channelId: "CH_B", publishedAt: now - 2400, rawDurationSec: 1200, viewCount: 500_000, likeCount: 25_000),
+            TestFixtures.video(id: "c_fresh", channelId: "CH_C", publishedAt: now - 7200, rawDurationSec: 1200, viewCount: 5_000, likeCount: 200)
+        ]
+        try await store.upsertVideos(videos)
+        try await store.saveCurationSettings(CurationSettings(preferSubscribedRatio: 1.0, dynamicCreatorVariety: true), updatedAt: now)
+
+        // Case 1: Only b_to_block is in epg_schedule (preceding slot absent), while a_just_played is in recent local watch_history.
+        try await store.upsertWatchHistory(WatchHistoryEntry(
+            videoId: "a_just_played",
+            watchedAt: now - 10,
+            progressSec: 1200,
+            percentWatched: 100,
+            allowReplay: false,
+            source: .local
+        ))
+        try await store.replaceAllSlots(forTheme: theme.themeId, with: [
+            EPGSlot(themeId: theme.themeId, videoId: "b_to_block", startTime: now, endTime: now + 1200, curationScore: 0.8)
+        ])
+
+        let scheduler = EPGScheduler(store: store, segmentProvider: MockSegmentProvider(), prefetchSponsorBlockOnSchedule: false)
+        let blockUndo = try await scheduler.blockChannelGlobally(
+            channelId: "CH_B",
+            activeThemeId: theme.themeId,
+            currentVideoId: "b_to_block",
+            now: now + 15
+        )
+        let slotsAfterBlock = try await store.fetchSlots(forTheme: theme.themeId, from: now + 15, to: now + 86_400)
+        #expect(slotsAfterBlock.first?.videoId == "c_fresh")
+
+        // Case 2: Undo block, then hide CH_B from theme -> still picks CH_C (never repeats CH_A).
+        try await scheduler.undoCurationAction(blockUndo, now: now + 16)
+        let hideUndo = try await scheduler.hideCreatorFromTheme(
+            themeId: theme.themeId,
+            channelId: "CH_B",
+            currentVideoId: "b_to_block",
+            now: now + 20
+        )
+        let slotsAfterHide = try await store.fetchSlots(forTheme: theme.themeId, from: now + 20, to: now + 86_400)
+        #expect(slotsAfterHide.first?.videoId == "c_fresh")
+
+        // Case 3: Undo hide, then dismiss b_to_block (CH_B has 0 other videos) -> CH_B must NOT steal Tier-2 cooldown from CH_A!
+        try await scheduler.undoCurationAction(hideUndo, now: now + 21)
+        _ = try await scheduler.dismissVideo(
+            themeId: theme.themeId,
+            videoId: "b_to_block",
+            now: now + 25
+        )
+        let slotsAfterDismiss = try await store.fetchSlots(forTheme: theme.themeId, from: now + 25, to: now + 86_400)
+        #expect(slotsAfterDismiss.first?.videoId == "c_fresh")
+    }
+
+    @Test("Consecutive skips avoid creator ping-pong, mutation gate honors cancellation, and empty-theme block undoes cleanly")
+    func consecutiveSkipsCancellableGateAndEmptyThemeBlockUndo() async throws {
+        // 1. Consecutive skips across 3 creators must visit all 3 instead of ping-ponging between 2
+        let store = try SQLiteDatabaseStore(inMemory: true)
+        let theme = TestFixtures.theme(id: "t_pingpong", channelNumber: 3)
+        try await store.upsertTheme(theme)
+        let creators = ["C_A", "C_B", "C_C"]
+        for c in creators {
+            try await store.upsertChannel(TestFixtures.channel(id: c, title: c, isSubscribed: true))
+            try await store.assignChannel(c, toTheme: theme.themeId)
+        }
+        var vids: [Video] = []
+        for c in creators {
+            for idx in 0..<4 {
+                vids.append(TestFixtures.video(
+                    id: "\(c)_v\(idx)",
+                    channelId: c,
+                    publishedAt: now - (idx + 1) * 600,
+                    rawDurationSec: 1200,
+                    viewCount: c == "C_A" ? 500_000 : (c == "C_B" ? 400_000 : 100_000)
+                ))
+            }
+        }
+        try await store.upsertVideos(vids)
+        try await store.saveCurationSettings(CurationSettings(preferSubscribedRatio: 1.0, dynamicCreatorVariety: true), updatedAt: now)
+
+        let scheduler = EPGScheduler(store: store, segmentProvider: MockSegmentProvider(), prefetchSponsorBlockOnSchedule: false)
+        try await scheduler.rebuildSchedule(now: now)
+
+        let slot0 = try #require(try await store.fetchSlots(forTheme: theme.themeId, from: now, to: now + 86_400).first)
+        let ch0 = try #require(try await store.fetchVideo(id: slot0.videoId)?.channelId)
+
+        _ = try await scheduler.skipCurrentVideo(themeId: theme.themeId, videoId: slot0.videoId, scope: .once, now: now + 1)
+        let slot1 = try #require(try await store.fetchSlots(forTheme: theme.themeId, from: now + 1, to: now + 86_400).first)
+        let ch1 = try #require(try await store.fetchVideo(id: slot1.videoId)?.channelId)
+        #expect(ch1 != ch0)
+
+        _ = try await scheduler.skipCurrentVideo(themeId: theme.themeId, videoId: slot1.videoId, scope: .once, now: now + 2)
+        let slot2 = try #require(try await store.fetchSlots(forTheme: theme.themeId, from: now + 2, to: now + 86_400).first)
+        let ch2 = try #require(try await store.fetchVideo(id: slot2.videoId)?.channelId)
+        // Must pick the 3rd creator instead of ping-ponging back to ch0!
+        #expect(ch2 != ch1 && ch2 != ch0)
+
+        // 2. blockChannelGlobally on a previously EMPTY active theme restores it to empty [] on Undo
+        let emptyStore = try SQLiteDatabaseStore(inMemory: true)
+        let emptyTheme = TestFixtures.theme(id: "t_empty_undo", channelNumber: 9)
+        try await emptyStore.upsertTheme(emptyTheme)
+        try await emptyStore.upsertChannel(TestFixtures.channel(id: "CH_BLOCK", isSubscribed: true))
+        try await emptyStore.upsertChannel(TestFixtures.channel(id: "CH_ALT", isSubscribed: true))
+        try await emptyStore.assignChannel("CH_BLOCK", toTheme: emptyTheme.themeId)
+        try await emptyStore.assignChannel("CH_ALT", toTheme: emptyTheme.themeId)
+        try await emptyStore.upsertVideos([
+            TestFixtures.video(id: "v_block", channelId: "CH_BLOCK", publishedAt: now - 300, rawDurationSec: 600),
+            TestFixtures.video(id: "v_alt", channelId: "CH_ALT", publishedAt: now - 300, rawDurationSec: 600)
+        ])
+        let emptySched = EPGScheduler(store: emptyStore, segmentProvider: MockSegmentProvider(), prefetchSponsorBlockOnSchedule: false)
+        let undoAction = try await emptySched.blockChannelGlobally(
+            channelId: "CH_BLOCK",
+            activeThemeId: emptyTheme.themeId,
+            currentVideoId: "v_block",
+            now: now
+        )
+        #expect(!(try await emptyStore.fetchSlots(forTheme: emptyTheme.themeId, from: Int.min, to: Int.max)).isEmpty)
+        try await emptySched.undoCurationAction(undoAction, now: now + 1)
+        #expect((try await emptyStore.fetchSlots(forTheme: emptyTheme.themeId, from: Int.min, to: Int.max)).isEmpty)
+
+        // 3. Cancelled queued waiter wakes promptly with CancellationError without corrupting the gate
+        let gateStore = try SQLiteDatabaseStore(inMemory: true)
+        let gateTheme = TestFixtures.theme(id: "t_gate", channelNumber: 11)
+        try await gateStore.upsertTheme(gateTheme)
+        try await gateStore.upsertChannel(TestFixtures.channel(id: "CH_G", isSubscribed: true))
+        try await gateStore.assignChannel("CH_G", toTheme: gateTheme.themeId)
+        try await gateStore.upsertVideo(TestFixtures.video(id: "v_g1", channelId: "CH_G", publishedAt: now - 300, rawDurationSec: 600))
+        let slowProvider = MockSegmentProvider(delayNanoseconds: 200_000_000)
+        let gateSched = EPGScheduler(store: gateStore, segmentProvider: slowProvider, prefetchSponsorBlockOnSchedule: true)
+        let holder = Task { try await gateSched.rebuildSchedule(now: now) }
+        try await Task.sleep(for: .milliseconds(15))
+        let waiter = Task { try await gateSched.ensureRollingSchedule(now: now + 5) }
+        try await Task.sleep(for: .milliseconds(15))
+        waiter.cancel()
+        let cancelStart = ContinuousClock.now
+        do {
+            try await waiter.value
+            Issue.record("Expected CancellationError for cancelled mutation-gate waiter")
+        } catch is CancellationError {
+            #expect(ContinuousClock.now - cancelStart < .milliseconds(120))
+        }
+        try await holder.value
+        // Subsequent uncancelled call must acquire and release the gate cleanly
+        try await gateSched.ensureRollingSchedule(now: now + 10)
     }
 }

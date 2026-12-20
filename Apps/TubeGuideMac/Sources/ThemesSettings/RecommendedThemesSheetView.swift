@@ -24,7 +24,7 @@ public final class RecommendedThemesViewModel {
     @ObservationIgnored private let metadataEnricher: WatchHistoryMetadataEnricher
     @ObservationIgnored private let clock: any ClockProviding
     @ObservationIgnored private let onPrepareMetadata: (@MainActor () async -> Void)?
-    @ObservationIgnored private let onThemesAdded: (@MainActor ([Theme]) async -> Void)?
+    @ObservationIgnored public var onThemesAdded: (@MainActor ([Theme]) async -> Void)?
 
     public init(
         store: any DatabaseStore,

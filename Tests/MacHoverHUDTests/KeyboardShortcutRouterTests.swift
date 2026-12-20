@@ -1,6 +1,7 @@
 import AppKit
 import Testing
 import TubeGuideMacHoverHUD
+import WebKit
 
 @Suite("KeyboardShortcutRouter (Section 9 Matrix)")
 struct KeyboardShortcutRouterTests {
@@ -125,18 +126,24 @@ struct KeyboardShortcutRouterTests {
 
     // MARK: - Escape & Text-Input Focus Suppression
 
-    @Test("Escape routes to dismissOverlayOrExitFullScreen ONLY when Full Screen or a player overlay is active and no modal is presented")
+    @Test("Escape routes to dismissOverlayOrExitFullScreen ONLY when Full Screen or a player overlay is active and no modal or text input is focused")
     func escapeRoutesOnlyWhenOverlayOrFullScreenActive() {
-        // Active Full Screen -> routes Escape even if a text input was focused
+        // Active Full Screen with no text input focused -> routes Escape
         #expect(
             KeyboardShortcutRouter.route(
                 KeyEventInput(specialKey: .escape, isFullScreen: true, isTextInputFocused: false)
             ) == .dismissOverlayOrExitFullScreen
         )
+        // Text input focused -> NEVER hijack Escape even in Full Screen (lets search/fields cancel cleanly)
         #expect(
             KeyboardShortcutRouter.route(
                 KeyEventInput(characters: "\u{1B}", isFullScreen: true, isTextInputFocused: true)
-            ) == .dismissOverlayOrExitFullScreen
+            ) == nil
+        )
+        #expect(
+            KeyboardShortcutRouter.route(
+                KeyEventInput(specialKey: .escape, isFullScreen: false, isTextInputFocused: true, hasDismissibleOverlay: true)
+            ) == nil
         )
 
         // Windowed mode with a dismissible HUD menu / Mini-Guide overlay -> routes Escape
@@ -158,6 +165,28 @@ struct KeyboardShortcutRouterTests {
             ) == nil
         )
 
+        // Non-player surface (Settings, Themes, History tabs) -> suppresses all player shortcuts when not Full Screen
+        #expect(
+            KeyboardShortcutRouter.route(
+                KeyEventInput(specialKey: .space, isFullScreen: false, isPlayerSurfaceActive: false)
+            ) == nil
+        )
+        #expect(
+            KeyboardShortcutRouter.route(
+                KeyEventInput(characters: "f", isFullScreen: false, isPlayerSurfaceActive: false)
+            ) == nil
+        )
+        #expect(
+            KeyboardShortcutRouter.route(
+                KeyEventInput(characters: "4", isFullScreen: false, isPlayerSurfaceActive: false)
+            ) == nil
+        )
+        #expect(
+            KeyboardShortcutRouter.route(
+                KeyEventInput(specialKey: .escape, isFullScreen: false, hasDismissibleOverlay: true, isPlayerSurfaceActive: false)
+            ) == nil
+        )
+
         // Modal sheet or alert presented -> NEVER hijack Escape or player hotkeys
         #expect(
             KeyboardShortcutRouter.route(
@@ -174,6 +203,24 @@ struct KeyboardShortcutRouterTests {
                 KeyEventInput(specialKey: .space, isFullScreen: false, isModalPresented: true)
             ) == nil
         )
+    }
+
+    @Test("isResponderTextOrWebInput identifies NSTextView, NSTextField, and WKWebView descendants")
+    @MainActor
+    func responderTextOrWebInputDetection() {
+        let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: 100, height: 30))
+        let textField = NSTextField(frame: NSRect(x: 0, y: 0, width: 100, height: 24))
+        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 200, height: 120))
+        let webChild = NSView(frame: NSRect(x: 0, y: 0, width: 50, height: 50))
+        webView.addSubview(webChild)
+        let plainView = NSView(frame: NSRect(x: 0, y: 0, width: 100, height: 100))
+
+        #expect(KeyEventInput.isResponderTextOrWebInput(textView) == true)
+        #expect(KeyEventInput.isResponderTextOrWebInput(textField) == true)
+        #expect(KeyEventInput.isResponderTextOrWebInput(webView) == true)
+        #expect(KeyEventInput.isResponderTextOrWebInput(webChild) == true)
+        #expect(KeyEventInput.isResponderTextOrWebInput(plainView) == false)
+        #expect(KeyEventInput.isResponderTextOrWebInput(nil) == false)
     }
 
     @Test("Text input focus suppresses all non-Escape player shortcuts")
@@ -247,15 +294,25 @@ struct KeyboardShortcutRouterTests {
                 keyCode: 53
             )
         )
-        let escapeInput = KeyEventInput.from(
+        let escapeInputFocused = KeyEventInput.from(
             nsEvent: keyDownEscape,
             isFullScreen: true,
             isTextInputFocused: true,
             hasPendingSponsorPrompt: false,
             hasUndoableSponsorSkip: false
         )
-        #expect(escapeInput.specialKey == .escape)
-        #expect(KeyboardShortcutRouter.route(escapeInput) == .dismissOverlayOrExitFullScreen)
+        #expect(escapeInputFocused.specialKey == .escape)
+        #expect(KeyboardShortcutRouter.route(escapeInputFocused) == nil)
+
+        let escapeInputUnfocused = KeyEventInput.from(
+            nsEvent: keyDownEscape,
+            isFullScreen: true,
+            isTextInputFocused: false,
+            hasPendingSponsorPrompt: false,
+            hasUndoableSponsorSkip: false
+        )
+        #expect(escapeInputUnfocused.specialKey == .escape)
+        #expect(KeyboardShortcutRouter.route(escapeInputUnfocused) == .dismissOverlayOrExitFullScreen)
 
         let shiftBEvent = try #require(
             NSEvent.keyEvent(
@@ -335,5 +392,26 @@ struct KeyboardShortcutRouterTests {
             isDirectionInvertedFromDevice: true
         )
         #expect(horizontalIgnored == nil)
+    }
+
+    @Test("isResponderTextOrWebInput excludes the embedded playback WebView subtree while still flagging other inputs")
+    @MainActor
+    func responderTextInputExcludesPlaybackSubtree() {
+        let playerContainer = NSView()
+        let nestedResponder = NSTextView()
+        playerContainer.addSubview(nestedResponder)
+
+        let searchTextView = NSTextView()
+
+        // Without exclusion, any NSTextView / NSTextInputClient is treated as text input
+        #expect(KeyEventInput.isResponderTextOrWebInput(nestedResponder) == true)
+        #expect(KeyEventInput.isResponderTextOrWebInput(searchTextView) == true)
+
+        // Excluding the embedded playback view keeps shortcuts active when player has focus
+        #expect(KeyEventInput.isResponderTextOrWebInput(playerContainer, excludingView: playerContainer) == false)
+        #expect(KeyEventInput.isResponderTextOrWebInput(nestedResponder, excludingView: playerContainer) == false)
+
+        // Separate text fields (Search, Settings, Login sheet) remain protected
+        #expect(KeyEventInput.isResponderTextOrWebInput(searchTextView, excludingView: playerContainer) == true)
     }
 }

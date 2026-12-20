@@ -260,6 +260,7 @@ public struct TVGuideGridView: View {
                                     theme: theme,
                                     isAiring: isAiring,
                                     isTuned: isTunedVideo,
+                                    hasVisibleSponsorSegments: guideViewModel.settings.hasVisibleSponsorSegments(in: enriched.segments),
                                     progressFraction: guideViewModel.progressFraction(for: enriched)
                                 )
                                 .frame(width: cellWidth, height: Self.rowHeight)
@@ -361,12 +362,15 @@ private struct TVChannelBadgeCard: View {
                 .frame(width: 8)
                 .padding(.vertical, 12)
 
+            ChannelThemeIconView(
+                theme: theme,
+                size: 66,
+                cornerRadius: 15,
+                showBorder: true
+            )
+
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 10) {
-                    Image(systemName: theme.iconName)
-                        .font(.system(size: 24, weight: .bold))
-                        .foregroundStyle(accentColor)
-
                     Text(theme.formattedChannelNumber)
                         .font(.system(size: 26, weight: .heavy, design: .monospaced))
                         .foregroundStyle(BroadcastTheme.textPrimary)
@@ -410,6 +414,7 @@ private struct TVProgramSlotCard: View {
     let theme: Theme
     let isAiring: Bool
     let isTuned: Bool
+    let hasVisibleSponsorSegments: Bool
     let progressFraction: Double?
 
     @Environment(\.isFocused) private var isFocused
@@ -440,7 +445,7 @@ private struct TVProgramSlotCard: View {
 
                 Spacer(minLength: 4)
 
-                if !enriched.segments.isEmpty {
+                if hasVisibleSponsorSegments {
                     Image(systemName: "shield.lefthalf.filled")
                         .font(.system(size: 18, weight: .semibold))
                         .foregroundStyle(BroadcastTheme.sponsorColor(for: .sponsor))

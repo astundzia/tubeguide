@@ -39,6 +39,10 @@ public struct TVFullScreenPlayerView: View {
     private static let horizontalSafeInset: CGFloat = 60
     private static let verticalSafeInset: CGFloat = 60
 
+    private var hasDrawerOverlayOpen: Bool {
+        isQuickActionBarVisible || isMiniGuideVisible
+    }
+
     public init(
         player: AVPlayer,
         guideViewModel: GuideViewModel,
@@ -86,55 +90,183 @@ public struct TVFullScreenPlayerView: View {
     }
 
     public var body: some View {
-        let base = ZStack {
+        let contentView = TVFullScreenPlayerContentView(
+            player: player,
+            guideViewModel: guideViewModel,
+            isQuickActionBarVisible: isQuickActionBarVisible,
+            isMiniGuideVisible: isMiniGuideVisible,
+            channelBannerTheme: channelBannerTheme,
+            sponsorUndoToastMessage: sponsorUndoToastMessage,
+            pendingSponsorPrompt: pendingSponsorPrompt,
+            curationUndoAction: curationUndoAction,
+            streamStatusMessage: streamStatusMessage,
+            onRemoteInput: onRemoteInput,
+            onSkipVideo: onSkipVideo,
+            onHideCreatorFromTheme: onHideCreatorFromTheme,
+            onBlockChannelGlobally: onBlockChannelGlobally,
+            onCycleAudioNormalization: onCycleAudioNormalization,
+            onSelectTheme: onSelectTheme,
+            onConfirmSponsorSkip: onConfirmSponsorSkip,
+            onUndoSponsorSkip: onUndoSponsorSkip,
+            onUndoCurationAction: onUndoCurationAction,
+            onExitFullScreen: onExitFullScreen
+        )
+
+        #if os(tvOS)
+        return TVSiriRemoteGestureContainer(
+            isDrawerOpen: hasDrawerOverlayOpen,
+            onRemoteInput: onRemoteInput
+        ) {
+            contentView
+                .onPlayPauseCommand {
+                    onRemoteInput(.playPause)
+                }
+                .onExitCommand {
+                    onRemoteInput(.menuBack)
+                }
+        }
+        .ignoresSafeArea()
+        #else
+        return contentView
+        #endif
+    }
+}
+
+/// Inner SwiftUI view hosted inside `TVSiriRemoteGestureContainer`'s `UIHostingController` so
+/// `@FocusState` lives inside the same Focus Engine graph as the hosted buttons and overlays.
+private struct TVFullScreenPlayerContentView: View {
+    let player: AVPlayer
+    let guideViewModel: GuideViewModel
+    let isQuickActionBarVisible: Bool
+    let isMiniGuideVisible: Bool
+    let channelBannerTheme: Theme?
+    let sponsorUndoToastMessage: String?
+    let pendingSponsorPrompt: SponsorSegment?
+    let curationUndoAction: CurationUndoAction?
+    let streamStatusMessage: String?
+    let onRemoteInput: (TVRemoteInput) -> Void
+    let onSkipVideo: () -> Void
+    let onHideCreatorFromTheme: () -> Void
+    let onBlockChannelGlobally: () -> Void
+    let onCycleAudioNormalization: () -> Void
+    let onSelectTheme: (Theme) -> Void
+    let onConfirmSponsorSkip: (SponsorSegment) -> Void
+    let onUndoSponsorSkip: () -> Void
+    let onUndoCurationAction: () -> Void
+    let onExitFullScreen: () -> Void
+
+    private static let horizontalSafeInset: CGFloat = 60
+    private static let verticalSafeInset: CGFloat = 60
+
+    private enum FocusTarget: Hashable {
+        case playbackSurface
+        case quickActionSkip
+        case miniGuideTheme(String)
+        case sponsorPrompt
+        case curationUndo
+        case sponsorUndo
+    }
+
+    @FocusState private var focusedTarget: FocusTarget?
+
+    private var hasDrawerOverlayOpen: Bool {
+        isQuickActionBarVisible || isMiniGuideVisible
+    }
+
+    var body: some View {
+        ZStack {
             Color.black
                 .ignoresSafeArea()
 
-            // 1. Native AVPlayer surface
+            // 1. Native AVPlayer surface (non-focusable video layer)
             TVNativeAVPlayerSurface(player: player)
                 .ignoresSafeArea()
 
             #if os(tvOS)
-            // Invisible Siri Remote swipe & long-press Play/Pause recognizer overlay
-            TVSiriRemoteGestureCaptureView(onRemoteInput: onRemoteInput)
+            // 2. Focusable full-screen playback surface ONLY while drawers are closed.
+            //    Attaching `.onMoveCommand` strictly here lets Up/Down surf channels during
+            //    playback without intercepting vertical Focus Engine navigation inside drawers.
+            if !hasDrawerOverlayOpen {
+                Button {
+                    onRemoteInput(.select)
+                } label: {
+                    Color.clear
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .focused($focusedTarget, equals: .playbackSurface)
+                .onMoveCommand { direction in
+                    switch direction {
+                    case .up:
+                        onRemoteInput(.moveUp)
+                    case .down:
+                        onRemoteInput(.moveDown)
+                    default:
+                        break
+                    }
+                }
                 .ignoresSafeArea()
+            }
             #endif
 
-            // 2. Top layer: Quick Curation & Audio Bar, Retro Channel Banner, SponsorBlock Undo Toast
+            // 3. Top layer: Quick Curation & Audio Bar, Retro Channel Banner, SponsorBlock Undo Toast
             topOverlayLayer
 
-            // 3. Center status indicator while resolving HLS stream
+            // 4. Center status indicator while resolving HLS stream
             if let streamStatusMessage, !streamStatusMessage.isEmpty {
                 streamStatusOverlay(streamStatusMessage)
             }
 
-            // 4. Bottom layer: Prompted SponsorBlock pill, Curation Undo banner, Scrub bar, 4-row Mini-Guide
+            // 5. Bottom layer: Prompted SponsorBlock pill, Curation Undo banner, Scrub bar, 4-row Mini-Guide
             bottomOverlayLayer
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.black)
-
-        #if os(tvOS)
-        return base
-            .onMoveCommand { direction in
-                switch direction {
-                case .up:
-                    onRemoteInput(.moveUp)
-                case .down:
-                    onRemoteInput(.moveDown)
-                default:
-                    break
+        .task(id: curationUndoAction?.id) {
+            guard let undo = curationUndoAction else { return }
+            while !Task.isCancelled {
+                let remainingSec = Double(undo.expiresAt) - Date().timeIntervalSince1970
+                if remainingSec <= 0.0 {
+                    guideViewModel.clearExpiredUndoAction()
+                    if guideViewModel.activeUndoAction?.id != undo.id {
+                        break
+                    }
+                    try? await Task.sleep(nanoseconds: 50_000_000)
+                } else {
+                    let sleepSec = remainingSec + 0.05
+                    try? await Task.sleep(nanoseconds: UInt64((sleepSec * 1_000_000_000.0).rounded()))
                 }
             }
-            .onPlayPauseCommand {
-                onRemoteInput(.playPause)
+        }
+        .onAppear {
+            syncFocusTarget()
+        }
+        .onChange(of: isQuickActionBarVisible) { _, _ in
+            syncFocusTarget()
+        }
+        .onChange(of: isMiniGuideVisible) { _, _ in
+            syncFocusTarget()
+        }
+        .onChange(of: pendingSponsorPrompt?.segmentUUID) { _, _ in
+            syncFocusTarget()
+        }
+    }
+
+    private func syncFocusTarget() {
+        if isQuickActionBarVisible {
+            focusedTarget = .quickActionSkip
+        } else if isMiniGuideVisible {
+            if let activeId = guideViewModel.activeThemeId,
+               miniGuideThemes.contains(where: { $0.themeId == activeId }) {
+                focusedTarget = .miniGuideTheme(activeId)
+            } else if let firstId = miniGuideThemes.first?.themeId {
+                focusedTarget = .miniGuideTheme(firstId)
             }
-            .onExitCommand {
-                onRemoteInput(.menuBack)
-            }
-        #else
-        return base
-        #endif
+        } else if pendingSponsorPrompt != nil {
+            focusedTarget = .sponsorPrompt
+        } else {
+            focusedTarget = .playbackSurface
+        }
     }
 
     // MARK: - Top Overlay Layer
@@ -172,42 +304,16 @@ public struct TVFullScreenPlayerView: View {
     // MARK: - Upper-Left Retro Channel Banner OSD
 
     private func retroChannelBanner(for theme: Theme) -> some View {
-        let accentColor = Color(hex: theme.colorHex)
-        return HStack(spacing: 18) {
-            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                .fill(accentColor)
-                .frame(width: 10, height: 74)
-
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 12) {
-                    Image(systemName: theme.iconName)
-                        .font(.system(size: 26, weight: .bold))
-                        .foregroundStyle(accentColor)
-
-                    Text(Self.channelBannerHeadline(for: theme))
-                        .font(.system(size: 34, weight: .heavy, design: .monospaced))
-                        .foregroundStyle(Color.white)
-                }
-
-                if let activeSlot = guideViewModel.activeSlot {
-                    Text("\(activeSlot.video.title)  •  \(activeSlot.channel.title)")
-                        .font(.system(size: 26, weight: .medium))
-                        .foregroundStyle(BroadcastTheme.textSecondary)
-                        .lineLimit(1)
-                }
-            }
-        }
-        .padding(.horizontal, 28)
-        .padding(.vertical, 20)
-        .background(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .fill(BroadcastTheme.panelBackground.opacity(0.92))
+        let matchingSlot = (guideViewModel.activeSlot?.slot.themeId == theme.themeId)
+            ? guideViewModel.activeSlot
+            : nil
+        return ChannelTuneBannerView(
+            theme: theme,
+            headline: TVFullScreenPlayerView.channelBannerHeadline(for: theme),
+            videoTitle: matchingSlot?.video.title,
+            channelTitle: matchingSlot?.channel.title,
+            style: .tv
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .strokeBorder(accentColor.opacity(0.85), lineWidth: 2.5)
-        )
-        .shadow(color: Color.black.opacity(0.75), radius: 24, y: 8)
     }
 
     // MARK: - Top-Right 4-Second SponsorBlock Undo Toast
@@ -241,6 +347,7 @@ public struct TVFullScreenPlayerView: View {
             )
         }
         .buttonStyle(.plain)
+        .focused($focusedTarget, equals: .sponsorUndo)
         .shadow(color: Color.black.opacity(0.75), radius: 20, y: 8)
     }
 
@@ -269,6 +376,7 @@ public struct TVFullScreenPlayerView: View {
                     )
                 }
                 .buttonStyle(.plain)
+                .focused($focusedTarget, equals: .quickActionSkip)
 
                 Button(action: onHideCreatorFromTheme) {
                     TVQuickActionPill(
@@ -356,6 +464,7 @@ public struct TVFullScreenPlayerView: View {
                         )
                     }
                     .buttonStyle(.plain)
+                    .focused($focusedTarget, equals: .sponsorPrompt)
                 }
 
                 Spacer()
@@ -382,31 +491,19 @@ public struct TVFullScreenPlayerView: View {
                         )
                     }
                     .buttonStyle(.plain)
+                    .focused($focusedTarget, equals: .curationUndo)
                 }
             }
 
-            // Show SponsorBlock timeline bar whenever Quick Action Bar or Channel Banner is visible
+            // Show SponsorBlock timeline bar whenever Quick Action Bar or Channel Banner is visible.
+            // Telemetry reads are isolated in `TVFullScreenScrubBarLeaf` so 4 Hz playhead updates
+            // never invalidate `TVFullScreenPlayerView` or replace `UIHostingController.rootView`.
             if (isQuickActionBarVisible || channelBannerTheme != nil),
                let activeSlot = guideViewModel.activeSlot
             {
-                VStack(alignment: .leading, spacing: 10) {
-                    SponsorBlockScrubBar(
-                        currentTimeSec: guideViewModel.telemetry.currentTimeSec,
-                        durationSec: max(
-                            guideViewModel.telemetry.durationSec,
-                            Double(activeSlot.video.rawDurationSec)
-                        ),
-                        segments: activeSlot.segments,
-                        settings: guideViewModel.settings,
-                        isInteractive: false,
-                        showTimeLabels: true
-                    )
-                }
-                .padding(.horizontal, 26)
-                .padding(.vertical, 18)
-                .background(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .fill(BroadcastTheme.panelBackground.opacity(0.90))
+                TVFullScreenScrubBarLeaf(
+                    guideViewModel: guideViewModel,
+                    activeSlot: activeSlot
                 )
             }
 
@@ -465,6 +562,7 @@ public struct TVFullScreenPlayerView: View {
                         )
                     }
                     .buttonStyle(.plain)
+                    .focused($focusedTarget, equals: .miniGuideTheme(theme.themeId))
                 }
             }
         }
@@ -504,6 +602,36 @@ public struct TVFullScreenPlayerView: View {
     }
 }
 
+/// Isolated leaf view observing `guideViewModel.telemetry` at 4 Hz so playhead ticks only
+/// re-render the scrub bar instead of invalidating `TVFullScreenPlayerView` or replacing
+/// `TVSiriRemoteGestureContainer`'s hosted root view.
+private struct TVFullScreenScrubBarLeaf: View {
+    let guideViewModel: GuideViewModel
+    let activeSlot: EnrichedEPGSlot
+
+    var body: some View {
+        let effectiveScrubDuration: Double = guideViewModel.telemetry.durationSec > 0
+            ? guideViewModel.telemetry.durationSec
+            : Double(activeSlot.video.rawDurationSec)
+        VStack(alignment: .leading, spacing: 10) {
+            SponsorBlockScrubBar(
+                currentTimeSec: guideViewModel.telemetry.currentTimeSec,
+                durationSec: effectiveScrubDuration,
+                segments: activeSlot.segments,
+                settings: guideViewModel.settings,
+                isInteractive: false,
+                showTimeLabels: true
+            )
+        }
+        .padding(.horizontal, 26)
+        .padding(.vertical, 18)
+        .background(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(BroadcastTheme.panelBackground.opacity(0.90))
+        )
+    }
+}
+
 // MARK: - Native AVPlayer Surface & Siri Remote Gesture Bridge
 
 #if os(tvOS)
@@ -525,68 +653,117 @@ private struct TVNativeAVPlayerSurface: UIViewControllerRepresentable {
     }
 }
 
-private struct TVSiriRemoteGestureCaptureView: UIViewRepresentable {
+/// Ancestor `UIViewController` container hosting SwiftUI content via `UIHostingController` so
+/// Siri Remote `UISwipeGestureRecognizer` and `UILongPressGestureRecognizer` stay in the UIKit
+/// responder chain of whichever SwiftUI control currently holds focus.
+private struct TVSiriRemoteGestureContainer<Content: View>: UIViewControllerRepresentable {
+    let isDrawerOpen: Bool
     let onRemoteInput: (TVRemoteInput) -> Void
+    @ViewBuilder let content: () -> Content
 
     @MainActor
-    final class Coordinator: NSObject {
+    final class ContainerViewController: UIViewController {
         var onRemoteInput: (TVRemoteInput) -> Void
+        let hostingController: UIHostingController<Content>
+        private var isDrawerOpen: Bool
+        private var swipeUpRecognizer: UISwipeGestureRecognizer?
+        private var swipeDownRecognizer: UISwipeGestureRecognizer?
 
-        init(onRemoteInput: @escaping (TVRemoteInput) -> Void) {
+        init(
+            rootView: Content,
+            isDrawerOpen: Bool,
+            onRemoteInput: @escaping (TVRemoteInput) -> Void
+        ) {
+            self.isDrawerOpen = isDrawerOpen
             self.onRemoteInput = onRemoteInput
+            self.hostingController = UIHostingController(rootView: rootView)
+            super.init(nibName: nil, bundle: nil)
         }
 
-        @objc func handleSwipeUp(_ recognizer: UISwipeGestureRecognizer) {
-            guard recognizer.state == .ended else { return }
+        @available(*, unavailable)
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        override var preferredFocusEnvironments: [any UIFocusEnvironment] {
+            [hostingController]
+        }
+
+        func setDrawerOpen(_ isOpen: Bool) {
+            isDrawerOpen = isOpen
+            swipeUpRecognizer?.isEnabled = !isOpen
+            swipeDownRecognizer?.isEnabled = !isOpen
+        }
+
+        override func viewDidLoad() {
+            super.viewDidLoad()
+            view.backgroundColor = .black
+
+            addChild(hostingController)
+            hostingController.view.backgroundColor = .clear
+            hostingController.view.frame = view.bounds
+            hostingController.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            view.addSubview(hostingController.view)
+            hostingController.didMove(toParent: self)
+
+            let swipeUp = UISwipeGestureRecognizer(
+                target: self,
+                action: #selector(handleSwipeUp(_:))
+            )
+            swipeUp.direction = .up
+            swipeUp.cancelsTouchesInView = true
+            swipeUp.isEnabled = !isDrawerOpen
+            view.addGestureRecognizer(swipeUp)
+            swipeUpRecognizer = swipeUp
+
+            let swipeDown = UISwipeGestureRecognizer(
+                target: self,
+                action: #selector(handleSwipeDown(_:))
+            )
+            swipeDown.direction = .down
+            swipeDown.cancelsTouchesInView = true
+            swipeDown.isEnabled = !isDrawerOpen
+            view.addGestureRecognizer(swipeDown)
+            swipeDownRecognizer = swipeDown
+
+            let longPressPlayPause = UILongPressGestureRecognizer(
+                target: self,
+                action: #selector(handleLongPressPlayPause(_:))
+            )
+            longPressPlayPause.allowedPressTypes = [NSNumber(value: UIPress.PressType.playPause.rawValue)]
+            longPressPlayPause.minimumPressDuration = 0.6
+            longPressPlayPause.cancelsTouchesInView = false
+            view.addGestureRecognizer(longPressPlayPause)
+        }
+
+        @objc private func handleSwipeUp(_ recognizer: UISwipeGestureRecognizer) {
+            guard recognizer.state == .ended, !isDrawerOpen else { return }
             onRemoteInput(.swipeUp)
         }
 
-        @objc func handleSwipeDown(_ recognizer: UISwipeGestureRecognizer) {
-            guard recognizer.state == .ended else { return }
+        @objc private func handleSwipeDown(_ recognizer: UISwipeGestureRecognizer) {
+            guard recognizer.state == .ended, !isDrawerOpen else { return }
             onRemoteInput(.swipeDown)
         }
 
-        @objc func handleLongPressPlayPause(_ recognizer: UILongPressGestureRecognizer) {
+        @objc private func handleLongPressPlayPause(_ recognizer: UILongPressGestureRecognizer) {
             guard recognizer.state == .began else { return }
             onRemoteInput(.longPressPlayPause)
         }
     }
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator(onRemoteInput: onRemoteInput)
+    func makeUIViewController(context: Context) -> ContainerViewController {
+        ContainerViewController(
+            rootView: content(),
+            isDrawerOpen: isDrawerOpen,
+            onRemoteInput: onRemoteInput
+        )
     }
 
-    func makeUIView(context: Context) -> UIView {
-        let view = UIView(frame: .zero)
-        view.backgroundColor = .clear
-
-        let swipeUp = UISwipeGestureRecognizer(
-            target: context.coordinator,
-            action: #selector(Coordinator.handleSwipeUp(_:))
-        )
-        swipeUp.direction = .up
-        view.addGestureRecognizer(swipeUp)
-
-        let swipeDown = UISwipeGestureRecognizer(
-            target: context.coordinator,
-            action: #selector(Coordinator.handleSwipeDown(_:))
-        )
-        swipeDown.direction = .down
-        view.addGestureRecognizer(swipeDown)
-
-        let longPressPlayPause = UILongPressGestureRecognizer(
-            target: context.coordinator,
-            action: #selector(Coordinator.handleLongPressPlayPause(_:))
-        )
-        longPressPlayPause.allowedPressTypes = [NSNumber(value: UIPress.PressType.playPause.rawValue)]
-        longPressPlayPause.minimumPressDuration = 0.6
-        view.addGestureRecognizer(longPressPlayPause)
-
-        return view
-    }
-
-    func updateUIView(_ uiView: UIView, context: Context) {
-        context.coordinator.onRemoteInput = onRemoteInput
+    func updateUIViewController(_ uiViewController: ContainerViewController, context: Context) {
+        uiViewController.onRemoteInput = onRemoteInput
+        uiViewController.setDrawerOpen(isDrawerOpen)
+        uiViewController.hostingController.rootView = content()
     }
 }
 #else

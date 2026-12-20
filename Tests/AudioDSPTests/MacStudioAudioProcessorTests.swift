@@ -346,5 +346,79 @@ struct MacStudioAudioProcessorTests {
         #expect(telemetry.gainDb <= 4.05)
         #expect(telemetry.gainDb >= 3.0)
     }
+
+    @Test("Wait-free IOProcControlBox safely coordinates teardown ownership with in-flight RT callbacks")
+    func waitFreeIOProcControlBoxLifecycle() {
+        let proc = MacStudioAudioProcessor(sampleRate: 48_000.0, initialAudioMode: .off, initialSpeechMode: .off)
+
+        // Case 1: Idle teardown with ioProcDestroyed == true -> teardown owns release immediately.
+        let box1 = IOProcControlBox(processor: proc)
+        #expect(box1.enterIOProc() == true)
+        #expect(box1.inFlightCount() == 1)
+        #expect(box1.leaveIOProc() == false)
+        #expect(box1.inFlightCount() == 0)
+        #expect(box1.completeTeardownAndClaimRelease(ioProcDestroyed: true) == true)
+        #expect(box1.enterIOProc() == false)
+
+        // Case 2: Overrunning callback during teardown -> teardown transfers release to final leaveIOProc().
+        let box2 = IOProcControlBox(processor: proc)
+        #expect(box2.enterIOProc() == true)
+        #expect(box2.enterIOProc() == true)
+        #expect(box2.inFlightCount() == 2)
+        #expect(box2.completeTeardownAndClaimRelease(ioProcDestroyed: true) == false)
+        #expect(box2.enterIOProc() == false)
+        #expect(box2.leaveIOProc() == false) // still 1 in flight
+        #expect(box2.leaveIOProc() == true)  // final callback claims release!
+
+        // Case 3: HAL failed to destroy IOProc -> NEVER release the box (neither teardown nor leaveIOProc).
+        let box3 = IOProcControlBox(processor: proc)
+        #expect(box3.enterIOProc() == true)
+        #expect(box3.completeTeardownAndClaimRelease(ioProcDestroyed: false) == false)
+        #expect(box3.leaveIOProc() == false)
+    }
+
+    @Test("Phase 1 probe isolates AGC gain, scales audible peak threshold by volume, and 8 kHz clamps EQ below Nyquist")
+    func probeIsolationVolumeScaledThresholdAndNyquistSafety() {
+        // 1. Phase 1 unmuted probe (outputEnabled == false) must NOT accumulate AGC boost on quiet signal
+        let probeProc = MacStudioAudioProcessor(
+            sampleRate: 48_000.0,
+            initialAudioMode: .standardBroadcast,
+            initialSpeechMode: .off,
+            initialVolume: 0.15,
+            initialMuted: false,
+            initialOutputEnabled: false
+        )
+        // Low-volume input: amplitude 1.2e-4 (< base 2.5e-4, but > volume-scaled floor at 15% volume!)
+        let quietLowVol = makeSine(frequencyHz: 440.0, amplitude: 1.2e-4, frames: 4_800)
+        for _ in 0..<25 {
+            _ = probeProc.processBuffers(left: quietLowVol, right: quietLowVol)
+        }
+        let snap = probeProc.currentMeasuredSnapshot()
+        #expect(snap.hasReceivedSignal == true)
+        #expect(snap.consecutiveAudibleInputBlocks >= MacStudioAudioProcessor.requiredAudibleBlocksForLock)
+        #expect(abs(snap.telemetry.gainDb) < 0.05)
+
+        // Promoting to Phase 2 resets AGC cleanly and begins normal tracking
+        probeProc.setOutputEnabled(true)
+        let firstActive = probeProc.processBuffers(left: quietLowVol, right: quietLowVol)
+        #expect(firstActive.left.allSatisfy { $0.isFinite })
+
+        // 2. 8 kHz Bluetooth HFP sample rate clamps AUNBandEQ Band 3 below Nyquist with finite output
+        let hfpProc = MacStudioAudioProcessor(
+            sampleRate: 8_000.0,
+            initialAudioMode: .standardBroadcast,
+            initialSpeechMode: .dialogueClarity
+        )
+        let hfpTone = makeSine(frequencyHz: 1_000.0, amplitude: 0.2, frames: 800, sampleRate: 8_000.0)
+        var out: [Float] = []
+        for _ in 0..<5 {
+            out = hfpProc.processBuffers(left: hfpTone, right: hfpTone).left
+        }
+        #expect(out.count == 800)
+        #expect(out.allSatisfy { $0.isFinite })
+
+        // 3. Device key format stays consistent across setup failure & circuit breaker checks
+        #expect(MacAudioProcessTapEngine.deviceKey(deviceID: 42, uid: "BuiltInSpeaker") == "42:BuiltInSpeaker")
+    }
 }
 #endif

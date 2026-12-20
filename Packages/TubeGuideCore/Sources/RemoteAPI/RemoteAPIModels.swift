@@ -1,7 +1,11 @@
 import Darwin
 import Foundation
+import os
 import Security
 import TubeGuideDomain
+
+@_silgen_name("flock")
+private func tgRemoteAPIFlock(_ fd: Int32, _ operation: Int32) -> Int32
 
 // MARK: - Remote API Configuration
 
@@ -60,6 +64,7 @@ public struct RemoteAPIConfiguration: Sendable, Codable, Equatable {
 /// Persists `RemoteAPIConfiguration` to a local `0600` JSON file inside Application Support.
 public struct RemoteAPIConfigurationStore: Sendable {
     public static let maxConfigFileBytes: Int = 64 * 1024
+    private static let pathLocks = OSAllocatedUnfairLock<[String: NSLock]>(initialState: [:])
 
     public let fileURL: URL
 
@@ -68,14 +73,55 @@ public struct RemoteAPIConfigurationStore: Sendable {
     }
 
     public static func defaultFileURL() -> URL {
+        #if os(macOS)
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            ?? FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library", isDirectory: true)
+                .appendingPathComponent("Application Support", isDirectory: true)
+        #else
+        let appSupport = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library", isDirectory: true)
+                .appendingPathComponent("Caches", isDirectory: true)
+        #endif
         return appSupport
             .appendingPathComponent("TubeGuide", isDirectory: true)
             .appendingPathComponent("remote-api-config.json", isDirectory: false)
     }
 
+    private func withFileLock<T>(exclusive: Bool, _ body: () throws -> T) throws -> T {
+        let canonicalPath = fileURL.standardizedFileURL.path
+        let processLock = Self.pathLocks.withLock { table -> NSLock in
+            if let existing = table[canonicalPath] {
+                return existing
+            }
+            let created = NSLock()
+            table[canonicalPath] = created
+            return created
+        }
+        processLock.lock()
+        defer { processLock.unlock() }
+
+        let dirPath = fileURL.deletingLastPathComponent().path
+        let dirFD = Darwin.open(dirPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        if dirFD >= 0 {
+            let flockOp = exclusive ? LOCK_EX : LOCK_SH
+            while tgRemoteAPIFlock(dirFD, flockOp) != 0 && errno == EINTR {}
+        }
+        defer {
+            if dirFD >= 0 {
+                _ = tgRemoteAPIFlock(dirFD, LOCK_UN)
+                _ = Darwin.close(dirFD)
+            }
+        }
+        return try body()
+    }
+
     public func load() -> RemoteAPIConfiguration? {
+        (try? withFileLock(exclusive: false) { loadLocked() }) ?? nil
+    }
+
+    private func loadLocked() -> RemoteAPIConfiguration? {
         let fd = Darwin.open(fileURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else {
             return nil
@@ -85,6 +131,8 @@ public struct RemoteAPIConfigurationStore: Sendable {
         var st = stat()
         guard Darwin.fstat(fd, &st) == 0,
               (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_uid == Darwin.getuid(),
+              (st.st_mode & 0o077) == 0,
               st.st_size > 0,
               st.st_size <= Int64(Self.maxConfigFileBytes)
         else {
@@ -127,10 +175,28 @@ public struct RemoteAPIConfigurationStore: Sendable {
     }
 
     public func save(_ configuration: RemoteAPIConfiguration) throws {
+        try withFileLock(exclusive: true) {
+            try saveLocked(configuration)
+        }
+    }
+
+    private func saveLocked(_ configuration: RemoteAPIConfiguration) throws {
         let fm = FileManager.default
         let directory = fileURL.deletingLastPathComponent()
-        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
-        try? fm.setAttributes([.posixPermissions: NSNumber(value: 0o700)], ofItemAtPath: directory.path)
+        try fm.createDirectory(
+            at: directory,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        guard Darwin.chmod(directory.path, mode_t(0o700)) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+
+        var existingStat = Darwin.stat()
+        if Darwin.lstat(fileURL.path, &existingStat) == 0,
+           (existingStat.st_mode & S_IFMT) == S_IFLNK {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(ELOOP))
+        }
 
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -188,23 +254,27 @@ public struct RemoteAPIConfigurationStore: Sendable {
         var backupExclusion = URLResourceValues()
         backupExclusion.isExcludedFromBackup = true
         var mutableTempURL = tempURL
-        try? mutableTempURL.setResourceValues(backupExclusion)
+        do {
+            try mutableTempURL.setResourceValues(backupExclusion)
+        } catch {
+            _ = Darwin.unlink(tempURL.path)
+            throw error
+        }
 
         if Darwin.rename(tempURL.path, fileURL.path) != 0 {
             let err = Int(errno)
             _ = Darwin.unlink(tempURL.path)
             throw NSError(domain: NSPOSIXErrorDomain, code: err)
         }
-
-        var mutableFileURL = fileURL
-        try? mutableFileURL.setResourceValues(backupExclusion)
     }
 
     public func regenerateToken() throws -> RemoteAPIConfiguration {
-        var config = loadOrCreateDefault()
-        config.bearerToken = RemoteAPIConfiguration.generateBearerToken()
-        try save(config)
-        return config
+        try withFileLock(exclusive: true) {
+            var config = loadLocked() ?? RemoteAPIConfiguration()
+            config.bearerToken = RemoteAPIConfiguration.generateBearerToken()
+            try saveLocked(config)
+            return config
+        }
     }
 }
 

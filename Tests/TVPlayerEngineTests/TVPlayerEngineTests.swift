@@ -5,7 +5,7 @@ import os
 import Testing
 import TubeGuideAudioDSP
 import TubeGuideDomain
-import TubeGuideTVPlayerEngine
+@testable import TubeGuideTVPlayerEngine
 
 // MARK: - Test Signal & Clock Helpers
 
@@ -190,12 +190,32 @@ struct CoreAudioLoudnessTapTests {
         #expect(abs(handle.currentAppliedGainDb() - 8.0) < 0.25)
 
         handle.setMode(.off)
+        // First buffer after disabling normalization smoothly ramps gain back to 1.0 (zero click);
+        // subsequent buffers perform bit-exact passthrough.
+        var rampOut = loud
+        handle.processFloatSamples(&rampOut, sampleRate: sampleRate, channels: 1)
+        #expect(handle.currentAppliedGainDb() == 0.0)
+        #expect(rampOut.allSatisfy { $0.isFinite })
+
         var passthrough = loud
         handle.processFloatSamples(&passthrough, sampleRate: sampleRate, channels: 1)
         #expect(handle.currentAppliedGainDb() == 0.0)
         for idx in 0..<loud.count {
             #expect(passthrough[idx].bitPattern == loud[idx].bitPattern)
         }
+    }
+
+    @Test("CoreAudioLoudnessTapFactory throws noAudioTracksAvailable when no audio tracks are found")
+    func emptyTrackListThrowsNoAudioTracksAvailable() {
+        var threwExpected = false
+        do {
+            _ = try CoreAudioLoudnessTapFactory.makeAudioMix(forTrackIDs: [])
+        } catch CoreAudioLoudnessTapError.noAudioTracksAvailable {
+            threwExpected = true
+        } catch {
+            Issue.record("Unexpected error: \(error)")
+        }
+        #expect(threwExpected == true)
     }
 }
 
@@ -360,6 +380,90 @@ struct AVSponsorSkipEngineTests {
         #expect(coordinator.activePromptSegment == nil)
         #expect(coordinator.activeUndoToast == nil)
     }
+
+    @Test("AVSponsorSkipEngine protects mid-video resume, rounds fractional boundaries up, clamps to duration, and prevents pre-seek mute leaks")
+    func avEngineResumeGuardBoundaryRoundingClampingAndNoLeak() throws {
+        // 1. Fractional startSec boundary rounds UP so boundary tick satisfies `timeSec >= segment.startSec`.
+        let fractional = SponsorSegment(
+            segmentUUID: "seg-frac",
+            videoId: "v_frac",
+            category: .sponsor,
+            actionType: .skip,
+            startSec: 10.0004,
+            endSec: 25.0
+        )
+        let boundaries = AVSponsorSkipEngine.boundaryTimes(for: [fractional], settings: CurationSettings())
+        let boundarySec = CMTimeGetSeconds(try #require(boundaries.first).timeValue)
+        #expect(boundarySec >= fractional.startSec)
+
+        var fracEngine = AVSponsorSkipEngine(videoId: "v_frac", segments: [fractional])
+        let fracDecisions = fracEngine.evaluate(currentTimeSec: boundarySec, videoId: "v_frac", now: 100.0)
+        #expect(fracDecisions.count == 1)
+
+        // 2. Resume guard prevents early t=0 tick from clobbering 300s resume with a 0:00 intro skip.
+        let intro = SponsorSegment(segmentUUID: "intro-0", videoId: "v_res", category: .intro, actionType: .skip, startSec: 0.0, endSec: 20.0)
+        let outro = SponsorSegment(segmentUUID: "outro-eof", videoId: "v_res", category: .outro, actionType: .skip, startSec: 380.0, endSec: 410.0)
+        let overlapMute = SponsorSegment(segmentUUID: "mute-380", videoId: "v_res", category: .selfpromo, actionType: .mute, startSec: 380.0, endSec: 390.0)
+        var engine = AVSponsorSkipEngine()
+        engine.reset(for: "v_res", segments: [intro, outro, overlapMute], expectedStartSeconds: 300.0, durationSec: 400.0)
+
+        #expect(engine.evaluate(currentTimeSec: 0.0, videoId: "v_res", now: 100.0).isEmpty)
+        #expect(engine.evaluate(currentTimeSec: 300.0, videoId: "v_res", now: 101.0).isEmpty)
+
+        // 3. Auto-skip clamps target to duration (400s instead of 410s) and does NOT leak pre-seek mute!
+        let outroDecisions = engine.evaluate(currentTimeSec: 381.0, videoId: "v_res", now: 182.0)
+        #expect(outroDecisions.count == 1)
+        guard case .seekTo(let clampedTarget, _) = try #require(outroDecisions.first) else {
+            Issue.record("Expected clamped .seekTo decision")
+            return
+        }
+        #expect(clampedTarget == 400.0)
+
+        // 4. Failed seek rolls back UUID for bounded retry, while stale seek token from an earlier
+        //    cancelled seek MUST NOT clobber a newer retry attempt!
+        let seek1Token = engine.activePendingSeekToken
+        #expect(seek1Token != 0)
+        engine.handlePendingSeekFailed(token: seek1Token)
+        #expect(!engine.skippedSegmentUUIDs.contains("outro-eof"))
+        #expect(engine.evaluate(currentTimeSec: 382.0, videoId: "v_res", now: 183.0).count == 1)
+        let seek2Token = engine.activePendingSeekToken
+        #expect(seek2Token != seek1Token)
+        // Late cancellation callback from Seek #1 arrives after Seek #2 started -> must be ignored!
+        engine.handlePendingSeekFailed(token: seek1Token)
+        #expect(engine.activePendingSeekToken == seek2Token)
+        #expect(engine.skippedSegmentUUIDs.contains("outro-eof"))
+
+        // 5. Manual scrub back before expectedStartSeconds clears pre-start suppression immediately.
+        engine.recordManualScrub(to: 5.0, now: 200.0)
+        // Wait past 10s grace lock on intro -> intro at [0, 20] becomes skippable again!
+        let reEnabledIntro = engine.evaluate(currentTimeSec: 6.0, videoId: "v_res", now: 211.0)
+        #expect(reEnabledIntro.count == 1)
+    }
+
+    @Test("SponsorBlockAVCoordinator immediately evaluates playhead when segments arrive mid-playback")
+    @MainActor
+    func coordinatorImmediateEvaluationOnLateUpdateSegments() throws {
+        let player = AVPlayer()
+        let coordinator = SponsorBlockAVCoordinator(nowProvider: { 5000.0 })
+        coordinator.attach(to: player, videoId: "vid_late_tv", segments: [], settings: CurationSettings())
+        // Video is already playing at 45s while segments are still downloading.
+        coordinator.evaluatePosition(seconds: 45.0)
+        #expect(coordinator.lastSkipEvent == nil)
+
+        // Segments finish downloading and arrive while playhead is already inside [40, 80] -> immediate skip!
+        let sponsor = SponsorSegment(
+            segmentUUID: "seg-tv-late-mid",
+            videoId: "vid_late_tv",
+            category: .sponsor,
+            actionType: .skip,
+            startSec: 40.0,
+            endSec: 80.0
+        )
+        coordinator.updateSegments([sponsor])
+        #expect(coordinator.lastSkipEvent?.segmentUUID == "seg-tv-late-mid")
+        #expect(coordinator.lastSkipEvent?.endSec == 80.0)
+        coordinator.detach()
+    }
 }
 
 // MARK: - 3. TVPlaybackController Mock & Engine Tests
@@ -412,6 +516,12 @@ private actor MockStreamResolver: StreamResolving {
 
     func hasSuspendedContinuation(for videoId: String) -> Bool {
         continuations[videoId] != nil
+    }
+
+    func resumeSuspended(_ resolution: StreamResolution, for videoId: String) {
+        if let continuation = continuations.removeValue(forKey: videoId) {
+            continuation.resume(returning: resolution)
+        }
     }
 
     private func cancelSuspended(videoId: String) {
@@ -566,7 +676,7 @@ struct TVPlaybackControllerTests {
     func unplayableStreamErrorTriggersRecoveryCallback() async {
         let resolver = MockStreamResolver()
         let reporter = MockHeartbeatReporter()
-        await resolver.setBehavior(.fail(DomainError.networkError("Video unavailable")), for: "vid_broken")
+        await resolver.setBehavior(.fail(DomainError.notFound("Video unavailable")), for: "vid_broken")
 
         let controller = makeController(resolver: resolver, reporter: reporter, unplayableDelaySec: 0.03)
         var replacedVideos: [String] = []
@@ -579,6 +689,30 @@ struct TVPlaybackControllerTests {
         try? await Task.sleep(nanoseconds: 90_000_000)
 
         #expect(replacedVideos == ["vid_broken"])
+        controller.stop()
+    }
+
+    @Test("Transient network and auth errors never permanently blacklist healthy videos via onUnplayableVideo")
+    @MainActor
+    func transientNetworkAndAuthErrorsDoNotBlacklistVideos() async {
+        let resolver = MockStreamResolver()
+        let reporter = MockHeartbeatReporter()
+        let controller = makeController(resolver: resolver, reporter: reporter, unplayableDelaySec: 0.02)
+        var replacedVideos: [String] = []
+        controller.onUnplayableVideo = { replacedVideos.append($0) }
+
+        await resolver.setBehavior(.fail(DomainError.networkError("HTTP 429 Rate Limited")), for: "vid_429")
+        await controller.loadSlot(videoId: "vid_429")
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        #expect(replacedVideos.isEmpty)
+        #expect(controller.playbackError != nil)
+
+        await resolver.setBehavior(.fail(DomainError.authenticationFailed("HTTP 401")), for: "vid_401")
+        await controller.loadSlot(videoId: "vid_401")
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        #expect(replacedVideos.isEmpty)
+        #expect(controller.playbackError != nil)
+
         controller.stop()
     }
 
@@ -617,6 +751,132 @@ struct TVPlaybackControllerTests {
         #expect(heartbeats.first?.isPlaying == false)
         #expect(abs((heartbeats.first?.endSec ?? 0.0) - 180.0) < 1e-6)
 
+        controller.stop()
+    }
+
+    @Test("TVPlaybackController forwards SponsorBlock segments, late updates, and undo telemetry cleanly")
+    @MainActor
+    func loadSlotForwardsSponsorSegmentsAndUndoTelemetry() async {
+        let resolver = MockStreamResolver()
+        let reporter = MockHeartbeatReporter()
+        let resolution = StreamResolution(
+            videoId: "vid_sb_tv",
+            hlsManifestURL: URL(string: "https://mock.tubeguide.invalid/sb.m3u8")!,
+            durationSec: 500,
+            cpn: "cpn_sb_00000004"
+        )
+        await resolver.setBehavior(.immediate(resolution), for: "vid_sb_tv")
+
+        let controller = makeController(resolver: resolver, reporter: reporter)
+        var telemetrySnapshots: [PlayerTelemetry] = []
+        controller.onTelemetryUpdate = { telemetrySnapshots.append($0) }
+
+        let sponsor = SponsorSegment(
+            segmentUUID: "seg-tv-1",
+            videoId: "vid_sb_tv",
+            category: .sponsor,
+            actionType: .skip,
+            startSec: 50.0,
+            endSec: 90.0
+        )
+        await controller.loadSlot(
+            videoId: "vid_sb_tv",
+            startSeconds: 0.0,
+            segments: [],
+            settings: CurationSettings()
+        )
+        controller.updateSponsorSegments([sponsor])
+        #expect(controller.activeVideoId == "vid_sb_tv")
+        #expect(!telemetrySnapshots.isEmpty)
+        controller.stop()
+    }
+
+    @Test("TVPlaybackController preserves SponsorBlock segments delivered while InnerTube stream is still resolving")
+    @MainActor
+    func segmentsDeliveredDuringStreamResolveSurviveAttach() async {
+        let resolver = MockStreamResolver()
+        let reporter = MockHeartbeatReporter()
+        await resolver.setBehavior(.suspended, for: "vid_in_flight")
+
+        let controller = makeController(resolver: resolver, reporter: reporter)
+        let loadTask = Task { @MainActor in
+            await controller.loadSlot(
+                videoId: "vid_in_flight",
+                startSeconds: 0.0,
+                segments: [],
+                settings: CurationSettings()
+            )
+        }
+
+        while await !resolver.hasSuspendedContinuation(for: "vid_in_flight") {
+            await Task.yield()
+        }
+
+        // SponsorBlock finishes while stream resolution is still suspended!
+        let sponsor = SponsorSegment(
+            segmentUUID: "seg-early-arrival",
+            videoId: "vid_in_flight",
+            category: .sponsor,
+            actionType: .skip,
+            startSec: 15.0,
+            endSec: 45.0
+        )
+        controller.updateSponsorSegments([sponsor])
+
+        // Stream resolves afterwards -> attach MUST preserve the already-delivered segments instead of wiping to []!
+        let resolved = StreamResolution(
+            videoId: "vid_in_flight",
+            hlsManifestURL: URL(string: "https://mock.tubeguide.invalid/in_flight.m3u8")!,
+            durationSec: 400,
+            cpn: "cpn_inflight_005"
+        )
+        await resolver.resumeSuspended(resolved, for: "vid_in_flight")
+        await loadTask.value
+
+        #expect(controller.activeVideoId == "vid_in_flight")
+        #expect(controller.sponsorCoordinator.currentSegments == [sponsor])
+        controller.stop()
+        await controller.waitForPendingHeartbeats()
+    }
+
+    @Test("Terminal AVPlayerItem failure cancels active stall timer and triggers unplayable recovery")
+    @MainActor
+    func terminalMediaFailureOverridesActiveStallTimer() async {
+        let resolver = MockStreamResolver()
+        let reporter = MockHeartbeatReporter()
+        let resolution = StreamResolution(
+            videoId: "vid_stall_fail",
+            hlsManifestURL: URL(string: "https://mock.tubeguide.invalid/stall_fail.m3u8")!,
+            durationSec: 300,
+            cpn: "cpn_stall_fail_01"
+        )
+        await resolver.setBehavior(.immediate(resolution), for: "vid_stall_fail")
+
+        let controller = makeController(resolver: resolver, reporter: reporter, unplayableDelaySec: 0.02)
+        var replacedVideos: [String] = []
+        controller.onUnplayableVideo = { replacedVideos.append($0) }
+
+        await controller.loadSlot(videoId: "vid_stall_fail")
+        let gen = controller.loadGeneration
+
+        // Simulate initial buffering stall scheduling the 15s stall task first
+        controller.simulateTimeControlStatusChangeForTesting(
+            .waitingToPlayAtSpecifiedRate,
+            generation: gen,
+            videoId: "vid_stall_fail"
+        )
+
+        // Terminal codec/media failure must cancel stallTask and still schedule 20ms unplayable recovery
+        let codecError = NSError(domain: AVFoundationErrorDomain, code: AVError.decodeFailed.rawValue)
+        controller.simulatePlaybackFailureForTesting(
+            message: "Codec failure",
+            underlyingError: codecError,
+            videoId: "vid_stall_fail",
+            generation: gen
+        )
+
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        #expect(replacedVideos == ["vid_stall_fail"])
         controller.stop()
     }
 }

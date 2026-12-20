@@ -51,8 +51,11 @@ public final class GuideViewModel {
 
     // MARK: - Dependencies & Internal State
 
+    @ObservationIgnored public var onActiveSponsorSegmentsUpdated: (@MainActor (String, [SponsorSegment]) -> Void)?
+
     @ObservationIgnored private let store: any DatabaseStore
     @ObservationIgnored private let scheduler: any EPGScheduling
+    @ObservationIgnored private let segmentProvider: (any SegmentProviding)?
     @ObservationIgnored private let clock: any ClockProviding
     @ObservationIgnored private let autoTuneOnLoad: Bool
     @ObservationIgnored public let freezeUntunedTimelines: Bool
@@ -60,7 +63,9 @@ public final class GuideViewModel {
     @ObservationIgnored private var pausedWatchIgnoredVideoIds: Set<String> = []
     @ObservationIgnored private var tuningGeneration: UInt64 = 0
     @ObservationIgnored private var snapshotGeneration: UInt64 = 0
+    @ObservationIgnored private var pendingSurfThemeId: String?
     @ObservationIgnored private var restartedActiveVideoId: String?
+    @ObservationIgnored private var restartedActiveDeadline: Int = 0
     @ObservationIgnored private var nonRetuningUndoActionId: UUID?
     @ObservationIgnored private var lastNonZeroPlayerVolume: Double = 0.75
     @ObservationIgnored private var latestTelemetrySnapshot: PlayerTelemetry = PlayerTelemetry()
@@ -69,16 +74,39 @@ public final class GuideViewModel {
     @ObservationIgnored private var earlyEndSkippedPlaybackRequestId: UUID?
     @ObservationIgnored private var lastPersistedProgressByVideo: [String: (sec: Int, savedAt: Int)] = [:]
     @ObservationIgnored private var activeLoadCount: Int = 0
+    @ObservationIgnored private var activeSponsorFetchTask: Task<Void, Never>?
+    @ObservationIgnored private var activeSponsorFetchVideoId: String?
+    @ObservationIgnored private var activeSponsorFetchToken: UUID?
+    @ObservationIgnored private var nextSponsorFetchTask: Task<Void, Never>?
+    @ObservationIgnored private var nextSponsorFetchVideoId: String?
+    @ObservationIgnored private var nextSponsorFetchToken: UUID?
+    @ObservationIgnored private var recordedSponsorStatKeysByRequest: (requestId: UUID, keys: Set<String>)?
+    @ObservationIgnored private var nextSponsorHydrationRevision: UInt64 = 0
+    @ObservationIgnored private var sponsorHydrationByVideo: [String: (revision: UInt64, segments: [SponsorSegment])] = [:]
+    @ObservationIgnored private var isRefreshingRollingSchedule: Bool = false
+    @ObservationIgnored private var pendingRetuneIntent: PendingRetuneIntent?
+    public private(set) var lastRollingScheduleRefreshAt: Int?
+    @ObservationIgnored private var lastLowQueueRefreshAt: Int?
+
+    private struct PendingRetuneIntent {
+        let tuningGeneration: UInt64
+        let preferredThemeId: String?
+        let preferredVideoId: String?
+        let tuneToLiveClock: Bool?
+        let excludedVideoId: String?
+    }
 
     public init(
         store: any DatabaseStore,
         scheduler: any EPGScheduling,
+        segmentProvider: (any SegmentProviding)? = nil,
         clock: any ClockProviding = SystemClock(),
         autoTuneOnLoad: Bool = true,
         freezeUntunedTimelines: Bool? = nil
     ) {
         self.store = store
         self.scheduler = scheduler
+        self.segmentProvider = segmentProvider
         self.clock = clock
         self.autoTuneOnLoad = autoTuneOnLoad
         self.freezeUntunedTimelines = freezeUntunedTimelines ?? !autoTuneOnLoad
@@ -170,17 +198,35 @@ public final class GuideViewModel {
 
     // MARK: - Guide Loading & Rebuilding
 
+    /// Reference-counted loading guard so concurrent sync/load operations never turn off the
+    /// spinner prematurely while another load/sync task is still active.
+    public func beginExternalLoading() {
+        activeLoadCount += 1
+        if !isLoading {
+            isLoading = true
+        }
+    }
+
+    public func endExternalLoading() {
+        activeLoadCount = max(0, activeLoadCount - 1)
+        if activeLoadCount == 0 && isLoading {
+            isLoading = false
+        }
+    }
+
     public func loadGuide(ensureSchedule: Bool = true) async {
-        isLoading = true
+        beginExternalLoading()
         errorMessage = nil
-        defer { isLoading = false }
+        defer { endExternalLoading() }
 
         let startTuningGeneration = tuningGeneration
 
         do {
             let now = clock.nowUnix
             if ensureSchedule {
-                try await scheduler.ensureRollingSchedule(now: now)
+                let preserving = activeSlot.map { (themeId: $0.slot.themeId, videoId: $0.video.videoId) }
+                try await scheduler.ensureRollingSchedule(now: now, preservingActiveVideo: preserving)
+                lastRollingScheduleRefreshAt = now
             }
             try await reloadGuideSnapshot(
                 now: now,
@@ -190,21 +236,26 @@ public final class GuideViewModel {
                 tuneToLiveClock: nil,
                 expectedTuningGeneration: startTuningGeneration
             )
+            if ensureSchedule && !themesNeedingQueueTopUp(at: now).isEmpty {
+                lastLowQueueRefreshAt = now
+            }
         } catch {
             errorMessage = error.localizedDescription
         }
     }
 
     public func rebuildGuide() async {
-        isLoading = true
+        beginExternalLoading()
         errorMessage = nil
-        defer { isLoading = false }
+        defer { endExternalLoading() }
 
         let startTuningGeneration = bumpTuningGeneration()
 
         do {
             let now = clock.nowUnix
             try await scheduler.rebuildSchedule(now: now)
+            lastRollingScheduleRefreshAt = now
+            lastLowQueueRefreshAt = nil
             try await reloadGuideSnapshot(
                 now: now,
                 forceRetune: autoTuneOnLoad || activeThemeId != nil,
@@ -213,8 +264,86 @@ public final class GuideViewModel {
                 tuneToLiveClock: nil,
                 expectedTuningGeneration: startTuningGeneration
             )
+            if !themesNeedingQueueTopUp(at: now).isEmpty {
+                lastLowQueueRefreshAt = now
+            }
         } catch {
             errorMessage = error.localizedDescription
+        }
+    }
+
+    /// Remaining future scheduled queue duration (in seconds) for `themeId` relative to `now`.
+    public func remainingQueueSeconds(for themeId: String, at now: Int? = nil) -> Int {
+        let refNow = now ?? clock.nowUnix
+        guard let slots = slotsByTheme[themeId], !slots.isEmpty,
+              let maxEnd = slots.map(\.slot.endTime).max() else {
+            return 0
+        }
+        return max(0, maxEnd - refNow)
+    }
+
+    /// Active theme IDs whose remaining queued schedule is at or below `thresholdSec` (default: 3 hours).
+    public func themesNeedingQueueTopUp(
+        at now: Int? = nil,
+        thresholdSec: Int = ConfigConstants.epgLowQueueThresholdSec
+    ) -> [String] {
+        let refNow = now ?? clock.nowUnix
+        return themes.compactMap { theme in
+            remainingQueueSeconds(for: theme.themeId, at: refNow) <= thresholdSec ? theme.themeId : nil
+        }
+    }
+
+    /// Returns `true` when either the 30-minute periodic guide refresh interval has elapsed OR
+    /// any active channel has <= 3 hours of queued videos left (bounded by low-queue cooldown).
+    public func shouldRefreshRollingSchedule(at now: Int? = nil) -> Bool {
+        guard !themes.isEmpty else { return false }
+        let refNow = now ?? clock.nowUnix
+        if let lastFull = lastRollingScheduleRefreshAt {
+            if refNow < lastFull || (refNow - lastFull) >= ConfigConstants.epgAutoRefreshIntervalSec {
+                return true
+            }
+        } else {
+            return true
+        }
+        if !themesNeedingQueueTopUp(at: refNow).isEmpty {
+            guard let lastLow = lastLowQueueRefreshAt else { return true }
+            return refNow < lastLow || (refNow - lastLow) >= ConfigConstants.epgLowQueueRefreshCooldownSec
+        }
+        return false
+    }
+
+    /// Auto-refreshes and repopulates the rolling 24-hour TV guide when due (every 30 minutes,
+    /// or faster when any active channel has <= 3 hours of queue remaining) without interrupting playback.
+    @discardableResult
+    public func refreshRollingScheduleIfNeeded(force: Bool = false) async -> Bool {
+        guard !themes.isEmpty, !isRefreshingRollingSchedule else { return false }
+        let now = clock.nowUnix
+        guard force || shouldRefreshRollingSchedule(at: now) else {
+            return false
+        }
+
+        isRefreshingRollingSchedule = true
+        defer { isRefreshingRollingSchedule = false }
+
+        let startTuningGeneration = tuningGeneration
+        let preserving = activeSlot.map { (themeId: $0.slot.themeId, videoId: $0.video.videoId) }
+
+        do {
+            try await scheduler.ensureRollingSchedule(now: now, preservingActiveVideo: preserving)
+            try await reloadGuideSnapshot(
+                now: now,
+                forceRetune: false,
+                preferredThemeId: nil,
+                preferredVideoId: nil,
+                tuneToLiveClock: nil,
+                expectedTuningGeneration: startTuningGeneration
+            )
+            lastRollingScheduleRefreshAt = now
+            lastLowQueueRefreshAt = themesNeedingQueueTopUp(at: now).isEmpty ? nil : now
+            return true
+        } catch {
+            errorMessage = error.localizedDescription
+            return false
         }
     }
 
@@ -512,7 +641,13 @@ public final class GuideViewModel {
         guard let current = activeSlot else { return }
         let videoId = current.video.videoId
         let elapsed: Double
-        if telemetry.videoId == videoId && telemetry.currentTimeSec.isFinite {
+        if latestTelemetrySnapshot.videoId == videoId,
+           latestTelemetrySnapshot.currentTimeSec.isFinite,
+           latestTelemetrySnapshot.currentTimeSec > 0 {
+            elapsed = latestTelemetrySnapshot.currentTimeSec
+        } else if telemetry.videoId == videoId,
+                  telemetry.currentTimeSec.isFinite,
+                  telemetry.currentTimeSec > 0 {
             elapsed = telemetry.currentTimeSec
         } else if requestedStartSeconds.isFinite && requestedStartSeconds > 0 {
             elapsed = requestedStartSeconds
@@ -520,12 +655,17 @@ public final class GuideViewModel {
             return
         }
         let duration: Double = {
+            if latestTelemetrySnapshot.videoId == videoId,
+               latestTelemetrySnapshot.durationSec.isFinite,
+               latestTelemetrySnapshot.durationSec > 0 {
+                return latestTelemetrySnapshot.durationSec
+            }
             if telemetry.videoId == videoId && telemetry.durationSec.isFinite && telemetry.durationSec > 0 {
                 return telemetry.durationSec
             }
             return Double(max(0, current.video.rawDurationSec))
         }()
-        if elapsed <= 0 || (duration > 0 && elapsed >= max(0, duration - 5)) {
+        if duration > 0 && elapsed >= max(0, duration - 5) {
             startedProgressByVideoId.removeValue(forKey: videoId)
         } else {
             startedProgressByVideoId[videoId] = elapsed
@@ -550,41 +690,145 @@ public final class GuideViewModel {
         return min(saved, maxOffset)
     }
 
+    /// Computes a guaranteed `> now` EPG `endTime` when anchoring/resuming a video at `savedElapsedSec`.
+    /// Prevents SponsorBlock-shortened `effectiveDurationSec` from yielding `endTime <= now` when
+    /// resuming near the end of a sponsored video (which would evict the active slot from the EPG).
+    private static func resumedPlayableEndTime(
+        for video: Video,
+        fallbackDurationSec: Int,
+        savedElapsedSec: Int,
+        now: Int
+    ) -> Int {
+        let clampedElapsed = max(0, savedElapsedSec)
+        let effectiveDur = max(
+            ConfigConstants.minEffectiveDurationSec,
+            video.effectiveDurationSec > 0 ? video.effectiveDurationSec : fallbackDurationSec
+        )
+        let headStart = now - clampedElapsed
+        let nominalEnd = headStart + effectiveDur
+        if clampedElapsed == 0 || nominalEnd > now {
+            return max(now + 1, nominalEnd)
+        }
+        let rawDur = video.rawDurationSec > 0 ? video.rawDurationSec : max(effectiveDur, fallbackDurationSec)
+        let remainingRaw = max(1, rawDur - clampedElapsed)
+        return now + remainingRaw
+    }
+
     private func anchorUntunedThemeToNow(
         _ themeId: String,
         at now: Int,
-        savedElapsedSec: Int = 0
+        savedElapsedSec: Int = 0,
+        anchorIndex: Int = 0,
+        expectedTuningGeneration: UInt64? = nil
     ) async -> [EnrichedEPGSlot] {
         let raw = (slotsByTheme[themeId] ?? []).sorted { $0.slot.startTime < $1.slot.startTime }
-        guard let first = raw.first else { return [] }
-        let desiredFirstStart = now - max(0, savedElapsedSec)
-        let delta = desiredFirstStart - first.slot.startTime
-        guard delta != 0 else { return raw }
+        guard !raw.isEmpty else { return [] }
+        let safeAnchorIdx = min(max(0, anchorIndex), raw.count - 1)
+        let anchorItem = raw[safeAnchorIdx]
+        let clampedElapsed = max(0, savedElapsedSec)
+        let anchorStart = now - clampedElapsed
+        let anchorEnd = Self.resumedPlayableEndTime(
+            for: anchorItem.video,
+            fallbackDurationSec: anchorItem.slot.durationSec,
+            savedElapsedSec: clampedElapsed,
+            now: now
+        )
 
-        let shiftedEnriched = raw.map { item -> EnrichedEPGSlot in
-            let shifted = EPGSlot(
-                slotId: nil,
-                themeId: item.slot.themeId,
-                videoId: item.slot.videoId,
-                startTime: item.slot.startTime + delta,
-                endTime: item.slot.endTime + delta,
-                curationScore: item.slot.curationScore
+        if safeAnchorIdx == 0,
+           anchorItem.slot.startTime == anchorStart,
+           anchorItem.slot.endTime == anchorEnd,
+           anchorItem.slot.endTime > now {
+            return raw
+        }
+
+        // Repack prefix backward strictly before `anchorStart`, anchor `safeAnchorIdx` at
+        // `[anchorStart, anchorEnd]` (guaranteed `endTime > now`), and repack suffix contiguously after.
+        var repacked = [EnrichedEPGSlot]()
+        repacked.reserveCapacity(raw.count)
+
+        if safeAnchorIdx > 0 {
+            var prefixSlots: [EnrichedEPGSlot] = []
+            prefixSlots.reserveCapacity(safeAnchorIdx)
+            var backCursor = anchorStart
+            for idx in stride(from: safeAnchorIdx - 1, through: 0, by: -1) {
+                let item = raw[idx]
+                let dur = max(
+                    ConfigConstants.minEffectiveDurationSec,
+                    item.slot.durationSec > 0 ? item.slot.durationSec : item.video.effectiveDurationSec
+                )
+                let end = backCursor
+                let start = end - dur
+                backCursor = start
+                let slot = EPGSlot(
+                    slotId: nil,
+                    themeId: item.slot.themeId,
+                    videoId: item.slot.videoId,
+                    startTime: start,
+                    endTime: end,
+                    curationScore: item.slot.curationScore
+                )
+                prefixSlots.append(
+                    EnrichedEPGSlot(slot: slot, video: item.video, channel: item.channel, segments: item.segments)
+                )
+            }
+            repacked.append(contentsOf: prefixSlots.reversed())
+        }
+
+        let anchoredSlot = EPGSlot(
+            slotId: nil,
+            themeId: anchorItem.slot.themeId,
+            videoId: anchorItem.slot.videoId,
+            startTime: anchorStart,
+            endTime: anchorEnd,
+            curationScore: anchorItem.slot.curationScore
+        )
+        repacked.append(
+            EnrichedEPGSlot(
+                slot: anchoredSlot,
+                video: anchorItem.video,
+                channel: anchorItem.channel,
+                segments: anchorItem.segments
             )
-            return EnrichedEPGSlot(
-                slot: shifted,
-                video: item.video,
-                channel: item.channel,
-                segments: item.segments
-            )
+        )
+
+        var forwardCursor = anchorEnd
+        if safeAnchorIdx + 1 < raw.count {
+            for idx in (safeAnchorIdx + 1)..<raw.count {
+                let item = raw[idx]
+                let dur = max(
+                    ConfigConstants.minEffectiveDurationSec,
+                    item.slot.durationSec > 0 ? item.slot.durationSec : item.video.effectiveDurationSec
+                )
+                let slot = EPGSlot(
+                    slotId: nil,
+                    themeId: item.slot.themeId,
+                    videoId: item.slot.videoId,
+                    startTime: forwardCursor,
+                    endTime: forwardCursor + dur,
+                    curationScore: item.slot.curationScore
+                )
+                forwardCursor += dur
+                repacked.append(
+                    EnrichedEPGSlot(slot: slot, video: item.video, channel: item.channel, segments: item.segments)
+                )
+            }
+        }
+
+        if let expectedTuningGeneration, tuningGeneration != expectedTuningGeneration {
+            return raw
         }
 
         do {
-            try await store.replaceAllSlots(
-                forTheme: themeId,
-                with: shiftedEnriched.map(\.slot)
+            try await persistThemeSlotsPreservingPast(
+                themeId: themeId,
+                activeAndFutureSlots: repacked.map(\.slot),
+                now: now
             )
-            slotsByTheme[themeId] = shiftedEnriched
-            return shiftedEnriched
+            if let expectedTuningGeneration, tuningGeneration != expectedTuningGeneration {
+                return slotsByTheme[themeId] ?? raw
+            }
+            slotsByTheme[themeId] = repacked
+            return repacked
         } catch {
             errorMessage = error.localizedDescription
             return raw
@@ -629,7 +873,7 @@ public final class GuideViewModel {
     public func persistCurrentPlaybackCheckpoint(force: Bool = false) async {
         guard let current = activeSlot, !current.video.isLiveOrUpcoming else { return }
         let videoId = current.video.videoId
-        let themeId = activeThemeId ?? current.slot.themeId
+        let themeId = current.slot.themeId
         let liveTime: Double = {
             if latestTelemetrySnapshot.videoId == videoId,
                latestTelemetrySnapshot.currentTimeSec.isFinite,
@@ -663,6 +907,9 @@ public final class GuideViewModel {
             return
         }
         lastPersistedProgressByVideo[videoId] = (sec: secInt, savedAt: now)
+        if lastPersistedProgressByVideo.count > Self.maxTrackedVideoCacheEntries {
+            pruneVideoTrackingCaches()
+        }
         startedProgressByVideoId[videoId] = liveTime
 
         let session = LastPlaybackSession(
@@ -689,8 +936,10 @@ public final class GuideViewModel {
     /// back onto that channel with that video pinned at the front and resuming at its exact position.
     @discardableResult
     public func restoreLastPlaybackSessionIfNeeded() async -> Bool {
-        guard activeSlot == nil else { return false }
+        guard settings.resumePartiallyWatchedVideos, activeSlot == nil else { return false }
+        let startTuningGeneration = tuningGeneration
         guard let session = await LastPlaybackSession.load(from: store) else { return false }
+        guard activeSlot == nil, tuningGeneration == startTuningGeneration else { return false }
         guard session.positionSec >= 5 else { return false }
         if session.durationSec > 0 && session.positionSec >= max(5, session.durationSec - 12) {
             await LastPlaybackSession.clear(in: store, now: clock.nowUnix)
@@ -709,6 +958,11 @@ public final class GuideViewModel {
             await LastPlaybackSession.clear(in: store, now: clock.nowUnix)
             return false
         }
+        let excludedInTheme = (try? await store.fetchExcludedChannelIds(forTheme: session.themeId)) ?? []
+        if excludedInTheme.contains(video.channelId) {
+            await LastPlaybackSession.clear(in: store, now: clock.nowUnix)
+            return false
+        }
         // Only skip restoring if the video was actually completed (>= 95%), NOT merely because it
         // crossed the 15% / 60s local watch-history threshold earlier during this unfinished session.
         if let history = try? await store.fetchWatchHistory(videoId: session.videoId),
@@ -716,6 +970,7 @@ public final class GuideViewModel {
             await LastPlaybackSession.clear(in: store, now: clock.nowUnix)
             return false
         }
+        guard activeSlot == nil, tuningGeneration == startTuningGeneration else { return false }
 
         let generation = bumpTuningGeneration()
         let now = clock.nowUnix
@@ -729,12 +984,18 @@ public final class GuideViewModel {
 
         let existingSlots = (slotsByTheme[session.themeId] ?? []).sorted { $0.slot.startTime < $1.slot.startTime }
         let segments = (try? await store.fetchSegments(forVideo: session.videoId)) ?? []
+        guard activeSlot == nil, tuningGeneration == generation else { return false }
 
-        // Place the unfinished video at index 0 anchored at `now - clampedResume`, with remaining
-        // channel slots packed contiguously behind it so the TV Guide reflects exact time remaining.
+        // Place the unfinished video at index 0 anchored at `now - clampedResume`, guaranteeing
+        // `headEnd > now` even on SponsorBlock-shortened videos so the EPG never evicts it.
         let remainingWithoutSelf = existingSlots.filter { $0.video.videoId != session.videoId }
         let headStart = now - Int(clampedResume)
-        let headEnd = headStart + effectiveDuration
+        let headEnd = Self.resumedPlayableEndTime(
+            for: video,
+            fallbackDurationSec: effectiveDuration,
+            savedElapsedSec: Int(clampedResume),
+            now: now
+        )
         let headSlot = EPGSlot(
             slotId: nil,
             themeId: session.themeId,
@@ -750,7 +1011,7 @@ public final class GuideViewModel {
             segments: segments
         )
 
-        var cursor = max(now, headEnd)
+        var cursor = max(now + 1, headEnd)
         var repacked: [EnrichedEPGSlot] = [headEnriched]
         repacked.reserveCapacity(remainingWithoutSelf.count + 1)
         for item in remainingWithoutSelf {
@@ -776,7 +1037,11 @@ public final class GuideViewModel {
         }
 
         do {
-            try await store.replaceAllSlots(forTheme: session.themeId, with: repacked.map(\.slot))
+            try await persistThemeSlotsPreservingPast(
+                themeId: session.themeId,
+                activeAndFutureSlots: repacked.map(\.slot),
+                now: now
+            )
         } catch {
             return false
         }
@@ -793,13 +1058,13 @@ public final class GuideViewModel {
     public func selectTheme(_ themeId: String, tuneToLiveClock: Bool? = nil) async {
         guard themes.contains(where: { $0.themeId == themeId }) else { return }
         let generation = bumpTuningGeneration()
+        pendingSurfThemeId = themeId
         let wasUntuned = (activeThemeId != themeId)
         if wasUntuned {
             await persistCurrentPlaybackCheckpoint(force: true)
             guard tuningGeneration == generation else { return }
             recordCurrentActiveProgressBeforeSwitching()
         }
-        activeThemeId = themeId
         let now = clock.nowUnix
 
         let themeSlots: [EnrichedEPGSlot]
@@ -815,7 +1080,12 @@ public final class GuideViewModel {
                 persistedResume = 0
             }
             let savedSec = Self.safeClampedSeconds(persistedResume, roundingRule: .down)
-            themeSlots = await anchorUntunedThemeToNow(themeId, at: now, savedElapsedSec: savedSec)
+            themeSlots = await anchorUntunedThemeToNow(
+                themeId,
+                at: now,
+                savedElapsedSec: savedSec,
+                expectedTuningGeneration: generation
+            )
             guard tuningGeneration == generation else { return }
         } else {
             themeSlots = slotsByTheme[themeId] ?? []
@@ -833,27 +1103,27 @@ public final class GuideViewModel {
         }
 
         if let targetSlot {
-            let startSec: Double
             let persistedResume = await resolvePersistedResumeSeconds(for: targetSlot)
             guard tuningGeneration == generation else { return }
-            if persistedResume >= 5 {
-                startSec = persistedResume
-            } else if freezeUntunedTimelines && wasUntuned {
-                startSec = computeStartSeconds(for: targetSlot, at: now, useLiveClock: useLiveClock)
-            } else {
-                startSec = computeStartSeconds(for: targetSlot, at: now, useLiveClock: useLiveClock)
-            }
+            let startSec: Double = persistedResume >= 5
+                ? persistedResume
+                : computeStartSeconds(for: targetSlot, at: now, useLiveClock: useLiveClock)
+            activeThemeId = themeId
+            pendingSurfThemeId = nil
             preferLiveEdgeOnStart = true
             activateSlot(targetSlot, in: themeSlots, startSeconds: startSec, applyAutoFullScreen: false)
         } else {
+            activeThemeId = themeId
+            pendingSurfThemeId = nil
             clearActivePlaybackState()
         }
     }
 
     public func surfChannel(delta: Int) async {
         guard !themes.isEmpty else { return }
+        let baseThemeId = pendingSurfThemeId ?? activeThemeId
         if delta == 0 {
-            if activeThemeId == nil, let first = themes.first {
+            if baseThemeId == nil, let first = themes.first {
                 await selectTheme(first.themeId)
             }
             return
@@ -861,7 +1131,7 @@ public final class GuideViewModel {
 
         let count = themes.count
         let targetIndex: Int
-        if let activeThemeId, let currentIndex = themes.firstIndex(where: { $0.themeId == activeThemeId }) {
+        if let baseThemeId, let currentIndex = themes.firstIndex(where: { $0.themeId == baseThemeId }) {
             targetIndex = ((currentIndex + delta) % count + count) % count
         } else {
             targetIndex = delta > 0 ? 0 : count - 1
@@ -893,17 +1163,23 @@ public final class GuideViewModel {
     public func selectSlot(_ slot: EnrichedEPGSlot, startFromBeginning: Bool = false) async {
         let generation = bumpTuningGeneration()
         let themeId = slot.slot.themeId
+        pendingSurfThemeId = themeId
         let wasUntuned = (activeThemeId != themeId)
         if wasUntuned || activeSlot?.video.videoId != slot.video.videoId {
+            await persistCurrentPlaybackCheckpoint(force: true)
+            guard tuningGeneration == generation else { return }
             recordCurrentActiveProgressBeforeSwitching()
         }
         let now = clock.nowUnix
-        activeThemeId = themeId
 
         let themeSlots: [EnrichedEPGSlot]
         let resolvedSlot: EnrichedEPGSlot
         if freezeUntunedTimelines && wasUntuned {
-            themeSlots = await anchorUntunedThemeToNow(themeId, at: now)
+            themeSlots = await anchorUntunedThemeToNow(
+                themeId,
+                at: now,
+                expectedTuningGeneration: generation
+            )
             guard tuningGeneration == generation else { return }
             resolvedSlot = themeSlots.first(where: { $0.video.videoId == slot.video.videoId }) ?? slot
         } else {
@@ -924,6 +1200,8 @@ public final class GuideViewModel {
         } else {
             startSec = 0
         }
+        activeThemeId = themeId
+        pendingSurfThemeId = nil
         preferLiveEdgeOnStart = !startFromBeginning
         activateSlot(resolvedSlot, in: themeSlots, startSeconds: startSec, applyAutoFullScreen: true)
     }
@@ -934,6 +1212,7 @@ public final class GuideViewModel {
     public func swapAndPlaySlot(_ clickedSlot: EnrichedEPGSlot) async {
         let generation = bumpTuningGeneration()
         let themeId = clickedSlot.slot.themeId
+        pendingSurfThemeId = themeId
         let wasUntuned = (activeThemeId != themeId)
         if wasUntuned || activeSlot?.video.videoId != clickedSlot.video.videoId {
             await persistCurrentPlaybackCheckpoint(force: true)
@@ -941,7 +1220,6 @@ public final class GuideViewModel {
             recordCurrentActiveProgressBeforeSwitching()
         }
         let now = clock.nowUnix
-        activeThemeId = themeId
 
         let themeSlots: [EnrichedEPGSlot]
         if freezeUntunedTimelines && wasUntuned {
@@ -950,11 +1228,18 @@ public final class GuideViewModel {
                 .first
             let savedSec: Int
             if let initialFirst, initialFirst.video.videoId == clickedSlot.video.videoId {
-                savedSec = Self.safeClampedSeconds(clampedSavedProgress(for: initialFirst), roundingRule: .down)
+                let resumed = await resolvePersistedResumeSeconds(for: initialFirst)
+                guard tuningGeneration == generation else { return }
+                savedSec = Self.safeClampedSeconds(resumed, roundingRule: .down)
             } else {
                 savedSec = 0
             }
-            themeSlots = await anchorUntunedThemeToNow(themeId, at: now, savedElapsedSec: savedSec)
+            themeSlots = await anchorUntunedThemeToNow(
+                themeId,
+                at: now,
+                savedElapsedSec: savedSec,
+                expectedTuningGeneration: generation
+            )
             guard tuningGeneration == generation else { return }
         } else {
             themeSlots = (slotsByTheme[themeId] ?? []).sorted { $0.slot.startTime < $1.slot.startTime }
@@ -970,6 +1255,8 @@ public final class GuideViewModel {
         // If already playing this exact video on this theme, keep playback uninterrupted.
         if activeSlot?.video.videoId == clickedSlot.video.videoId
             && activeSlot?.slot.themeId == themeId {
+            activeThemeId = themeId
+            pendingSurfThemeId = nil
             return
         }
 
@@ -1001,13 +1288,16 @@ public final class GuideViewModel {
                 let useLiveClock = settings.channelTuningMode == .syncToLiveClock
                 startSec = computeStartSeconds(for: target, at: now, useLiveClock: useLiveClock)
             }
+            activeThemeId = themeId
+            pendingSurfThemeId = nil
             preferLiveEdgeOnStart = true
             activateSlot(target, in: themeSlots, startSeconds: startSec, applyAutoFullScreen: true)
             return
         }
 
-        // Move or swap the clicked video into the active NOW position, then re-pack contiguous
-        // start/end timestamps from `now` so the EPG timeline stays gap-free and overlap-free.
+        // Move or swap the clicked video into the active NOW position, resolve any saved resume
+        // offset first, then repack prefix/anchor/suffix contiguously with zero overlaps and
+        // persist via `persistThemeSlotsPreservingPast` so SQLite and memory stay 100% in sync.
         var reordered = themeSlots
         let targetInsertIndex: Int
         if clickedIndex > currentIndex {
@@ -1020,47 +1310,101 @@ public final class GuideViewModel {
             targetInsertIndex = adjustedCurrent
         }
 
-        let preservedPrefix = Array(reordered.prefix(targetInsertIndex))
-        let repackedSuffix = Array(reordered.dropFirst(targetInsertIndex))
+        let targetBeforeRepack = reordered[min(targetInsertIndex, reordered.count - 1)]
+        let swappedResume = await resolvePersistedResumeSeconds(for: targetBeforeRepack)
+        guard tuningGeneration == generation else { return }
+        let savedElapsedInt = swappedResume >= 5
+            ? Self.safeClampedSeconds(swappedResume, roundingRule: .towardZero)
+            : 0
 
-        let deleteFrom = min(now, repackedSuffix.map(\.slot.startTime).min() ?? now)
-        var cursor = now
+        let anchorStart = now - savedElapsedInt
+        let anchorEnd = Self.resumedPlayableEndTime(
+            for: targetBeforeRepack.video,
+            fallbackDurationSec: targetBeforeRepack.slot.durationSec,
+            savedElapsedSec: savedElapsedInt,
+            now: now
+        )
 
-        var updatedPersistedSlots: [EPGSlot] = []
-        var updatedEnrichedSuffix: [EnrichedEPGSlot] = []
-        updatedPersistedSlots.reserveCapacity(repackedSuffix.count)
-        updatedEnrichedSuffix.reserveCapacity(repackedSuffix.count)
+        var fullUpdatedThemeSlots: [EnrichedEPGSlot] = []
+        fullUpdatedThemeSlots.reserveCapacity(reordered.count)
 
-        for item in repackedSuffix {
-            let duration = max(
-                ConfigConstants.minEffectiveDurationSec,
-                item.video.effectiveDurationSec > 0 ? item.video.effectiveDurationSec : item.slot.durationSec
-            )
-            let newSlot = EPGSlot(
-                slotId: nil,
-                themeId: themeId,
-                videoId: item.video.videoId,
-                startTime: cursor,
-                endTime: cursor + duration,
-                curationScore: item.slot.curationScore
-            )
-            updatedPersistedSlots.append(newSlot)
-            updatedEnrichedSuffix.append(
-                EnrichedEPGSlot(
-                    slot: newSlot,
-                    video: item.video,
-                    channel: item.channel,
-                    segments: item.segments
+        if targetInsertIndex > 0 {
+            var prefixSlots: [EnrichedEPGSlot] = []
+            prefixSlots.reserveCapacity(targetInsertIndex)
+            var backCursor = anchorStart
+            for idx in stride(from: targetInsertIndex - 1, through: 0, by: -1) {
+                let item = reordered[idx]
+                let dur = max(
+                    ConfigConstants.minEffectiveDurationSec,
+                    item.video.effectiveDurationSec > 0 ? item.video.effectiveDurationSec : item.slot.durationSec
                 )
-            )
-            cursor += duration
+                let end = min(item.slot.endTime, backCursor)
+                let start = end - dur
+                backCursor = start
+                let slot = EPGSlot(
+                    slotId: nil,
+                    themeId: themeId,
+                    videoId: item.video.videoId,
+                    startTime: start,
+                    endTime: end,
+                    curationScore: item.slot.curationScore
+                )
+                prefixSlots.append(
+                    EnrichedEPGSlot(slot: slot, video: item.video, channel: item.channel, segments: item.segments)
+                )
+            }
+            fullUpdatedThemeSlots.append(contentsOf: prefixSlots.reversed())
+        }
+
+        let anchoredSlot = EPGSlot(
+            slotId: nil,
+            themeId: themeId,
+            videoId: targetBeforeRepack.video.videoId,
+            startTime: anchorStart,
+            endTime: anchorEnd,
+            curationScore: targetBeforeRepack.slot.curationScore
+        )
+        let finalTarget = EnrichedEPGSlot(
+            slot: anchoredSlot,
+            video: targetBeforeRepack.video,
+            channel: targetBeforeRepack.channel,
+            segments: targetBeforeRepack.segments
+        )
+        fullUpdatedThemeSlots.append(finalTarget)
+
+        var cursor = anchorEnd
+        if targetInsertIndex + 1 < reordered.count {
+            for idx in (targetInsertIndex + 1)..<reordered.count {
+                let item = reordered[idx]
+                let duration = max(
+                    ConfigConstants.minEffectiveDurationSec,
+                    item.video.effectiveDurationSec > 0 ? item.video.effectiveDurationSec : item.slot.durationSec
+                )
+                let newSlot = EPGSlot(
+                    slotId: nil,
+                    themeId: themeId,
+                    videoId: item.video.videoId,
+                    startTime: cursor,
+                    endTime: cursor + duration,
+                    curationScore: item.slot.curationScore
+                )
+                fullUpdatedThemeSlots.append(
+                    EnrichedEPGSlot(
+                        slot: newSlot,
+                        video: item.video,
+                        channel: item.channel,
+                        segments: item.segments
+                    )
+                )
+                cursor += duration
+            }
         }
 
         do {
-            try await store.replaceSlots(
-                forTheme: themeId,
-                fromStartTime: deleteFrom,
-                with: updatedPersistedSlots
+            try await persistThemeSlotsPreservingPast(
+                themeId: themeId,
+                activeAndFutureSlots: fullUpdatedThemeSlots.map(\.slot),
+                now: now
             )
         } catch {
             errorMessage = error.localizedDescription
@@ -1068,36 +1412,37 @@ public final class GuideViewModel {
         }
         guard tuningGeneration == generation else { return }
 
-        let fullUpdatedThemeSlots = preservedPrefix + updatedEnrichedSuffix
         slotsByTheme[themeId] = fullUpdatedThemeSlots
-
-        let swappedTarget = fullUpdatedThemeSlots[min(targetInsertIndex, fullUpdatedThemeSlots.count - 1)]
-        let swappedResume = await resolvePersistedResumeSeconds(for: swappedTarget)
-        guard tuningGeneration == generation else { return }
-        if swappedResume >= 5 {
-            _ = await anchorUntunedThemeToNow(themeId, at: now, savedElapsedSec: Int(swappedResume))
-            guard tuningGeneration == generation else { return }
-        }
-        let finalSlots = slotsByTheme[themeId] ?? fullUpdatedThemeSlots
-        let finalTarget = finalSlots.first(where: { $0.video.videoId == swappedTarget.video.videoId }) ?? swappedTarget
+        activeThemeId = themeId
+        pendingSurfThemeId = nil
         preferLiveEdgeOnStart = true
-        activateSlot(finalTarget, in: finalSlots, startSeconds: swappedResume, applyAutoFullScreen: true)
+        activateSlot(finalTarget, in: fullUpdatedThemeSlots, startSeconds: swappedResume, applyAutoFullScreen: true)
     }
 
     public func restartCurrentVideoFromBeginning() {
         guard let current = activeSlot else { return }
-        startedProgressByVideoId.removeValue(forKey: current.video.videoId)
-        restartedActiveVideoId = current.video.videoId
+        let videoId = current.video.videoId
+        let now = clock.nowUnix
+        startedProgressByVideoId.removeValue(forKey: videoId)
+        lastPersistedProgressByVideo.removeValue(forKey: videoId)
+        if !current.video.isLiveOrUpcoming {
+            restartedActiveVideoId = videoId
+            restartedActiveDeadline = now + 4
+        } else {
+            restartedActiveVideoId = nil
+            restartedActiveDeadline = 0
+        }
         requestedStartSeconds = 0
         preferLiveEdgeOnStart = false
         playbackRequestId = UUID()
         pendingSponsorPrompt = nil
         telemetry.currentTimeSec = 0
-        let videoId = current.video.videoId
+        latestTelemetrySnapshot.currentTimeSec = 0
+        recordedSponsorStatKeysByRequest = nil
         let storeRef = store
-        let now = clock.nowUnix
         Task {
             await PlaybackResumeStore.remove(videoId: videoId, now: now, in: storeRef)
+            await LastPlaybackSession.clear(in: storeRef, now: now)
         }
     }
 
@@ -1108,7 +1453,11 @@ public final class GuideViewModel {
         let hadSlot = activeSlot
         let now = clock.nowUnix
         recordCurrentActiveProgressBeforeSwitching()
+        if let activeId = hadSlot?.video.videoId {
+            lastPersistedProgressByVideo.removeValue(forKey: activeId)
+        }
         activeThemeId = nil
+        pendingSurfThemeId = nil
         clearActivePlaybackState()
         // Explicit untune clears last-session auto-resume (while partial watch_history remains if enabled).
         let storeRef = store
@@ -1124,7 +1473,7 @@ public final class GuideViewModel {
     public func skipCurrentVideo() async {
         guard let slot = activeSlot else { return }
         let generation = bumpTuningGeneration()
-        let themeId = activeThemeId ?? slot.slot.themeId
+        let themeId = slot.slot.themeId
         let watchedSec: Int
         if telemetry.videoId == slot.video.videoId {
             watchedSec = Self.safeClampedSeconds(telemetry.currentTimeSec, roundingRule: .towardZero)
@@ -1143,13 +1492,17 @@ public final class GuideViewModel {
             )
             activeUndoAction = action
             startedProgressByVideoId.removeValue(forKey: slot.video.videoId)
+            lastPersistedProgressByVideo.removeValue(forKey: slot.video.videoId)
+            await PlaybackResumeStore.remove(videoId: slot.video.videoId, now: now, in: store)
+            await LastPlaybackSession.clear(in: store, now: now)
             try await reloadGuideSnapshot(
                 now: now,
                 forceRetune: tuningGeneration == generation,
                 preferredThemeId: tuningGeneration == generation ? themeId : nil,
                 preferredVideoId: nil,
                 tuneToLiveClock: false,
-                expectedTuningGeneration: generation
+                expectedTuningGeneration: generation,
+                excludedVideoId: slot.video.videoId
             )
         } catch {
             errorMessage = error.localizedDescription
@@ -1161,7 +1514,7 @@ public final class GuideViewModel {
     public func skipCurrentVideo(scope: VideoSkipScope) async {
         guard let slot = activeSlot else { return }
         let generation = bumpTuningGeneration()
-        let themeId = activeThemeId ?? slot.slot.themeId
+        let themeId = slot.slot.themeId
 
         errorMessage = nil
         do {
@@ -1174,13 +1527,17 @@ public final class GuideViewModel {
             )
             activeUndoAction = action
             startedProgressByVideoId.removeValue(forKey: slot.video.videoId)
+            lastPersistedProgressByVideo.removeValue(forKey: slot.video.videoId)
+            await PlaybackResumeStore.remove(videoId: slot.video.videoId, now: now, in: store)
+            await LastPlaybackSession.clear(in: store, now: now)
             try await reloadGuideSnapshot(
                 now: now,
                 forceRetune: tuningGeneration == generation,
                 preferredThemeId: tuningGeneration == generation ? themeId : nil,
                 preferredVideoId: nil,
                 tuneToLiveClock: false,
-                expectedTuningGeneration: generation
+                expectedTuningGeneration: generation,
+                excludedVideoId: slot.video.videoId
             )
         } catch {
             errorMessage = error.localizedDescription
@@ -1199,6 +1556,7 @@ public final class GuideViewModel {
             return
         }
 
+        let startTuningGeneration = tuningGeneration
         errorMessage = nil
         do {
             let now = clock.nowUnix
@@ -1211,13 +1569,14 @@ public final class GuideViewModel {
             nonRetuningUndoActionId = action.id
             activeUndoAction = action
             startedProgressByVideoId.removeValue(forKey: slot.video.videoId)
+            lastPersistedProgressByVideo.removeValue(forKey: slot.video.videoId)
             try await reloadGuideSnapshot(
                 now: now,
                 forceRetune: false,
                 preferredThemeId: nil,
                 preferredVideoId: nil,
                 tuneToLiveClock: nil,
-                expectedTuningGeneration: nil
+                expectedTuningGeneration: startTuningGeneration
             )
         } catch {
             errorMessage = error.localizedDescription
@@ -1229,7 +1588,7 @@ public final class GuideViewModel {
     public func markCurrentVideoAsWatched() async {
         guard let slot = activeSlot else { return }
         let generation = bumpTuningGeneration()
-        let themeId = activeThemeId ?? slot.slot.themeId
+        let themeId = slot.slot.themeId
         let videoId = slot.video.videoId
 
         errorMessage = nil
@@ -1257,13 +1616,17 @@ public final class GuideViewModel {
             }
             activeUndoAction = action
             startedProgressByVideoId.removeValue(forKey: videoId)
+            lastPersistedProgressByVideo.removeValue(forKey: videoId)
+            await PlaybackResumeStore.remove(videoId: videoId, now: now, in: store)
+            await LastPlaybackSession.clear(in: store, now: now)
             try await reloadGuideSnapshot(
                 now: now,
                 forceRetune: tuningGeneration == generation,
                 preferredThemeId: tuningGeneration == generation ? themeId : nil,
                 preferredVideoId: nil,
                 tuneToLiveClock: false,
-                expectedTuningGeneration: generation
+                expectedTuningGeneration: generation,
+                excludedVideoId: videoId
             )
         } catch {
             errorMessage = error.localizedDescription
@@ -1281,6 +1644,7 @@ public final class GuideViewModel {
             return
         }
 
+        let startTuningGeneration = tuningGeneration
         let videoId = slot.video.videoId
         errorMessage = nil
         do {
@@ -1305,13 +1669,15 @@ public final class GuideViewModel {
             nonRetuningUndoActionId = action.id
             activeUndoAction = action
             startedProgressByVideoId.removeValue(forKey: videoId)
+            lastPersistedProgressByVideo.removeValue(forKey: videoId)
+            await PlaybackResumeStore.remove(videoId: videoId, now: now, in: store)
             try await reloadGuideSnapshot(
                 now: now,
                 forceRetune: false,
                 preferredThemeId: nil,
                 preferredVideoId: nil,
                 tuneToLiveClock: nil,
-                expectedTuningGeneration: nil
+                expectedTuningGeneration: startTuningGeneration
             )
         } catch {
             errorMessage = error.localizedDescription
@@ -1322,9 +1688,11 @@ public final class GuideViewModel {
     public func setRecordWatchHistory(_ enabled: Bool) async {
         errorMessage = nil
         do {
-            var latest = try await store.fetchCurationSettings()
-            latest.recordWatchHistory = enabled
-            try await store.saveCurationSettings(latest, updatedAt: clock.nowUnix)
+            let latest = try await store.updateCurationSettings(now: clock.nowUnix) { settings in
+                var updated = settings
+                updated.recordWatchHistory = enabled
+                return updated
+            }
             self.settings = latest
         } catch {
             errorMessage = error.localizedDescription
@@ -1338,7 +1706,7 @@ public final class GuideViewModel {
     public func dismissCurrentVideo() async {
         guard let slot = activeSlot else { return }
         let generation = bumpTuningGeneration()
-        let themeId = activeThemeId ?? slot.slot.themeId
+        let themeId = slot.slot.themeId
 
         errorMessage = nil
         do {
@@ -1350,13 +1718,17 @@ public final class GuideViewModel {
             )
             activeUndoAction = action
             startedProgressByVideoId.removeValue(forKey: slot.video.videoId)
+            lastPersistedProgressByVideo.removeValue(forKey: slot.video.videoId)
+            await PlaybackResumeStore.remove(videoId: slot.video.videoId, now: now, in: store)
+            await LastPlaybackSession.clear(in: store, now: now)
             try await reloadGuideSnapshot(
                 now: now,
                 forceRetune: tuningGeneration == generation,
                 preferredThemeId: tuningGeneration == generation ? themeId : nil,
                 preferredVideoId: nil,
                 tuneToLiveClock: false,
-                expectedTuningGeneration: generation
+                expectedTuningGeneration: generation,
+                excludedVideoId: slot.video.videoId
             )
         } catch {
             errorMessage = error.localizedDescription
@@ -1366,7 +1738,7 @@ public final class GuideViewModel {
     public func hideCurrentCreatorFromTheme() async {
         guard let slot = activeSlot else { return }
         let generation = bumpTuningGeneration()
-        let themeId = activeThemeId ?? slot.slot.themeId
+        let themeId = slot.slot.themeId
 
         errorMessage = nil
         do {
@@ -1379,13 +1751,16 @@ public final class GuideViewModel {
             )
             activeUndoAction = action
             startedProgressByVideoId.removeValue(forKey: slot.video.videoId)
+            lastPersistedProgressByVideo.removeValue(forKey: slot.video.videoId)
+            await LastPlaybackSession.clear(in: store, now: now)
             try await reloadGuideSnapshot(
                 now: now,
                 forceRetune: tuningGeneration == generation,
                 preferredThemeId: tuningGeneration == generation ? themeId : nil,
                 preferredVideoId: nil,
                 tuneToLiveClock: false,
-                expectedTuningGeneration: generation
+                expectedTuningGeneration: generation,
+                excludedVideoId: slot.video.videoId
             )
         } catch {
             errorMessage = error.localizedDescription
@@ -1395,7 +1770,7 @@ public final class GuideViewModel {
     public func blockCurrentChannelGlobally() async {
         guard let slot = activeSlot else { return }
         let generation = bumpTuningGeneration()
-        let themeId = activeThemeId ?? slot.slot.themeId
+        let themeId = slot.slot.themeId
 
         errorMessage = nil
         do {
@@ -1408,13 +1783,16 @@ public final class GuideViewModel {
             )
             activeUndoAction = action
             startedProgressByVideoId.removeValue(forKey: slot.video.videoId)
+            lastPersistedProgressByVideo.removeValue(forKey: slot.video.videoId)
+            await LastPlaybackSession.clear(in: store, now: now)
             try await reloadGuideSnapshot(
                 now: now,
                 forceRetune: tuningGeneration == generation,
                 preferredThemeId: tuningGeneration == generation ? themeId : nil,
                 preferredVideoId: nil,
                 tuneToLiveClock: false,
-                expectedTuningGeneration: generation
+                expectedTuningGeneration: generation,
+                excludedVideoId: slot.video.videoId
             )
         } catch {
             errorMessage = error.localizedDescription
@@ -1453,7 +1831,7 @@ public final class GuideViewModel {
                     preferredThemeId: nil,
                     preferredVideoId: nil,
                     tuneToLiveClock: nil,
-                    expectedTuningGeneration: nil
+                    expectedTuningGeneration: generation
                 )
             }
         } catch {
@@ -1503,15 +1881,18 @@ public final class GuideViewModel {
 
     public func cycleAudioNormalizationMode() async {
         errorMessage = nil
+        let targetThemeId = activeThemeId
         do {
-            var latest = try await store.fetchCurationSettings()
-            let nextMode = latest.effectiveAudioMode(for: activeThemeId).nextQuickToggle
-            if let activeThemeId, latest.perThemeAudioOverrides[activeThemeId] != nil {
-                latest.perThemeAudioOverrides[activeThemeId] = nextMode
-            } else {
-                latest.audioNormalizationMode = nextMode
+            let latest = try await store.updateCurationSettings(now: clock.nowUnix) { settings in
+                var updated = settings
+                let nextMode = updated.effectiveAudioMode(for: targetThemeId).nextQuickToggle
+                if let targetThemeId, updated.perThemeAudioOverrides[targetThemeId] != nil {
+                    updated.perThemeAudioOverrides[targetThemeId] = nextMode
+                } else {
+                    updated.audioNormalizationMode = nextMode
+                }
+                return updated
             }
-            try await store.saveCurationSettings(latest, updatedAt: clock.nowUnix)
             self.settings = latest
         } catch {
             errorMessage = error.localizedDescription
@@ -1526,9 +1907,11 @@ public final class GuideViewModel {
     public func setSpeechEnhancementMode(_ mode: SpeechEnhancementMode) async {
         errorMessage = nil
         do {
-            var latest = try await store.fetchCurationSettings()
-            latest.speechEnhancementMode = mode
-            try await store.saveCurationSettings(latest, updatedAt: clock.nowUnix)
+            let latest = try await store.updateCurationSettings(now: clock.nowUnix) { settings in
+                var updated = settings
+                updated.speechEnhancementMode = mode
+                return updated
+            }
             self.settings = latest
         } catch {
             errorMessage = error.localizedDescription
@@ -1669,8 +2052,27 @@ public final class GuideViewModel {
         }
     }
 
-    public func handleTelemetry(_ telemetry: PlayerTelemetry) async {
+    /// True while a user-initiated "Restart from 0:00" for `videoId` is waiting for playback to settle near 0s.
+    public func isRestartPending(for videoId: String) -> Bool {
+        !videoId.isEmpty && restartedActiveVideoId == videoId
+    }
+
+    @discardableResult
+    public func handleTelemetry(_ telemetry: PlayerTelemetry) async -> Bool {
         let isActiveVideo = activeSlot?.video.videoId == telemetry.videoId
+        if isActiveVideo, restartedActiveVideoId == telemetry.videoId {
+            let restartTimedOut = (restartedActiveDeadline > 0 && clock.nowUnix >= restartedActiveDeadline)
+            let isLiveVideo = activeSlot?.video.isLiveOrUpcoming == true
+            if (telemetry.currentTimeSec.isFinite && telemetry.currentTimeSec <= 2.0)
+                || restartTimedOut
+                || isLiveVideo {
+                restartedActiveVideoId = nil
+                restartedActiveDeadline = 0
+            } else {
+                // Ignore stale pre-restart ticks from before `seekTo(0)` / reload settles.
+                return false
+            }
+        }
         let previous = self.latestTelemetrySnapshot
         let didScrubOrJump = previous.videoId == telemetry.videoId
             && previous.currentTimeSec.isFinite
@@ -1741,13 +2143,13 @@ public final class GuideViewModel {
         }
 
         // Only record watch history / end-screen skip when actively playing a tuned video.
-        guard telemetry.isPlaying else { return }
+        guard telemetry.isPlaying else { return false }
         let videoId = telemetry.videoId
-        guard !videoId.isEmpty else { return }
+        guard !videoId.isEmpty else { return false }
         if !autoTuneOnLoad {
-            guard activeSlot?.video.videoId == videoId else { return }
+            guard activeSlot?.video.videoId == videoId else { return false }
         }
-        guard telemetry.currentTimeSec.isFinite, telemetry.currentTimeSec > 0 else { return }
+        guard telemetry.currentTimeSec.isFinite, telemetry.currentTimeSec > 0 else { return false }
 
         // Periodic durable checkpoint (~every 10s) for the currently active video so reopening
         // after a crash/close resumes mid-video.
@@ -1755,19 +2157,27 @@ public final class GuideViewModel {
             await persistCurrentPlaybackCheckpoint(force: false)
         }
 
-        // Optional early end-screen skip: jump cleanly to the next video right before YouTube's
-        // "Recommended for you" endscreen appears, while guaranteeing the video is marked 100% watched.
+        // Optional early end-screen skip: jump cleanly to the next video during the final few
+        // hundred milliseconds before YouTube's end-screen appears, while guaranteeing the video
+        // is marked 100% watched. Requires exact live `telemetry.durationSec` (never integer
+        // `rawDurationSec`, which can differ by 1-2s and accidentally trim the end of the video).
         if settings.skipEndScreenEnabled,
            let currentActive = activeSlot,
            currentActive.video.videoId == videoId,
            !currentActive.video.isLiveOrUpcoming,
-           earlyEndSkippedPlaybackRequestId != playbackRequestId {
-            let effectiveDur = (telemetry.durationSec.isFinite && telemetry.durationSec > 0)
-                ? telemetry.durationSec
-                : Double(max(0, currentActive.video.rawDurationSec))
-            let leadSec = Double(min(30, max(1, settings.skipEndScreenLeadSeconds)))
-            if effectiveDur >= leadSec + 12.0, telemetry.currentTimeSec >= (effectiveDur - leadSec) {
-                earlyEndSkippedPlaybackRequestId = playbackRequestId
+           earlyEndSkippedPlaybackRequestId != playbackRequestId,
+           telemetry.durationSec.isFinite,
+           telemetry.durationSec > 0 {
+            let effectiveDur = telemetry.durationSec
+            let clampedLeadMs = min(
+                CurationSettings.maxSkipEndScreenLeadMs,
+                max(CurationSettings.minSkipEndScreenLeadMs, settings.skipEndScreenLeadMs)
+            )
+            let leadSec = Double(clampedLeadMs) / 1000.0
+            if effectiveDur >= leadSec + 2.0, telemetry.currentTimeSec >= (effectiveDur - leadSec) {
+                let triggeredRequestId = playbackRequestId
+                let triggeredGeneration = tuningGeneration
+                earlyEndSkippedPlaybackRequestId = triggeredRequestId
                 if settings.recordWatchHistory {
                     recordedWatchedVideoIds.insert(videoId)
                     let existing = try? await store.fetchWatchHistory(videoId: videoId)
@@ -1781,18 +2191,43 @@ public final class GuideViewModel {
                     )
                     try? await store.upsertWatchHistory(watchedEntry)
                     if pausedWatchIgnoredVideoIds.remove(videoId) != nil {
-                        let updated = await PausedWatchHistoryRegistry.remove(videoId: videoId, in: store, now: clock.nowUnix)
-                        pausedWatchIgnoredVideoIds = updated
+                        pausedWatchIgnoredVideoIds = await PausedWatchHistoryRegistry.remove(
+                            videoId: videoId,
+                            in: store,
+                            now: clock.nowUnix,
+                            preserving: pausedWatchIgnoredVideoIds
+                        )
                     }
                 } else {
-                    let updated = await PausedWatchHistoryRegistry.add(videoId: videoId, in: store, now: clock.nowUnix)
-                    pausedWatchIgnoredVideoIds = updated
+                    pausedWatchIgnoredVideoIds.insert(videoId)
+                    pausedWatchIgnoredVideoIds = await PausedWatchHistoryRegistry.add(
+                        videoId: videoId,
+                        in: store,
+                        now: clock.nowUnix,
+                        preserving: pausedWatchIgnoredVideoIds
+                    )
                 }
                 startedProgressByVideoId.removeValue(forKey: videoId)
+                lastPersistedProgressByVideo.removeValue(forKey: videoId)
                 await PlaybackResumeStore.remove(videoId: videoId, now: clock.nowUnix, in: store)
+                guard tuningGeneration == triggeredGeneration,
+                      playbackRequestId == triggeredRequestId,
+                      activeSlot?.video.videoId == videoId else {
+                    return false
+                }
                 await LastPlaybackSession.clear(in: store, now: clock.nowUnix)
-                await handleVideoEnded()
-                return
+                guard tuningGeneration == triggeredGeneration,
+                      playbackRequestId == triggeredRequestId,
+                      activeSlot?.video.videoId == videoId else {
+                    return false
+                }
+                let beforeSlotId = activeSlot?.video.videoId
+                await handleVideoEnded(
+                    expectedVideoId: videoId,
+                    expectedPlaybackRequestId: triggeredRequestId,
+                    isFromEarlyEndSkip: true
+                )
+                return activeSlot?.video.videoId != beforeSlotId || playbackRequestId != triggeredRequestId
             }
         }
 
@@ -1800,15 +2235,17 @@ public final class GuideViewModel {
         // locally AND remember their IDs so YouTube /feed/history sync won't pull them back in later.
         if !settings.recordWatchHistory {
             if pausedWatchIgnoredVideoIds.insert(videoId).inserted {
-                let updated = await PausedWatchHistoryRegistry.add(videoId: videoId, in: store, now: clock.nowUnix)
-                if !updated.isEmpty {
-                    pausedWatchIgnoredVideoIds = updated
-                }
+                pausedWatchIgnoredVideoIds = await PausedWatchHistoryRegistry.add(
+                    videoId: videoId,
+                    in: store,
+                    now: clock.nowUnix,
+                    preserving: pausedWatchIgnoredVideoIds
+                )
             }
-            return
+            return false
         }
 
-        guard !recordedWatchedVideoIds.contains(videoId) else { return }
+        guard !recordedWatchedVideoIds.contains(videoId) else { return false }
 
         let safeProgressSec = Self.safeClampedSeconds(telemetry.currentTimeSec, roundingRule: .towardZero)
         let safePercent = Self.safePercentWatched(
@@ -1823,7 +2260,7 @@ public final class GuideViewModel {
             allowReplay: false,
             source: .local
         )
-        guard candidateEntry.isConsideredWatched(settings: settings) else { return }
+        guard candidateEntry.isConsideredWatched(settings: settings) else { return false }
 
         // Insert before awaiting to prevent duplicate writes from rapid 4 Hz telemetry ticks.
         recordedWatchedVideoIds.insert(videoId)
@@ -1843,23 +2280,40 @@ public final class GuideViewModel {
             )
             try await store.upsertWatchHistory(entry)
             if pausedWatchIgnoredVideoIds.remove(videoId) != nil {
-                let updated = await PausedWatchHistoryRegistry.remove(videoId: videoId, in: store, now: clock.nowUnix)
-                pausedWatchIgnoredVideoIds = updated
+                pausedWatchIgnoredVideoIds = await PausedWatchHistoryRegistry.remove(
+                    videoId: videoId,
+                    in: store,
+                    now: clock.nowUnix,
+                    preserving: pausedWatchIgnoredVideoIds
+                )
             }
         } catch {
             recordedWatchedVideoIds.remove(videoId)
             errorMessage = error.localizedDescription
         }
+        return false
     }
 
     public func recordSponsorSkip(_ event: SponsorSkipEvent) async {
+        // Always clear matching prompt UI BEFORE dedup early-return so retried prompted skips
+        // never leave `pendingSponsorPrompt` permanently stuck on screen.
+        if pendingSponsorPrompt?.segmentUUID == event.segmentUUID {
+            pendingSponsorPrompt = nil
+        }
+
+        let dedupKey = "\(event.videoId)|\(event.segmentUUID)"
+        if let existing = recordedSponsorStatKeysByRequest, existing.requestId == playbackRequestId {
+            guard !existing.keys.contains(dedupKey) else { return }
+            var updated = existing.keys
+            updated.insert(dedupKey)
+            recordedSponsorStatKeysByRequest = (playbackRequestId, updated)
+        } else {
+            recordedSponsorStatKeysByRequest = (playbackRequestId, [dedupKey])
+        }
+
         recentSkipEvents.insert(event, at: 0)
         if recentSkipEvents.count > Self.maxRecentSkipEvents {
             recentSkipEvents.removeLast(recentSkipEvents.count - Self.maxRecentSkipEvents)
-        }
-
-        if pendingSponsorPrompt?.segmentUUID == event.segmentUUID {
-            pendingSponsorPrompt = nil
         }
 
         errorMessage = nil
@@ -1878,16 +2332,262 @@ public final class GuideViewModel {
         }
     }
 
-    public func handleVideoEnded() async {
+    /// Updates `settings` in place and immediately triggers an on-demand SponsorBlock lookup
+    /// for the currently playing video (and up-next slot) if SponsorBlock is enabled.
+    public func applyUpdatedSettings(_ newSettings: CurationSettings) {
+        if self.settings != newSettings {
+            self.settings = newSettings
+        }
+        if newSettings.sponsorBlockEnabled {
+            ensureSponsorSegmentsForActivePlayback()
+        }
+    }
+
+    /// Immediately updates SponsorBlock segments (and optional effective duration) in place for
+    /// `activeSlot`, `nextSlot`, and `slotsByTheme` without triggering a full guide reload.
+    public func applySponsorSegments(
+        _ segments: [SponsorSegment],
+        forVideoId videoId: String,
+        effectiveDurationSec: Int? = nil
+    ) {
+        guard !videoId.isEmpty else { return }
+        let sorted = Self.sortedSponsorSegments(segments)
+        nextSponsorHydrationRevision &+= 1
+        sponsorHydrationByVideo[videoId] = (revision: nextSponsorHydrationRevision, segments: sorted)
+        if sponsorHydrationByVideo.count > Self.maxTrackedVideoCacheEntries {
+            pruneVideoTrackingCaches()
+        }
+
+        var activeChanged = false
+        if let current = activeSlot, current.video.videoId == videoId {
+            var updatedVideo = current.video
+            if let effectiveDurationSec {
+                updatedVideo.effectiveDurationSec = effectiveDurationSec
+            }
+            if current.segments != sorted || current.video.effectiveDurationSec != updatedVideo.effectiveDurationSec {
+                activeSlot = EnrichedEPGSlot(
+                    slot: current.slot,
+                    video: updatedVideo,
+                    channel: current.channel,
+                    segments: sorted
+                )
+                activeChanged = true
+            }
+        }
+
+        if let upcoming = nextSlot, upcoming.video.videoId == videoId {
+            var updatedVideo = upcoming.video
+            if let effectiveDurationSec {
+                updatedVideo.effectiveDurationSec = effectiveDurationSec
+            }
+            if upcoming.segments != sorted || upcoming.video.effectiveDurationSec != updatedVideo.effectiveDurationSec {
+                nextSlot = EnrichedEPGSlot(
+                    slot: upcoming.slot,
+                    video: updatedVideo,
+                    channel: upcoming.channel,
+                    segments: sorted
+                )
+            }
+        }
+
+        for (themeId, slots) in slotsByTheme {
+            guard slots.contains(where: { $0.video.videoId == videoId }) else { continue }
+            var mutated = false
+            let updatedSlots = slots.map { entry -> EnrichedEPGSlot in
+                guard entry.video.videoId == videoId else { return entry }
+                var updatedVideo = entry.video
+                if let effectiveDurationSec {
+                    updatedVideo.effectiveDurationSec = effectiveDurationSec
+                }
+                if entry.segments == sorted && entry.video.effectiveDurationSec == updatedVideo.effectiveDurationSec {
+                    return entry
+                }
+                mutated = true
+                return EnrichedEPGSlot(
+                    slot: entry.slot,
+                    video: updatedVideo,
+                    channel: entry.channel,
+                    segments: sorted
+                )
+            }
+            if mutated {
+                slotsByTheme[themeId] = updatedSlots
+            }
+        }
+
+        if activeChanged {
+            onActiveSponsorSegmentsUpdated?(videoId, sorted)
+        }
+    }
+
+    /// Triggers an immediate, high-priority, cancellable on-demand SponsorBlock lookup for the
+    /// currently playing video (`activeSlot`) and prefetches `nextSlot` in parallel.
+    public func ensureSponsorSegmentsForActivePlayback(force: Bool = false) {
+        guard settings.sponsorBlockEnabled, let segmentProvider else { return }
+
+        if let currentActive = activeSlot {
+            let activeVideo = currentActive.video
+            if force || activeSponsorFetchVideoId != activeVideo.videoId || activeSponsorFetchTask == nil {
+                activeSponsorFetchTask?.cancel()
+                let token = UUID()
+                activeSponsorFetchVideoId = activeVideo.videoId
+                activeSponsorFetchToken = token
+                activeSponsorFetchTask = Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    defer {
+                        if self.activeSponsorFetchToken == token {
+                            self.activeSponsorFetchTask = nil
+                            self.activeSponsorFetchVideoId = nil
+                            self.activeSponsorFetchToken = nil
+                        }
+                    }
+                    await self.hydrateSponsorSegmentsIfNeeded(
+                        for: activeVideo,
+                        provider: segmentProvider,
+                        force: force
+                    )
+                }
+            }
+        }
+
+        if let upcoming = nextSlot, upcoming.video.videoId != activeSlot?.video.videoId {
+            let nextVideo = upcoming.video
+            if force || nextSponsorFetchVideoId != nextVideo.videoId || nextSponsorFetchTask == nil {
+                nextSponsorFetchTask?.cancel()
+                let token = UUID()
+                nextSponsorFetchVideoId = nextVideo.videoId
+                nextSponsorFetchToken = token
+                nextSponsorFetchTask = Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    defer {
+                        if self.nextSponsorFetchToken == token {
+                            self.nextSponsorFetchTask = nil
+                            self.nextSponsorFetchVideoId = nil
+                            self.nextSponsorFetchToken = nil
+                        }
+                    }
+                    await self.hydrateSponsorSegmentsIfNeeded(
+                        for: nextVideo,
+                        provider: segmentProvider,
+                        force: force
+                    )
+                }
+            }
+        } else {
+            nextSponsorFetchTask?.cancel()
+            nextSponsorFetchTask = nil
+            nextSponsorFetchVideoId = nil
+            nextSponsorFetchToken = nil
+        }
+    }
+
+    /// Awaits any in-flight on-demand SponsorBlock fetches for active/next playback (used in tests).
+    public func waitForPendingSponsorFetches() async {
+        await activeSponsorFetchTask?.value
+        await nextSponsorFetchTask?.value
+    }
+
+    private func hydrateSponsorSegmentsIfNeeded(
+        for video: Video,
+        provider: any SegmentProviding,
+        force: Bool
+    ) async {
+        guard !Task.isCancelled else { return }
+        let cachedSegments = (try? await store.fetchSegments(forVideo: video.videoId)) ?? []
+        let metadata = try? await store.fetchSponsorFetchMetadata(forVideo: video.videoId)
+        guard !Task.isCancelled else { return }
+
+        let now = clock.nowUnix
+        if !force && !SponsorBlockCachePolicy.shouldFetch(
+            videoPublishedAt: video.publishedAt,
+            cachedSegments: cachedSegments,
+            metadata: metadata,
+            now: now
+        ) {
+            if !cachedSegments.isEmpty {
+                applySponsorSegments(cachedSegments, forVideoId: video.videoId)
+            }
+            return
+        }
+
+        // Apply non-empty cached segments immediately before awaiting a network TTL refresh
+        // so active playback never waits up to ~15s with empty segments while refreshing.
+        if !cachedSegments.isEmpty {
+            applySponsorSegments(cachedSegments, forVideoId: video.videoId)
+        }
+
+        do {
+            let fetched = try await provider.fetchSegments(
+                videoId: video.videoId,
+                categories: SponsorCategory.allCases
+            )
+            guard !Task.isCancelled else { return }
+            let fetchedNow = clock.nowUnix
+            try? await store.replaceSegments(
+                forVideo: video.videoId,
+                segments: fetched,
+                fetchedAt: fetchedNow,
+                queriedAllCategories: true
+            )
+            let effective = provider.effectiveDuration(
+                rawDurationSec: video.rawDurationSec,
+                segments: fetched,
+                autoSkipCategories: settings.autoSkipCategories
+            )
+            if effective != video.effectiveDurationSec {
+                try? await store.updateEffectiveDuration(
+                    videoId: video.videoId,
+                    effectiveDurationSec: effective
+                )
+            }
+            guard !Task.isCancelled else { return }
+            applySponsorSegments(fetched, forVideoId: video.videoId, effectiveDurationSec: effective)
+        } catch {
+            // Non-blocking SponsorBlock lookup never interrupts playback; cached segments remain active.
+            if !cachedSegments.isEmpty && !Task.isCancelled {
+                applySponsorSegments(cachedSegments, forVideoId: video.videoId)
+            }
+        }
+    }
+
+    private static func sortedSponsorSegments(_ segments: [SponsorSegment]) -> [SponsorSegment] {
+        segments.sorted { lhs, rhs in
+            if lhs.startSec != rhs.startSec { return lhs.startSec < rhs.startSec }
+            if lhs.endSec != rhs.endSec { return lhs.endSec > rhs.endSec }
+            return lhs.segmentUUID < rhs.segmentUUID
+        }
+    }
+
+    public func handleVideoEnded(
+        expectedVideoId: String? = nil,
+        expectedPlaybackRequestId: UUID? = nil,
+        isFromEarlyEndSkip: Bool = false
+    ) async {
         guard settings.continuousPlay else { return }
-        guard let themeId = activeThemeId ?? activeSlot?.slot.themeId else { return }
+        if !isFromEarlyEndSkip, earlyEndSkippedPlaybackRequestId == playbackRequestId {
+            return
+        }
+        if let expectedVideoId,
+           let currentVideoId = activeSlot?.video.videoId,
+           currentVideoId != expectedVideoId {
+            return
+        }
+        if let expectedPlaybackRequestId,
+           playbackRequestId != expectedPlaybackRequestId {
+            return
+        }
+        guard let themeId = activeSlot?.slot.themeId ?? activeThemeId else { return }
+        let endedVideoId = activeSlot?.video.videoId
         let generation = bumpTuningGeneration()
 
-        if let endedVideoId = activeSlot?.video.videoId {
+        if let endedVideoId {
             startedProgressByVideoId.removeValue(forKey: endedVideoId)
+            lastPersistedProgressByVideo.removeValue(forKey: endedVideoId)
             await PlaybackResumeStore.remove(videoId: endedVideoId, now: clock.nowUnix, in: store)
+            guard tuningGeneration == generation else { return }
         }
         await LastPlaybackSession.clear(in: store, now: clock.nowUnix)
+        guard tuningGeneration == generation else { return }
 
         let themeSlots = slotsByTheme[themeId] ?? []
         let targetNext: EnrichedEPGSlot? = {
@@ -1910,19 +2610,33 @@ public final class GuideViewModel {
                 $0.video.videoId == targetNext.video.videoId && $0.slot.startTime == targetNext.slot.startTime
             }) ?? themeSlots.firstIndex(where: { $0.video.videoId == targetNext.video.videoId }) {
                 let remainingSlice = Array(themeSlots[nextIdx...])
+                var finishedSlots = themeSlots[..<nextIdx].map(\.slot)
+                if let endedSlot = activeSlot?.slot,
+                   endedSlot.themeId == themeId,
+                   !finishedSlots.contains(where: { $0.videoId == endedSlot.videoId }) {
+                    finishedSlots.append(endedSlot)
+                }
                 var cursor = now - nextResumeInt
                 advancedSlots = remainingSlice.enumerated().map { idx, item in
                     let dur = max(
                         ConfigConstants.minEffectiveDurationSec,
                         item.slot.durationSec > 0 ? item.slot.durationSec : item.video.effectiveDurationSec
                     )
-                    let start = (idx == 0) ? cursor : max(now, cursor)
+                    let start = (idx == 0) ? cursor : max(now + 1, cursor)
+                    let end = (idx == 0)
+                        ? Self.resumedPlayableEndTime(
+                            for: item.video,
+                            fallbackDurationSec: dur,
+                            savedElapsedSec: nextResumeInt,
+                            now: now
+                        )
+                        : (start + dur)
                     let repacked = EPGSlot(
                         slotId: nil,
                         themeId: themeId,
                         videoId: item.video.videoId,
                         startTime: start,
-                        endTime: start + dur,
+                        endTime: end,
                         curationScore: item.slot.curationScore
                     )
                     cursor = repacked.endTime
@@ -1934,26 +2648,49 @@ public final class GuideViewModel {
                     )
                 }
                 do {
-                    try await store.replaceAllSlots(forTheme: themeId, with: advancedSlots.map(\.slot))
+                    try await persistThemeSlotsPreservingPast(
+                        themeId: themeId,
+                        activeAndFutureSlots: advancedSlots.map(\.slot),
+                        extraFinishedSlots: finishedSlots,
+                        now: now
+                    )
                 } catch {
                     errorMessage = error.localizedDescription
                 }
                 guard tuningGeneration == generation else { return }
                 slotsByTheme[themeId] = advancedSlots
                 if let firstAdvanced = advancedSlots.first {
+                    activeThemeId = themeId
                     activateSlot(firstAdvanced, in: advancedSlots, startSeconds: nextResume, applyAutoFullScreen: false)
+                    if nextSlot == nil || shouldRefreshRollingSchedule(at: now) {
+                        await refreshRollingScheduleIfNeeded(force: nextSlot == nil)
+                    }
                     return
                 }
             }
 
+            activeThemeId = themeId
             activateSlot(targetNext, in: themeSlots, startSeconds: nextResume, applyAutoFullScreen: false)
+            if nextSlot == nil || shouldRefreshRollingSchedule(at: now) {
+                await refreshRollingScheduleIfNeeded(force: nextSlot == nil)
+            }
             return
         }
 
-        // Horizon exhausted in current snapshot: ensure schedule and look for next slot.
+        // Horizon exhausted in current snapshot: clip ended slot into past, ensure schedule, and advance.
         do {
             let now = clock.nowUnix
-            try await scheduler.ensureRollingSchedule(now: now)
+            if let endedSlot = activeSlot?.slot, endedSlot.themeId == themeId {
+                try? await persistThemeSlotsPreservingPast(
+                    themeId: themeId,
+                    activeAndFutureSlots: [],
+                    extraFinishedSlots: [endedSlot],
+                    now: now
+                )
+            }
+            guard tuningGeneration == generation else { return }
+            try await scheduler.ensureRollingSchedule(now: now, preservingActiveVideo: nil)
+            lastRollingScheduleRefreshAt = now
             guard tuningGeneration == generation else { return }
             try await reloadGuideSnapshot(
                 now: now,
@@ -1961,8 +2698,10 @@ public final class GuideViewModel {
                 preferredThemeId: themeId,
                 preferredVideoId: nil,
                 tuneToLiveClock: false,
-                expectedTuningGeneration: generation
+                expectedTuningGeneration: generation,
+                excludedVideoId: endedVideoId
             )
+            lastLowQueueRefreshAt = themesNeedingQueueTopUp(at: now).isEmpty ? nil : now
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -1970,9 +2709,9 @@ public final class GuideViewModel {
 
     public func handleUnplayableVideo(videoId: String) async {
         // Ignore stale unplayable callbacks for videos that are no longer actively tuned.
-        guard activeSlot?.video.videoId == videoId else { return }
-        guard let themeId = activeThemeId ?? activeSlot?.slot.themeId else { return }
-        let generation = tuningGeneration
+        guard let currentSlot = activeSlot, currentSlot.video.videoId == videoId else { return }
+        let themeId = currentSlot.slot.themeId
+        let generation = bumpTuningGeneration()
 
         errorMessage = nil
         do {
@@ -1983,6 +2722,9 @@ public final class GuideViewModel {
                 now: now
             )
             startedProgressByVideoId.removeValue(forKey: videoId)
+            lastPersistedProgressByVideo.removeValue(forKey: videoId)
+            await PlaybackResumeStore.remove(videoId: videoId, now: now, in: store)
+            await LastPlaybackSession.clear(in: store, now: now)
             guard tuningGeneration == generation else { return }
             try await reloadGuideSnapshot(
                 now: now,
@@ -1990,7 +2732,8 @@ public final class GuideViewModel {
                 preferredThemeId: themeId,
                 preferredVideoId: replacement?.videoId,
                 tuneToLiveClock: false,
-                expectedTuningGeneration: generation
+                expectedTuningGeneration: generation,
+                excludedVideoId: videoId
             )
         } catch {
             errorMessage = error.localizedDescription
@@ -2048,16 +2791,123 @@ public final class GuideViewModel {
 
     // MARK: - Internal Helpers
 
+    /// Persists `activeAndFutureSlots` for `themeId` while retaining recent past slots (including
+    /// any just-finished slots clipped to `endTime <= min(now, firstNewStart)`) in SQLite so
+    /// creator-variety cooldowns always remember the just-played creator when the next video is
+    /// immediately blocked, hidden, or dismissed.
+    private func persistThemeSlotsPreservingPast(
+        themeId: String,
+        activeAndFutureSlots: [EPGSlot],
+        extraFinishedSlots: [EPGSlot] = [],
+        now: Int
+    ) async throws {
+        let retentionHorizon = max(
+            ConfigConstants.epgPastHorizonSec,
+            ConfigConstants.scheduleDedupHours * 3600
+        )
+        let pastCutoff = now - retentionHorizon
+        let firstNewStart = activeAndFutureSlots.map(\.startTime).min() ?? now
+        let maxPastEnd = min(now, firstNewStart)
+
+        // Propagate SQLite read failures rather than swallowing them and wiping history via replaceAllSlots.
+        let existingDBSlots = try await store.fetchSlots(
+            forTheme: themeId,
+            from: pastCutoff,
+            to: Int.max
+        )
+
+        var rawPast: [EPGSlot] = []
+        let futureVideoIds = Set(activeAndFutureSlots.map(\.videoId))
+        let finishedVideoIds = Set(extraFinishedSlots.map(\.videoId))
+
+        for slot in existingDBSlots where slot.endTime > pastCutoff && slot.endTime <= now {
+            if futureVideoIds.contains(slot.videoId) || finishedVideoIds.contains(slot.videoId) {
+                continue
+            }
+            rawPast.append(slot)
+        }
+
+        for slot in extraFinishedSlots where !futureVideoIds.contains(slot.videoId) {
+            rawPast.append(slot)
+        }
+
+        // Deduplicate by videoId keeping the newest startTime, then pack strictly before `maxPastEnd`
+        // with unique `startTime` values so `UNIQUE(theme_id, start_time)` never collides.
+        var dedupByVideo: [String: EPGSlot] = [:]
+        for slot in rawPast {
+            if let existing = dedupByVideo[slot.videoId], existing.startTime >= slot.startTime {
+                continue
+            }
+            dedupByVideo[slot.videoId] = slot
+        }
+
+        let orderedDescending = dedupByVideo.values.sorted { lhs, rhs in
+            if lhs.endTime != rhs.endTime { return lhs.endTime > rhs.endTime }
+            if lhs.startTime != rhs.startTime { return lhs.startTime > rhs.startTime }
+            return lhs.videoId > rhs.videoId
+        }
+
+        var usedStartTimes = Set(activeAndFutureSlots.map(\.startTime))
+        var upperBoundEnd = maxPastEnd
+        var retainedPast: [EPGSlot] = []
+        retainedPast.reserveCapacity(orderedDescending.count)
+
+        for slot in orderedDescending {
+            let clippedEnd = min(slot.endTime, upperBoundEnd)
+            let originalDur = max(1, slot.endTime - slot.startTime)
+            var clippedStart = min(slot.startTime, clippedEnd - 1)
+            if clippedEnd - clippedStart > originalDur {
+                clippedStart = clippedEnd - originalDur
+            }
+            while usedStartTimes.contains(clippedStart) {
+                clippedStart -= 1
+            }
+            let finalEnd = max(clippedStart + 1, clippedEnd)
+            usedStartTimes.insert(clippedStart)
+            upperBoundEnd = clippedStart
+            retainedPast.append(
+                EPGSlot(
+                    slotId: nil,
+                    themeId: themeId,
+                    videoId: slot.videoId,
+                    startTime: clippedStart,
+                    endTime: finalEnd,
+                    curationScore: slot.curationScore
+                )
+            )
+        }
+
+        retainedPast.reverse()
+
+        try await store.replaceAllSlots(
+            forTheme: themeId,
+            with: retainedPast + activeAndFutureSlots
+        )
+    }
+
     private func reloadGuideSnapshot(
         now: Int,
         forceRetune: Bool,
         preferredThemeId: String?,
         preferredVideoId: String?,
         tuneToLiveClock: Bool?,
-        expectedTuningGeneration: UInt64? = nil
+        expectedTuningGeneration: UInt64? = nil,
+        excludedVideoId: String? = nil
     ) async throws {
+        if forceRetune {
+            let intentGen = expectedTuningGeneration ?? tuningGeneration
+            pendingRetuneIntent = PendingRetuneIntent(
+                tuningGeneration: intentGen,
+                preferredThemeId: preferredThemeId,
+                preferredVideoId: preferredVideoId,
+                tuneToLiveClock: tuneToLiveClock,
+                excludedVideoId: excludedVideoId
+            )
+        }
+
         snapshotGeneration &+= 1
         let mySnapshotGen = snapshotGeneration
+        let preReadHydrationRevision = nextSponsorHydrationRevision
 
         let loadedSettings = try await store.fetchCurationSettings()
         let loadedPausedIgnoredIds = await PausedWatchHistoryRegistry.loadSet(from: store)
@@ -2104,7 +2954,13 @@ public final class GuideViewModel {
             else {
                 continue
             }
-            let segments = segmentsByVideoId[slot.videoId] ?? []
+            let segments: [SponsorSegment]
+            if let hydrated = sponsorHydrationByVideo[slot.videoId],
+               hydrated.revision > preReadHydrationRevision {
+                segments = hydrated.segments
+            } else {
+                segments = segmentsByVideoId[slot.videoId] ?? []
+            }
             let enriched = EnrichedEPGSlot(
                 slot: slot,
                 video: video,
@@ -2124,13 +2980,43 @@ public final class GuideViewModel {
         }
 
         if self.settings != loadedSettings { self.settings = loadedSettings }
-        self.pausedWatchIgnoredVideoIds.formUnion(loadedPausedIgnoredIds)
+        // Replace paused-ignored IDs from durable registry (preserving current active video if paused)
+        // so pruned or WatchHistoryView-cleared entries never stay pinned in memory forever.
+        var refreshedPausedIds = loadedPausedIgnoredIds
+        if !loadedSettings.recordWatchHistory,
+           let activeVid = activeSlot?.video.videoId,
+           self.pausedWatchIgnoredVideoIds.contains(activeVid) {
+            refreshedPausedIds.insert(activeVid)
+        }
+        self.pausedWatchIgnoredVideoIds = refreshedPausedIds
         if self.themes != activeThemes { self.themes = activeThemes }
         self.slotsByTheme = grouped
         if self.totalTimeSavedSec != timeSaved { self.totalTimeSavedSec = timeSaved }
         pruneVideoTrackingCaches()
 
-        let tuningChangedDuringAwait = expectedTuningGeneration.map { $0 != tuningGeneration } ?? false
+        // Carry forward any forced-retune intent from a snapshot superseded during await if its
+        // tuning generation is still current (prevents passive refreshes from cancelling skip/block retunes).
+        var resolvedForceRetune = forceRetune
+        var resolvedPreferredThemeId = preferredThemeId
+        var resolvedPreferredVideoId = preferredVideoId
+        var resolvedTuneToLiveClock = tuneToLiveClock
+        var resolvedExcludedVideoId = excludedVideoId
+        let tuningChangedDuringAwait: Bool
+
+        if let pending = pendingRetuneIntent, pending.tuningGeneration == tuningGeneration {
+            resolvedForceRetune = true
+            resolvedPreferredThemeId = pending.preferredThemeId
+            resolvedPreferredVideoId = pending.preferredVideoId
+            resolvedTuneToLiveClock = pending.tuneToLiveClock
+            resolvedExcludedVideoId = pending.excludedVideoId
+            pendingRetuneIntent = nil
+            tuningChangedDuringAwait = false
+        } else {
+            if let pending = pendingRetuneIntent, pending.tuningGeneration != tuningGeneration {
+                pendingRetuneIntent = nil
+            }
+            tuningChangedDuringAwait = expectedTuningGeneration.map { $0 != tuningGeneration } ?? false
+        }
 
         // Reconcile activeThemeId: never revert a newer user tune/untune performed mid-await.
         let resolvedThemeId: String?
@@ -2140,8 +3026,8 @@ public final class GuideViewModel {
             } else {
                 resolvedThemeId = nil
             }
-        } else if let preferredThemeId, activeThemeIds.contains(preferredThemeId) {
-            resolvedThemeId = preferredThemeId
+        } else if let resolvedPreferredThemeId, activeThemeIds.contains(resolvedPreferredThemeId) {
+            resolvedThemeId = resolvedPreferredThemeId
         } else if let currentThemeId = activeThemeId, activeThemeIds.contains(currentThemeId) {
             resolvedThemeId = currentThemeId
         } else if autoTuneOnLoad {
@@ -2157,11 +3043,12 @@ public final class GuideViewModel {
         }
 
         let themeSlots = grouped[resolvedThemeId] ?? []
-        let effectiveForceRetune = forceRetune && !tuningChangedDuringAwait
+        let effectiveForceRetune = resolvedForceRetune && !tuningChangedDuringAwait
 
         // If not forcing a retune and the currently active slot still belongs to this theme,
         // refresh its enriched metadata in place without disrupting playback (even if `startTime`
         // shifted or the user paused past `endTime`, as long as it wasn't dismissed/unavailable/blocked).
+        var activeSlotInvalidated = false
         if !effectiveForceRetune,
            let currentSlot = activeSlot,
            currentSlot.slot.themeId == resolvedThemeId {
@@ -2172,16 +3059,26 @@ public final class GuideViewModel {
             }) {
                 self.activeSlot = refreshed
                 self.nextSlot = findNextSlot(after: refreshed, in: themeSlots)
+                if refreshed.segments != currentSlot.segments {
+                    onActiveSponsorSegmentsUpdated?(refreshed.video.videoId, refreshed.segments)
+                }
+                ensureSponsorSegmentsForActivePlayback()
                 return
             }
 
+            let preAwaitTuningGen = tuningGeneration
             let freshVideo: Video?
             if let cached = videosById[currentSlot.video.videoId] {
                 freshVideo = cached
             } else {
                 freshVideo = try? await store.fetchVideo(id: currentSlot.video.videoId)
             }
-            guard snapshotGeneration == mySnapshotGen else { return }
+            guard snapshotGeneration == mySnapshotGen,
+                  tuningGeneration == preAwaitTuningGen,
+                  activeSlot?.video.videoId == currentSlot.video.videoId
+            else {
+                return
+            }
             let freshChannel = freshVideo.flatMap { channelsById[$0.channelId] } ?? currentSlot.channel
             let isHiddenInTheme = excludedChannelIdsByTheme[resolvedThemeId]?.contains(freshChannel.channelId) ?? false
             if let freshVideo,
@@ -2189,7 +3086,21 @@ public final class GuideViewModel {
                !freshVideo.isUnavailable,
                !freshChannel.isBlocked,
                !isHiddenInTheme {
-                let freshSegments = segmentsByVideoId[freshVideo.videoId] ?? currentSlot.segments
+                let freshSegments: [SponsorSegment]
+                if let hydrated = sponsorHydrationByVideo[freshVideo.videoId],
+                   hydrated.revision > preReadHydrationRevision {
+                    freshSegments = hydrated.segments
+                } else if let mapped = segmentsByVideoId[freshVideo.videoId] {
+                    freshSegments = mapped
+                } else {
+                    freshSegments = (try? await store.fetchSegments(forVideo: freshVideo.videoId)) ?? currentSlot.segments
+                    guard snapshotGeneration == mySnapshotGen,
+                          tuningGeneration == preAwaitTuningGen,
+                          activeSlot?.video.videoId == currentSlot.video.videoId
+                    else {
+                        return
+                    }
+                }
                 let preserved = EnrichedEPGSlot(
                     slot: currentSlot.slot,
                     video: freshVideo,
@@ -2198,24 +3109,40 @@ public final class GuideViewModel {
                 )
                 self.activeSlot = preserved
                 self.nextSlot = findNextSlot(after: preserved, in: themeSlots) ?? themeSlots.first
+                if freshSegments != currentSlot.segments {
+                    onActiveSponsorSegmentsUpdated?(freshVideo.videoId, freshSegments)
+                }
+                ensureSponsorSegmentsForActivePlayback()
                 return
+            } else {
+                // Active video was dismissed, unavailable, blocked, or excluded from this theme:
+                // NEVER leave it playing even if `tuningChangedDuringAwait` is true!
+                activeSlotInvalidated = true
             }
         }
 
-        if tuningChangedDuringAwait {
+        if tuningChangedDuringAwait && !activeSlotInvalidated {
             // User already switched channels while this background refresh was in flight;
             // do not interrupt or retune their current player session.
             return
         }
 
-        let useLiveClock = tuneToLiveClock ?? (loadedSettings.channelTuningMode == .syncToLiveClock)
+        let candidateSlots: [EnrichedEPGSlot]
+        if let resolvedExcludedVideoId {
+            let filtered = themeSlots.filter { $0.video.videoId != resolvedExcludedVideoId }
+            candidateSlots = filtered.isEmpty ? themeSlots : filtered
+        } else {
+            candidateSlots = themeSlots
+        }
+
+        let useLiveClock = resolvedTuneToLiveClock ?? (loadedSettings.channelTuningMode == .syncToLiveClock)
         let targetSlot: EnrichedEPGSlot?
-        if let preferredVideoId,
-           let preferredMatch = themeSlots.first(where: { $0.video.videoId == preferredVideoId && $0.slot.isAiring(at: now) })
-            ?? themeSlots.first(where: { $0.video.videoId == preferredVideoId }) {
+        if let resolvedPreferredVideoId,
+           let preferredMatch = candidateSlots.first(where: { $0.video.videoId == resolvedPreferredVideoId && $0.slot.isAiring(at: now) })
+            ?? candidateSlots.first(where: { $0.video.videoId == resolvedPreferredVideoId }) {
             targetSlot = preferredMatch
         } else {
-            targetSlot = resolveLiveOrUpcomingSlot(in: themeSlots, at: now)
+            targetSlot = resolveLiveOrUpcomingSlot(in: candidateSlots, at: now)
         }
 
         if let targetSlot {
@@ -2228,10 +3155,40 @@ public final class GuideViewModel {
 
     private func bumpTuningGeneration() -> UInt64 {
         tuningGeneration &+= 1
+        pendingRetuneIntent = nil
         return tuningGeneration
     }
 
+    /// Clears all in-memory guide, theme, slot, undo, and playback state on sign-out so a
+    /// subsequent account sign-in never flashes or reuses the previous user's guide state.
+    public func resetForSignOut() {
+        _ = bumpTuningGeneration()
+        snapshotGeneration &+= 1
+        pendingSurfThemeId = nil
+        themes = []
+        slotsByTheme = [:]
+        activeThemeId = nil
+        activeUndoAction = nil
+        isFullScreen = false
+        errorMessage = nil
+        startedProgressByVideoId.removeAll()
+        lastPersistedProgressByVideo.removeAll()
+        sponsorHydrationByVideo.removeAll()
+        recordedWatchedVideoIds.removeAll()
+        pausedWatchIgnoredVideoIds.removeAll()
+        clearActivePlaybackState()
+    }
+
     private func clearActivePlaybackState() {
+        activeSponsorFetchTask?.cancel()
+        activeSponsorFetchTask = nil
+        activeSponsorFetchVideoId = nil
+        activeSponsorFetchToken = nil
+        nextSponsorFetchTask?.cancel()
+        nextSponsorFetchTask = nil
+        nextSponsorFetchVideoId = nil
+        nextSponsorFetchToken = nil
+        recordedSponsorStatKeysByRequest = nil
         activeSlot = nil
         nextSlot = nil
         pendingSponsorPrompt = nil
@@ -2239,6 +3196,7 @@ public final class GuideViewModel {
         playbackRequestId = UUID()
         telemetry = PlayerTelemetry()
         restartedActiveVideoId = nil
+        restartedActiveDeadline = 0
         currentVideoRating = .none
         isUpdatingVideoRating = false
         pendingRatingMutation = nil
@@ -2256,6 +3214,28 @@ public final class GuideViewModel {
                 let overflow = startedProgressByVideoId.count - Self.maxTrackedVideoCacheEntries
                 for key in startedProgressByVideoId.keys.sorted().prefix(overflow) where key != activeId {
                     startedProgressByVideoId.removeValue(forKey: key)
+                }
+            }
+        }
+        if lastPersistedProgressByVideo.count > Self.maxTrackedVideoCacheEntries {
+            lastPersistedProgressByVideo = lastPersistedProgressByVideo.filter { key, _ in
+                scheduledIds.contains(key) || key == activeId
+            }
+            if lastPersistedProgressByVideo.count > Self.maxTrackedVideoCacheEntries {
+                let overflow = lastPersistedProgressByVideo.count - Self.maxTrackedVideoCacheEntries
+                for key in lastPersistedProgressByVideo.keys.sorted().prefix(overflow) where key != activeId {
+                    lastPersistedProgressByVideo.removeValue(forKey: key)
+                }
+            }
+        }
+        if sponsorHydrationByVideo.count > Self.maxTrackedVideoCacheEntries {
+            sponsorHydrationByVideo = sponsorHydrationByVideo.filter { key, _ in
+                scheduledIds.contains(key) || key == activeId
+            }
+            if sponsorHydrationByVideo.count > Self.maxTrackedVideoCacheEntries {
+                let overflow = sponsorHydrationByVideo.count - Self.maxTrackedVideoCacheEntries
+                for key in sponsorHydrationByVideo.keys.sorted().prefix(overflow) where key != activeId {
+                    sponsorHydrationByVideo.removeValue(forKey: key)
                 }
             }
         }
@@ -2389,10 +3369,12 @@ public final class GuideViewModel {
         applyAutoFullScreen: Bool
     ) {
         let safeStart = Self.safeNonNegativeDouble(startSeconds)
+        activeThemeId = slot.slot.themeId
         activeSlot = slot
         nextSlot = findNextSlot(after: slot, in: themeSlots)
         pendingSponsorPrompt = nil
         restartedActiveVideoId = nil
+        restartedActiveDeadline = 0
         requestedStartSeconds = safeStart
         playbackRequestId = UUID()
         pendingRatingMutation = nil
@@ -2408,5 +3390,6 @@ public final class GuideViewModel {
         if applyAutoFullScreen && settings.launchFullScreenOnSelect {
             isFullScreen = true
         }
+        ensureSponsorSegmentsForActivePlayback()
     }
 }

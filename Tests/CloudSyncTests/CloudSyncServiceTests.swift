@@ -251,15 +251,29 @@ struct CloudSyncServiceTests {
         _ = try await syncA.pullRemoteChanges()
         #expect(try await storeA.fetchTheme(id: "theme-lww")?.name == "Newer Local B (3000)")
 
-        // 5. Already-pushed local record at t = 3000 must NOT be overwritten by a stale remote at t = 2999 or equal t = 3000.
-        var equalTimestampRemote = baseTheme
-        equalTimestampRemote.name = "Equal Timestamp Remote (3000)"
+        // 5. Already-pushed local record at t = 3000 must NOT be overwritten by a stale remote at t = 2999.
+        var staleOlderRemote = baseTheme
+        staleOlderRemote.name = "Stale Remote (2999)"
         await transport.seedRecords(
-            [.theme(equalTimestampRemote, updatedAt: 3_000)],
+            [.theme(staleOlderRemote, updatedAt: 2_999)],
             bypassLWW: true
         )
         _ = try await syncB.pullRemoteChanges()
         #expect(try await storeB.fetchTheme(id: "theme-lww")?.name == "Newer Local B (3000)")
+
+        // Equal-timestamp conflict at t = 3000 converges deterministically via unified total-order winsLWW.
+        var equalTimestampRemote = baseTheme
+        equalTimestampRemote.name = "Equal Timestamp Remote (3000)"
+        let localEnvelope = CloudSyncRecordEnvelope.theme(newerLocalB, updatedAt: 3_000)
+        let equalRemoteEnvelope = CloudSyncRecordEnvelope.theme(equalTimestampRemote, updatedAt: 3_000)
+        let expectedTieWinner = equalRemoteEnvelope.winsLWW(over: localEnvelope)
+            ? equalTimestampRemote.name
+            : newerLocalB.name
+        await transport.seedRecords([equalRemoteEnvelope], bypassLWW: true)
+        _ = try await syncB.pullRemoteChanges()
+        _ = try await syncA.pullRemoteChanges()
+        #expect(try await storeB.fetchTheme(id: "theme-lww")?.name == expectedTieWinner)
+        #expect(try await storeA.fetchTheme(id: "theme-lww")?.name == expectedTieWinner)
     }
 
     @Test("LWW conflict resolution works for CurationSettings and WatchHistory allowReplay updates")
@@ -664,5 +678,62 @@ struct CloudSyncServiceTests {
         } else {
             Issue.record("Expected remote theme:starter-tech-hardware record.")
         }
+    }
+
+    @Test("applyThemeUpserts resolves collisions atomically, dirty timestamps prevent stale overwrites, and ties converge via winsLWW")
+    func atomicThemeCollisionsTrueDirtyTimestampsAndEqualTimestampConvergence() async throws {
+        // 1. Atomic theme upsert when Theme B holds channel 4 (and stays at 4) while higher-priority Theme A targets 4
+        let store1 = try SQLiteDatabaseStore(inMemory: true)
+        let transport1 = InMemoryCloudSyncTransport()
+        let clock1 = FixedClock(nowUnix: 50_000)
+        let sync1 = CloudSyncService(store: store1, transport: transport1, clock: clock1)
+
+        try await store1.upsertTheme(Theme(themeId: "t-b", channelNumber: 4, name: "B Local", sortOrder: 2))
+        await transport1.seedRecords([
+            .theme(Theme(themeId: "t-a", channelNumber: 4, name: "A Remote", sortOrder: 1), updatedAt: 50_100),
+            .theme(Theme(themeId: "t-b", channelNumber: 4, name: "B Remote", sortOrder: 2), updatedAt: 50_100)
+        ])
+        _ = try await sync1.restoreFromRemote()
+        let themesAfter = try await store1.fetchAllThemes()
+        #expect(themesAfter.count == 2)
+        #expect(themesAfter.allSatisfy { $0.channelNumber > 0 })
+        #expect(Set(themesAfter.map(\.channelNumber)).count == 2)
+
+        // 2. True dirty timestamps: Mac A edits offline at 10:00 (10_000), Mac B edits at 14:00 (14_000) & syncs,
+        //    Mac A wakes up at 17:00 (17_000) and syncs -> Mac B's 14:00 edit MUST win over Mac A's 10:00 offline edit!
+        let clockA = FixedClock(nowUnix: 10_000)
+        let clockB = FixedClock(nowUnix: 14_000)
+        let storeA = try SQLiteDatabaseStore(inMemory: true, clock: clockA)
+        let storeB = try SQLiteDatabaseStore(inMemory: true, clock: clockB)
+        let shared = InMemoryCloudSyncTransport()
+        let syncA = CloudSyncService(store: storeA, transport: shared, clock: clockA)
+        let syncB = CloudSyncService(store: storeB, transport: shared, clock: clockB)
+
+        // Initial synced baseline at t = 9_000
+        clockA.set(nowUnix: 9_000)
+        try await storeA.upsertTheme(TestFixtures.theme(id: "t-shared", channelNumber: 1, name: "Baseline"))
+        _ = try await syncA.syncNow()
+        clockB.set(nowUnix: 9_000)
+        _ = try await syncB.syncNow()
+
+        // Mac A edits offline at t = 10_000
+        clockA.set(nowUnix: 10_000)
+        try await storeA.upsertTheme(TestFixtures.theme(id: "t-shared", channelNumber: 1, name: "Mac A 10AM Offline"))
+
+        // Mac B edits at t = 14_000 and syncs
+        clockB.set(nowUnix: 14_000)
+        try await storeB.upsertTheme(TestFixtures.theme(id: "t-shared", channelNumber: 1, name: "Mac B 2PM Newer"))
+        _ = try await syncB.syncNow()
+
+        // Mac A wakes up at t = 17_000 and syncs -> must adopt Mac B's 2PM edit instead of stamping 10AM edit with 5PM!
+        clockA.set(nowUnix: 17_000)
+        _ = try await syncA.syncNow()
+        #expect(try await storeA.fetchTheme(id: "t-shared")?.name == "Mac B 2PM Newer")
+
+        // 3. Unified total-order LWW tie-breaking: exactly one of two distinct equal-timestamp envelopes wins!
+        let env1 = CloudSyncRecordEnvelope.theme(TestFixtures.theme(id: "t-tie", channelNumber: 1, name: "Alpha"), updatedAt: 77_000)
+        let env2 = CloudSyncRecordEnvelope.theme(TestFixtures.theme(id: "t-tie", channelNumber: 1, name: "Beta"), updatedAt: 77_000)
+        #expect(env1.winsLWW(over: env2) != env2.winsLWW(over: env1))
+        #expect(env1.winsLWW(over: env1) == false)
     }
 }

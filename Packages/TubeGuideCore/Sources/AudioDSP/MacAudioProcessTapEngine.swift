@@ -5,6 +5,7 @@ import Darwin
 import Foundation
 import os
 import Security
+import TubeGuideAtomics
 import TubeGuideDomain
 
 // MARK: - Native Audio Engine Status
@@ -239,7 +240,8 @@ private struct AURenderInputState {
     var sourceRight: UnsafePointer<Float>? = nil
     var sourceFrames: UInt32 = 0
     var consumedFrames: UInt32 = 0
-    var zeroScratch: UnsafeMutablePointer<Float>? = nil
+    var zeroScratchLeft: UnsafeMutablePointer<Float>? = nil
+    var zeroScratchRight: UnsafeMutablePointer<Float>? = nil
     var zeroScratchCapacity: UInt32 = 0
 }
 
@@ -281,7 +283,9 @@ private let macStudioAUInputCallback: AURenderCallback = {
             if let srcBase, copyFrames == frames {
                 abl[ch].mData = UnsafeMutableRawPointer(mutating: srcBase.advanced(by: consumed))
                 abl[ch].mDataByteSize = UInt32(requestedBytes)
-            } else if let scratch = state.pointee.zeroScratch, frames <= Int(state.pointee.zeroScratchCapacity) {
+            } else if let scratch = (ch == 0 ? state.pointee.zeroScratchLeft : state.pointee.zeroScratchRight),
+                      frames <= Int(state.pointee.zeroScratchCapacity) {
+                memset(scratch, 0, requestedBytes)
                 abl[ch].mData = UnsafeMutableRawPointer(scratch)
                 abl[ch].mDataByteSize = UInt32(requestedBytes)
             } else {
@@ -371,7 +375,8 @@ public final class MacStudioAudioProcessor: @unchecked Sendable {
 
     // Zero-ARC POD callback state & C-ABI-compliant 2-buffer AudioBufferList
     private let inputStatePtr: UnsafeMutablePointer<AURenderInputState>
-    private let zeroScratch: UnsafeMutablePointer<Float>
+    private let zeroScratchLeft: UnsafeMutablePointer<Float>
+    private let zeroScratchRight: UnsafeMutablePointer<Float>
     private let renderABL: UnsafeMutableAudioBufferListPointer
 
     // Pre-allocated ping-pong stereo non-interleaved buffers
@@ -391,6 +396,7 @@ public final class MacStudioAudioProcessor: @unchecked Sendable {
     private var wasSpeechActive: Bool
     private var wasDynamicsActive: Bool
     private var wasLimiterActive: Bool
+    private var wasOutputEnabledRender: Bool
     private var sampleTimeCursor: Float64 = 0.0
     private var preGainDb: Double = 0.0
     private var agcGainDb: Double = 0.0
@@ -443,17 +449,20 @@ public final class MacStudioAudioProcessor: @unchecked Sendable {
         self.wasSpeechActive = initialSpeechMode != .off
         self.wasDynamicsActive = initProfile.levelingCompressor.enabled || initialSpeechMode == .dialogueClarity
         self.wasLimiterActive = initProfile.brickwallLimiter.enabled || initialSpeechMode != .off
+        self.wasOutputEnabledRender = initialOutputEnabled
 
         self.pingLeft = .allocate(capacity: Self.maxSupportedFrames)
         self.pingRight = .allocate(capacity: Self.maxSupportedFrames)
         self.pongLeft = .allocate(capacity: Self.maxSupportedFrames)
         self.pongRight = .allocate(capacity: Self.maxSupportedFrames)
-        self.zeroScratch = .allocate(capacity: Self.maxSupportedFrames)
+        self.zeroScratchLeft = .allocate(capacity: Self.maxSupportedFrames)
+        self.zeroScratchRight = .allocate(capacity: Self.maxSupportedFrames)
         self.pingLeft.initialize(repeating: 0, count: Self.maxSupportedFrames)
         self.pingRight.initialize(repeating: 0, count: Self.maxSupportedFrames)
         self.pongLeft.initialize(repeating: 0, count: Self.maxSupportedFrames)
         self.pongRight.initialize(repeating: 0, count: Self.maxSupportedFrames)
-        self.zeroScratch.initialize(repeating: 0, count: Self.maxSupportedFrames)
+        self.zeroScratchLeft.initialize(repeating: 0, count: Self.maxSupportedFrames)
+        self.zeroScratchRight.initialize(repeating: 0, count: Self.maxSupportedFrames)
 
         self.inputStatePtr = .allocate(capacity: 1)
         self.inputStatePtr.initialize(to: AURenderInputState(
@@ -461,7 +470,8 @@ public final class MacStudioAudioProcessor: @unchecked Sendable {
             sourceRight: nil,
             sourceFrames: 0,
             consumedFrames: 0,
-            zeroScratch: self.zeroScratch,
+            zeroScratchLeft: self.zeroScratchLeft,
+            zeroScratchRight: self.zeroScratchRight,
             zeroScratchCapacity: UInt32(Self.maxSupportedFrames)
         ))
 
@@ -549,7 +559,8 @@ public final class MacStudioAudioProcessor: @unchecked Sendable {
         free(renderABL.unsafeMutablePointer)
         momentaryRing.deallocate()
         shortTermRing.deallocate()
-        zeroScratch.deallocate()
+        zeroScratchLeft.deallocate()
+        zeroScratchRight.deallocate()
         pingLeft.deallocate()
         pingRight.deallocate()
         pongLeft.deallocate()
@@ -994,7 +1005,10 @@ public final class MacStudioAudioProcessor: @unchecked Sendable {
             if ar > rawPeak { rawPeak = ar }
         }
 
-        if rawPeak > Self.audibleSignalPeakThreshold {
+        let effectivePeakThreshold: Float = cfg.outputEnabled
+            ? Self.audibleSignalPeakThreshold
+            : max(2.0e-5, Self.audibleSignalPeakThreshold * max(0.05, cfg.volume))
+        if rawPeak > effectivePeakThreshold {
             consecutiveSilentChunks = 0
             consecutiveAudibleInputBlocksRender = min(UInt32.max - 1, consecutiveAudibleInputBlocksRender + 1)
             if consecutiveAudibleInputBlocksRender >= Self.requiredAudibleBlocksForLock {
@@ -1003,6 +1017,20 @@ public final class MacStudioAudioProcessor: @unchecked Sendable {
         } else {
             consecutiveAudibleInputBlocksRender = 0
             consecutiveSilentChunks = min(UInt32.max - 1, consecutiveSilentChunks + 1)
+        }
+
+        // When transitioning from Phase 1 unmuted probing (`outputEnabled == false`, where WebKit
+        // attenuates the tapped stream by `desiredVolume`) to Phase 2 active playback (`outputEnabled == true`),
+        // reset AGC and loudness rings so probe-attenuated levels never cause a promotion volume surge/dip.
+        if cfg.outputEnabled != wasOutputEnabledRender {
+            wasOutputEnabledRender = cfg.outputEnabled
+            if cfg.outputEnabled {
+                momentaryRing.reset()
+                shortTermRing.reset()
+                agcGainDb = 0.0
+                let initialTotal = min(effectiveMaxBoost, max(profile.minGainDb, preGainDb))
+                smoothedLinearGain = profile.enabled ? Float(LoudnessEnvelopeProcessor.dbToLinear(initialTotal)) : 1.0
+            }
         }
 
         // Silence fast-path: once input has been digital zero for ~250ms and output is already muted/zero,
@@ -1070,7 +1098,7 @@ public final class MacStudioAudioProcessor: @unchecked Sendable {
         var reportedGainDb = 0.0
         var reportedLUFS = profile.targetLUFS
 
-        if profile.enabled {
+        if profile.enabled && cfg.outputEnabled {
             // Measure stereo energy sum in Double precision (BS.1770: -0.691 + 10*log10(meanSqL + meanSqR)).
             // Avoids the -2.32 dB stereo channel-averaging under-read that caused over-amplification.
             var sumSqL: Double = 0.0
@@ -1402,7 +1430,9 @@ public final class MacStudioAudioProcessor: @unchecked Sendable {
         bw: Float,
         bypassed: Float
     ) {
-        AudioUnitSetParameter(unit, kAUNBandEQParam_Frequency + index, kAudioUnitScope_Global, 0, freq, 0)
+        let safeMaxFreq = Float(max(500.0, sampleRate * 0.44))
+        let clampedFreq = min(safeMaxFreq, max(20.0, freq))
+        AudioUnitSetParameter(unit, kAUNBandEQParam_Frequency + index, kAudioUnitScope_Global, 0, clampedFreq, 0)
         AudioUnitSetParameter(unit, kAUNBandEQParam_Gain + index, kAudioUnitScope_Global, 0, gain, 0)
         AudioUnitSetParameter(unit, kAUNBandEQParam_Bandwidth + index, kAudioUnitScope_Global, 0, bw, 0)
         AudioUnitSetParameter(unit, kAUNBandEQParam_BypassBand + index, kAudioUnitScope_Global, 0, bypassed, 0)
@@ -1584,60 +1614,113 @@ public final class MacStudioAudioProcessor: @unchecked Sendable {
     }
 }
 
-// MARK: - Lock-Free Real-Time IOProc Lifecycle Box & C Callback
+// MARK: - Wait-Free Real-Time IOProc Lifecycle Box & C Callback
 
-/// Guards `MacStudioAudioProcessor` against concurrent `teardownTap()` vs. in-flight HAL callbacks
-/// without ever blocking the real-time CoreAudio thread (`withLockIfAvailable` immediately returns
-/// silence if teardown is in progress, and teardown waits for `inFlightCount == 0` before releasing).
-private final class IOProcControlBox: @unchecked Sendable {
-    private struct LifecycleState {
-        var isStopping: Bool = false
-        var inFlightCount: Int = 0
-    }
+/// Wait-free C11-atomic lifecycle guard protecting `MacStudioAudioProcessor` against concurrent
+/// `teardownTap()` vs. in-flight CoreAudio HAL callbacks without ever acquiring a lock on the
+/// real-time audio thread. Transfers `Unmanaged.release()` ownership cleanly to whichever of
+/// teardown or the final `leaveIOProc()` observes `(ioProcDestroyed && inFlightCount == 0)`.
+internal final class IOProcControlBox: @unchecked Sendable {
+    private static let stoppingBit: UInt64 = 1 << 63
+    private static let ioProcDestroyedBit: UInt64 = 1 << 62
+    private static let countMask: UInt64 = 0xFFFF_FFFF
 
     let processor: MacStudioAudioProcessor
-    private let stateLock = OSAllocatedUnfairLock(initialState: LifecycleState())
+    private let statePtr: UnsafeMutablePointer<TGAtomicUInt64>
 
     init(processor: MacStudioAudioProcessor) {
         self.processor = processor
+        self.statePtr = .allocate(capacity: 1)
+        tg_atomic_u64_init(self.statePtr, 0)
+    }
+
+    deinit {
+        statePtr.deallocate()
     }
 
     @inline(__always)
     func enterIOProc() -> Bool {
-        stateLock.withLockIfAvailable { state -> Bool in
-            guard !state.isStopping else { return false }
-            state.inFlightCount += 1
-            return true
-        } ?? false
+        var expected = tg_atomic_u64_load(statePtr)
+        while true {
+            if (expected & Self.stoppingBit) != 0 {
+                return false
+            }
+            let count = expected & Self.countMask
+            guard count < Self.countMask else { return false }
+            let desired = (expected & ~Self.countMask) | (count + 1)
+            if tg_atomic_u64_cas(statePtr, &expected, desired) {
+                return true
+            }
+        }
     }
 
+    /// Decrements in-flight count wait-free on the real-time thread.
+    /// Returns `true` iff teardown already destroyed the IOProc AND this callback was the final
+    /// in-flight execution, meaning the caller must schedule `Unmanaged.release()` off the RT thread.
     @inline(__always)
-    func leaveIOProc() {
-        stateLock.withLock { state in
-            state.inFlightCount = max(0, state.inFlightCount - 1)
+    func leaveIOProc() -> Bool {
+        var expected = tg_atomic_u64_load(statePtr)
+        while true {
+            let count = expected & Self.countMask
+            let nextCount = count > 0 ? (count - 1) : 0
+            let desired = (expected & ~Self.countMask) | nextCount
+            if tg_atomic_u64_cas(statePtr, &expected, desired) {
+                return (desired & Self.ioProcDestroyedBit) != 0 && nextCount == 0
+            }
         }
     }
 
-    func markStoppingAndDrain(maxWaitMs: Int = 100) {
-        stateLock.withLock { state in
-            state.isStopping = true
+    func markStopping() {
+        var expected = tg_atomic_u64_load(statePtr)
+        while true {
+            let desired = expected | Self.stoppingBit
+            if expected == desired || tg_atomic_u64_cas(statePtr, &expected, desired) {
+                return
+            }
         }
-        let deadline = Date().addingTimeInterval(Double(maxWaitMs) / 1000.0)
+    }
+
+    func inFlightCount() -> UInt32 {
+        UInt32(tg_atomic_u64_load(statePtr) & Self.countMask)
+    }
+
+    @discardableResult
+    func markStoppingAndDrain(maxWaitMs: Int = 80) -> Bool {
+        markStopping()
+        if inFlightCount() == 0 { return true }
+        let deadline = Date().addingTimeInterval(Double(max(0, maxWaitMs)) / 1000.0)
         while Date() < deadline {
-            let remaining = stateLock.withLock { $0.inFlightCount }
-            if remaining == 0 { return }
+            if inFlightCount() == 0 { return true }
             usleep(500)
+        }
+        return inFlightCount() == 0
+    }
+
+    /// Completes teardown atomically. Returns `true` iff `ioProcDestroyed == true` AND no RT
+    /// callback is in flight (caller now owns releasing `Unmanaged<IOProcControlBox>`).
+    /// When `ioProcDestroyed == false`, returns `false` so the box is never freed while the HAL
+    /// may still invoke the callback; when `ioProcDestroyed == true` and callbacks are still
+    /// draining, transfers release ownership to the final `leaveIOProc()`.
+    func completeTeardownAndClaimRelease(ioProcDestroyed: Bool) -> Bool {
+        var expected = tg_atomic_u64_load(statePtr)
+        let extraBits = ioProcDestroyed ? (Self.stoppingBit | Self.ioProcDestroyedBit) : Self.stoppingBit
+        while true {
+            let desired = expected | extraBits
+            if tg_atomic_u64_cas(statePtr, &expected, desired) {
+                guard ioProcDestroyed else { return false }
+                return (desired & Self.countMask) == 0
+            }
         }
     }
 }
 
-/// Zero-ARC C real-time CoreAudio IOProc callback.
+/// Zero-ARC, wait-free C real-time CoreAudio IOProc callback.
 /// Uses `AudioDeviceCreateIOProcID` (never `AudioDeviceCreateIOProcIDWithBlock(..., nil)`, which
 /// silently drops callbacks on macOS when given a nil queue).
 private let macStudioCoreAudioIOProc: AudioDeviceIOProc = {
     _, _, inInputData, _, outOutputData, _, inClientData in
     guard let inClientData else { return noErr }
-    return Unmanaged<IOProcControlBox>.fromOpaque(inClientData)._withUnsafeGuaranteedRef { box in
+    let shouldDeferredRelease: Bool = Unmanaged<IOProcControlBox>.fromOpaque(inClientData)._withUnsafeGuaranteedRef { box in
         guard box.enterIOProc() else {
             let outABL = UnsafeMutableAudioBufferListPointer(outOutputData)
             for i in 0..<outABL.count {
@@ -1645,24 +1728,43 @@ private let macStudioCoreAudioIOProc: AudioDeviceIOProc = {
                     memset(data, 0, Int(outABL[i].mDataByteSize))
                 }
             }
-            return noErr
+            return false
         }
-        defer { box.leaveIOProc() }
         box.processor.processAudioBufferLists(inputList: inInputData, outputList: outOutputData)
-        return noErr
+        return box.leaveIOProc()
     }
+    if shouldDeferredRelease {
+        let rawBoxAddress = UInt(bitPattern: inClientData)
+        DispatchQueue.global(qos: .utility).async {
+            if let ptr = UnsafeMutableRawPointer(bitPattern: rawBoxAddress) {
+                Unmanaged<IOProcControlBox>.fromOpaque(ptr).release()
+            }
+        }
+    }
+    return noErr
 }
 
-// MARK: - Teardown Resource Holder (Ensures Clean Cleanup in `deinit`)
+// MARK: - Teardown Resource Holder (Ensures Clean Cleanup Off @MainActor & in `deinit`)
 
 private final class CoreAudioTapResourceHolder: @unchecked Sendable {
+    private static let teardownQueue = DispatchQueue(
+        label: "com.astundzia.tubeguide.coreaudio-teardown",
+        qos: .userInitiated
+    )
+
+    struct DetachedHandles: @unchecked Sendable {
+        var tapID: AudioObjectID
+        var aggregateDeviceID: AudioObjectID
+        var ioProcID: AudioDeviceIOProcID?
+        var ioProcControlRef: Unmanaged<IOProcControlBox>?
+    }
+
     var tapID: AudioObjectID = AudioObjectID(kAudioObjectUnknown)
     var aggregateDeviceID: AudioObjectID = AudioObjectID(kAudioObjectUnknown)
     var ioProcID: AudioDeviceIOProcID?
     var ioProcControlRef: Unmanaged<IOProcControlBox>?
     var defaultOutputListener: AudioObjectPropertyListenerBlock?
-    var sampleRateListener: AudioObjectPropertyListenerBlock?
-    var sampleRateListenerDeviceID: AudioObjectID = AudioObjectID(kAudioObjectUnknown)
+    var deviceListeners: [(objectID: AudioObjectID, address: AudioObjectPropertyAddress, block: AudioObjectPropertyListenerBlock)] = []
 
     func removeListeners() {
         if let listener = defaultOutputListener {
@@ -1679,60 +1781,99 @@ private final class CoreAudioTapResourceHolder: @unchecked Sendable {
             )
             defaultOutputListener = nil
         }
-        removeSampleRateListener()
+        removeDeviceListeners()
     }
 
-    func removeSampleRateListener() {
-        if let listener = sampleRateListener, sampleRateListenerDeviceID != AudioObjectID(kAudioObjectUnknown) {
-            var addr = AudioObjectPropertyAddress(
-                mSelector: kAudioDevicePropertyNominalSampleRate,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
+    func removeDeviceListeners() {
+        for entry in deviceListeners {
+            var addr = entry.address
             AudioObjectRemovePropertyListenerBlock(
-                sampleRateListenerDeviceID,
+                entry.objectID,
                 &addr,
                 DispatchQueue.main,
-                listener
+                entry.block
             )
         }
-        sampleRateListener = nil
-        sampleRateListenerDeviceID = AudioObjectID(kAudioObjectUnknown)
+        deviceListeners.removeAll()
     }
 
-    func teardownTapResources() {
-        if let ref = ioProcControlRef {
-            ref.takeUnretainedValue().markStoppingAndDrain(maxWaitMs: 80)
-        }
-
-        if let procID = ioProcID, aggregateDeviceID != AudioObjectID(kAudioObjectUnknown) {
-            _ = AudioDeviceStop(aggregateDeviceID, procID)
-            _ = AudioDeviceDestroyIOProcID(aggregateDeviceID, procID)
-        }
+    func detachHandles() -> DetachedHandles {
+        let handles = DetachedHandles(
+            tapID: tapID,
+            aggregateDeviceID: aggregateDeviceID,
+            ioProcID: ioProcID,
+            ioProcControlRef: ioProcControlRef
+        )
+        tapID = AudioObjectID(kAudioObjectUnknown)
+        aggregateDeviceID = AudioObjectID(kAudioObjectUnknown)
         ioProcID = nil
+        ioProcControlRef = nil
+        return handles
+    }
 
-        if let ref = ioProcControlRef {
-            ref.takeUnretainedValue().markStoppingAndDrain(maxWaitMs: 80)
-            ref.release()
-            ioProcControlRef = nil
-        }
+    func teardownTapResourcesAsync(settleDelayMs: Int = 0) {
+        let handles = detachHandles()
+        Self.teardownDetachedHandlesAsync(handles, settleDelayMs: settleDelayMs)
+    }
 
-        if aggregateDeviceID != AudioObjectID(kAudioObjectUnknown) {
-            _ = AudioHardwareDestroyAggregateDevice(aggregateDeviceID)
-            aggregateDeviceID = AudioObjectID(kAudioObjectUnknown)
-        }
+    static func teardownDetachedHandlesAsync(_ handles: DetachedHandles, settleDelayMs: Int = 0) {
+        let hasWork = handles.ioProcControlRef != nil
+            || handles.ioProcID != nil
+            || handles.aggregateDeviceID != AudioObjectID(kAudioObjectUnknown)
+            || handles.tapID != AudioObjectID(kAudioObjectUnknown)
+        guard hasWork else { return }
 
-        if tapID != AudioObjectID(kAudioObjectUnknown) {
-            if #available(macOS 14.2, *) {
-                _ = AudioHardwareDestroyProcessTap(tapID)
+        if settleDelayMs > 0 {
+            Self.teardownQueue.asyncAfter(deadline: .now() + .milliseconds(settleDelayMs)) {
+                Self.performTeardown(handles)
             }
-            tapID = AudioObjectID(kAudioObjectUnknown)
+        } else {
+            handles.ioProcControlRef?.takeUnretainedValue().markStopping()
+            Self.teardownQueue.async {
+                Self.performTeardown(handles)
+            }
+        }
+    }
+
+    func teardownTapResourcesSync() {
+        let handles = detachHandles()
+        Self.performTeardown(handles)
+    }
+
+    private static func performTeardown(_ handles: DetachedHandles) {
+        if let ref = handles.ioProcControlRef {
+            _ = ref.takeUnretainedValue().markStoppingAndDrain(maxWaitMs: 80)
+        }
+
+        var ioProcDestroyed = true
+        if let procID = handles.ioProcID, handles.aggregateDeviceID != AudioObjectID(kAudioObjectUnknown) {
+            let stopStatus = AudioDeviceStop(handles.aggregateDeviceID, procID)
+            let destroyStatus = AudioDeviceDestroyIOProcID(handles.aggregateDeviceID, procID)
+            let deviceGone = (destroyStatus == kAudioHardwareBadObjectError || destroyStatus == kAudioHardwareBadDeviceError)
+            ioProcDestroyed = (destroyStatus == noErr || deviceGone) && (stopStatus == noErr || deviceGone || destroyStatus == noErr)
+        }
+
+        if let ref = handles.ioProcControlRef {
+            _ = ref.takeUnretainedValue().markStoppingAndDrain(maxWaitMs: 80)
+            if ref.takeUnretainedValue().completeTeardownAndClaimRelease(ioProcDestroyed: ioProcDestroyed) {
+                ref.release()
+            }
+        }
+
+        if handles.aggregateDeviceID != AudioObjectID(kAudioObjectUnknown) {
+            _ = AudioHardwareDestroyAggregateDevice(handles.aggregateDeviceID)
+        }
+
+        if handles.tapID != AudioObjectID(kAudioObjectUnknown) {
+            if #available(macOS 14.2, *) {
+                _ = AudioHardwareDestroyProcessTap(handles.tapID)
+            }
         }
     }
 
     deinit {
         removeListeners()
-        teardownTapResources()
+        teardownTapResourcesSync()
     }
 }
 
@@ -1754,8 +1895,9 @@ public final class MacAudioProcessTapEngine {
     public private(set) var snapshot: MacAudioEngineSnapshot = MacAudioEngineSnapshot()
     public var onSnapshotChanged: (@MainActor (MacAudioEngineSnapshot) -> Void)?
     /// Optional hook invoked right before tearing down an active `.mutedWhenTapped` tap so
-    /// `WKWebView` can restore `desiredVolume` before direct WebKit speakers unmute.
-    public var onWillTeardownActiveTap: (@MainActor () -> Void)?
+    /// `WKWebView` can restore `desiredVolume` and invoke the completion callback (bounded by a
+    /// 150 ms safety timeout) before direct WebKit speakers unmute.
+    public var onWillTeardownActiveTap: (@MainActor (_ confirmRestored: @escaping @MainActor () -> Void) -> Void)?
 
     private var desiredPlaybackActive: Bool = false
     private var desiredVideoPlaying: Bool = false
@@ -1778,7 +1920,9 @@ public final class MacAudioProcessTapEngine {
     private var tappedOutputDeviceName: String?
     private var tappedSampleRate: Double = 0.0
     private var tappedInputBufferOffset: Int = 0
+    private var tappedInputBufferCount: Int = 0
     private var isTapPromotedToMutedWhenTapped: Bool = false
+    private var consecutivePhase2ProgressTicks: Int = 0
     private var lastOSStatus: OSStatus = noErr
     private let isAdHocSigned: Bool
 
@@ -1931,11 +2075,15 @@ public final class MacAudioProcessTapEngine {
     public func stop() {
         monitorTask?.cancel()
         monitorTask = nil
-        teardownTap()
+        teardownTap(synchronous: true)
         publishSnapshot(
             status: .idle,
             measured: nil
         )
+    }
+
+    internal nonisolated static func deviceKey(deviceID: AudioObjectID, uid: String) -> String {
+        "\(deviceID):\(uid)"
     }
 
     /// True ONLY when the CoreAudio tap has been promoted to `.mutedWhenTapped` and is actively
@@ -2021,19 +2169,20 @@ public final class MacAudioProcessTapEngine {
             return
         }
         let measured = proc.currentMeasuredSnapshot()
-        let isAudiblyPlaying = desiredVideoPlaying && !effectiveMuted && !isWebElementMuted && desiredVolume > 0.02
+        let isAudiblyPlaying = desiredVideoPlaying && !effectiveMuted && !isWebElementMuted && desiredVolume > 0.08
 
         // Phase 1: Unmuted TCC probe -> wait for sustained audible PCM before muting WebKit!
         if !isTapPromotedToMutedWhenTapped {
             if measured.hasReceivedSignal && measured.consecutiveAudibleInputBlocks >= MacStudioAudioProcessor.requiredAudibleBlocksForLock {
                 if #available(macOS 14.2, *), promoteTapToMutedWhenTapped() {
                     audibleSilenceStartedAt = nil
+                    consecutivePhase2ProgressTicks = 0
                     lastObservedIOProcCallbacks = measured.ioProcCallbackCount
                     publishSnapshot(status: .active, measured: measured)
                     return
                 } else {
                     // Could not promote tap cleanly -> back off cleanly without thrash loop.
-                    let failKey = tappedOutputDeviceUID ?? "promote-fail"
+                    let failKey = Self.deviceKey(deviceID: tappedOutputDeviceID, uid: tappedOutputDeviceUID ?? "promote-fail")
                     teardownTap()
                     recordSetupFailure(deviceKey: failKey)
                     publishSnapshot(
@@ -2044,10 +2193,10 @@ public final class MacAudioProcessTapEngine {
                 }
             }
 
-            if isAudiblyPlaying {
+            if isAudiblyPlaying && measured.ioProcCallbackCount > 20 {
                 let started = audibleSilenceStartedAt ?? Date()
                 audibleSilenceStartedAt = started
-                if Date().timeIntervalSince(started) > 6.0 {
+                if Date().timeIntervalSince(started) > 10.0 {
                     isPermissionBlocked = true
                     monitorTask?.cancel()
                     monitorTask = nil
@@ -2072,11 +2221,20 @@ public final class MacAudioProcessTapEngine {
         let ioProgressed = measured.ioProcCallbackCount != lastObservedIOProcCallbacks
         lastObservedIOProcCallbacks = measured.ioProcCallbackCount
 
+        if ioProgressed {
+            consecutivePhase2ProgressTicks += 1
+            if consecutivePhase2ProgressTicks >= 2 {
+                failedDeviceKey = nil
+                consecutiveFailures = 0
+                nextRetryAllowedAt = nil
+            }
+        }
+
         if isAudiblyPlaying && !ioProgressed {
             let started = audibleSilenceStartedAt ?? Date()
             audibleSilenceStartedAt = started
             if Date().timeIntervalSince(started) > 4.0 {
-                let failKey = tappedOutputDeviceUID ?? "ioproc-stall"
+                let failKey = Self.deviceKey(deviceID: tappedOutputDeviceID, uid: tappedOutputDeviceUID ?? "ioproc-stall")
                 teardownTap()
                 recordSetupFailure(deviceKey: failKey)
                 publishSnapshot(
@@ -2181,7 +2339,7 @@ public final class MacAudioProcessTapEngine {
             return
         }
 
-        let currentDeviceKey = "\(outputDeviceID):\(outputUID)"
+        let currentDeviceKey = Self.deviceKey(deviceID: outputDeviceID, uid: outputUID)
         if failedDeviceKey == currentDeviceKey, consecutiveFailures >= 3 {
             return
         }
@@ -2189,13 +2347,27 @@ public final class MacAudioProcessTapEngine {
         let currentOutputRate = Self.nominalSampleRate(deviceID: outputDeviceID) ?? 48_000.0
         let processSet = Set(currentProcesses)
 
-        // Fast-path: check if current aggregate device is alive, same output device & sample rate.
+        // Fast-path: check if current aggregate device is alive, same output device, sample rate,
+        // input stream buffer layout, and Float32 PCM output virtual format.
         let aggIsValid = resources.aggregateDeviceID != AudioObjectID(kAudioObjectUnknown)
             && Self.isDeviceAlive(deviceID: resources.aggregateDeviceID)
+            && Self.isDeviceAlive(deviceID: outputDeviceID)
         let currentAggRate = aggIsValid ? (Self.nominalSampleRate(deviceID: resources.aggregateDeviceID) ?? currentOutputRate) : 0.0
+        let currentAggInputBufCount = aggIsValid
+            ? Self.streamConfigurationBufferCount(deviceID: resources.aggregateDeviceID, scope: kAudioDevicePropertyScopeInput)
+            : 0
+        let outputFormatStillPCM: Bool = {
+            guard aggIsValid,
+                  let fmt = Self.firstStreamVirtualFormat(deviceID: resources.aggregateDeviceID, scope: kAudioDevicePropertyScopeOutput) else {
+                return aggIsValid
+            }
+            return Self.isFloat32LinearPCM(fmt)
+        }()
         let sameOutputAndRate = aggIsValid
+            && outputFormatStillPCM
             && (outputDeviceID == tappedOutputDeviceID)
             && (outputUID == tappedOutputDeviceUID)
+            && (currentAggInputBufCount == tappedInputBufferCount)
             && abs(currentOutputRate - tappedSampleRate) < 1.0
             && abs(currentAggRate - tappedSampleRate) < 1.0
 
@@ -2438,14 +2610,13 @@ public final class MacAudioProcessTapEngine {
         self.tappedOutputDeviceName = outputName
         self.tappedSampleRate = resolvedRate
         self.tappedInputBufferOffset = resolvedTapOffset
+        self.tappedInputBufferCount = aggInputBufCount
         self.isTapPromotedToMutedWhenTapped = false
+        self.consecutivePhase2ProgressTicks = 0
         self.audibleSilenceStartedAt = nil
         self.lastObservedIOProcCallbacks = 0
-        self.failedDeviceKey = nil
-        self.consecutiveFailures = 0
-        self.nextRetryAllowedAt = nil
 
-        installSampleRateListener(on: outputDeviceID)
+        installDeviceListeners(on: outputDeviceID)
 
         publishSnapshot(status: .probingSignal, measured: nil)
     }
@@ -2461,17 +2632,42 @@ public final class MacAudioProcessTapEngine {
         nextRetryAllowedAt = Date().addingTimeInterval(backoffSec)
     }
 
-    private func teardownTap() {
+    private func teardownTap(synchronous: Bool = false) {
         let wasPromoted = isTapPromotedToMutedWhenTapped
+        resources.removeDeviceListeners()
+
         if wasPromoted {
-            // Mute processor smoothly & notify WebView to restore desiredVolume BEFORE
-            // releasing `.mutedWhenTapped` so users never hear a 100% full-volume blast.
+            // Mute processor smoothly BEFORE releasing `.mutedWhenTapped` so users never hear
+            // a 100% full-volume blast while `<video>.volume` restores.
             processor?.setOutputEnabled(false)
-            onWillTeardownActiveTap?()
         }
 
-        resources.removeSampleRateListener()
-        resources.teardownTapResources()
+        if synchronous {
+            if wasPromoted {
+                onWillTeardownActiveTap?({})
+            }
+            resources.teardownTapResourcesSync()
+        } else if wasPromoted {
+            let handles = resources.detachHandles()
+            var didScheduleTeardown = false
+            let scheduleTeardownOnce: @MainActor () -> Void = {
+                guard !didScheduleTeardown else { return }
+                didScheduleTeardown = true
+                CoreAudioTapResourceHolder.teardownDetachedHandlesAsync(handles, settleDelayMs: 0)
+            }
+            if let hook = onWillTeardownActiveTap {
+                // Bounded 150 ms fallback ensures HAL teardown completes even if JS evaluation stalls.
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                    scheduleTeardownOnce()
+                }
+                hook(scheduleTeardownOnce)
+            } else {
+                CoreAudioTapResourceHolder.teardownDetachedHandlesAsync(handles, settleDelayMs: 75)
+            }
+        } else {
+            resources.teardownTapResourcesAsync(settleDelayMs: 0)
+        }
 
         processor = nil
         tapUUID = nil
@@ -2482,7 +2678,9 @@ public final class MacAudioProcessTapEngine {
         tappedOutputDeviceName = nil
         tappedSampleRate = 0.0
         tappedInputBufferOffset = 0
+        tappedInputBufferCount = 0
         isTapPromotedToMutedWhenTapped = false
+        consecutivePhase2ProgressTicks = 0
         audibleSilenceStartedAt = nil
         lastObservedIOProcCallbacks = 0
     }
@@ -2561,25 +2759,66 @@ public final class MacAudioProcessTapEngine {
         }
     }
 
-    private func installSampleRateListener(on deviceID: AudioObjectID) {
-        resources.removeSampleRateListener()
+    private func installDeviceListeners(on deviceID: AudioObjectID) {
+        resources.removeDeviceListeners()
         guard deviceID != AudioObjectID(kAudioObjectUnknown) else { return }
-        var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyNominalSampleRate,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if self.needsDSPProcessing && !self.isPermissionBlocked {
-                    self.reconcileTapState()
+
+        let addresses: [AudioObjectPropertyAddress] = [
+            AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyNominalSampleRate,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            ),
+            AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyStreamConfiguration,
+                mScope: kAudioDevicePropertyScopeInput,
+                mElement: kAudioObjectPropertyElementMain
+            ),
+            AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyStreamConfiguration,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            ),
+            AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDeviceIsAlive,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+        ]
+
+        for var addr in addresses {
+            let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if self.needsDSPProcessing && !self.isPermissionBlocked {
+                        self.reconcileTapState()
+                    }
                 }
             }
+            if AudioObjectAddPropertyListenerBlock(deviceID, &addr, DispatchQueue.main, listener) == noErr {
+                resources.deviceListeners.append((objectID: deviceID, address: addr, block: listener))
+            }
         }
-        if AudioObjectAddPropertyListenerBlock(deviceID, &addr, DispatchQueue.main, listener) == noErr {
-            resources.sampleRateListener = listener
-            resources.sampleRateListenerDeviceID = deviceID
+
+        // Also listen to output stream VirtualFormat changes so passthrough/format switches trigger teardown immediately.
+        let outputStreams = Self.deviceStreamIDs(deviceID: deviceID, scope: kAudioDevicePropertyScopeOutput)
+        for streamID in outputStreams {
+            var fmtAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioStreamPropertyVirtualFormat,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            let streamListener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if self.needsDSPProcessing && !self.isPermissionBlocked {
+                        self.reconcileTapState()
+                    }
+                }
+            }
+            if AudioObjectAddPropertyListenerBlock(streamID, &fmtAddr, DispatchQueue.main, streamListener) == noErr {
+                resources.deviceListeners.append((objectID: streamID, address: fmtAddr, block: streamListener))
+            }
         }
     }
 
@@ -2829,6 +3068,28 @@ public final class MacAudioProcessTapEngine {
         asbd.mFormatID == kAudioFormatLinearPCM
             && (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
             && asbd.mBitsPerChannel == 32
+    }
+
+    private nonisolated static func deviceStreamIDs(
+        deviceID: AudioObjectID,
+        scope: AudioObjectPropertyScope
+    ) -> [AudioObjectID] {
+        var streamsAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreams,
+            mScope: scope,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var byteSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(deviceID, &streamsAddr, 0, nil, &byteSize) == noErr,
+              byteSize >= UInt32(MemoryLayout<AudioObjectID>.size) else {
+            return []
+        }
+        let count = Int(byteSize) / MemoryLayout<AudioObjectID>.size
+        var streamIDs = [AudioObjectID](repeating: AudioObjectID(kAudioObjectUnknown), count: count)
+        guard AudioObjectGetPropertyData(deviceID, &streamsAddr, 0, nil, &byteSize, &streamIDs) == noErr else {
+            return []
+        }
+        return streamIDs
     }
 
     private nonisolated static func deviceStreamCount(

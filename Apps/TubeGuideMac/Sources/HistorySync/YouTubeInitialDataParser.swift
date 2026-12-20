@@ -301,7 +301,9 @@ public struct YouTubeInitialDataParser: Sendable {
             return nil
         }
 
-        let percentWatched = extractResumePercent(fromOverlays: renderer["thumbnailOverlays"]) ?? 100
+        let isDomMissingProgress = (renderer["tgDomFallbackMissingProgress"] as? Bool) == true
+        let percentWatched = extractResumePercent(fromOverlays: renderer["thumbnailOverlays"])
+            ?? (isDomMissingProgress ? 0 : 100)
         let totalDurationSec = extractDurationSeconds(fromStandardRenderer: renderer)
         let progressSec = computeProgressSeconds(totalSeconds: totalDurationSec, percentWatched: percentWatched)
         let title = extractDisplayText(from: renderer["title"])

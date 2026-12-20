@@ -61,6 +61,10 @@ public struct AirPlayRoutePickerView: NSViewRepresentable {
 
     public static func dismantleNSView(_ nsView: AVRoutePickerView, coordinator: Coordinator) {
         nsView.delegate = nil
+        if coordinator.isPresentingRoutes {
+            coordinator.isPresentingRoutes = false
+            coordinator.onDidEndPresentingRoutes?()
+        }
     }
 
     public func applyBroadcastStyling(to picker: AVRoutePickerView) {
@@ -76,6 +80,7 @@ public struct AirPlayRoutePickerView: NSViewRepresentable {
     public final class Coordinator: NSObject, AVRoutePickerViewDelegate {
         var onWillBeginPresentingRoutes: (@MainActor () -> Void)?
         var onDidEndPresentingRoutes: (@MainActor () -> Void)?
+        var isPresentingRoutes: Bool = false
 
         init(
             onWillBeginPresentingRoutes: (@MainActor () -> Void)?,
@@ -86,14 +91,32 @@ public struct AirPlayRoutePickerView: NSViewRepresentable {
         }
 
         public nonisolated func routePickerViewWillBeginPresentingRoutes(_ routePickerView: AVRoutePickerView) {
-            Task { @MainActor in
-                self.onWillBeginPresentingRoutes?()
+            // Execute synchronously on MainActor so HoverHUDController locks auto-hide BEFORE
+            // macOS fires `.onContinuousHover(.ended)` when the AirPlay popover steals hover.
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self.isPresentingRoutes = true
+                    self.onWillBeginPresentingRoutes?()
+                }
+            } else {
+                Task { @MainActor in
+                    self.isPresentingRoutes = true
+                    self.onWillBeginPresentingRoutes?()
+                }
             }
         }
 
         public nonisolated func routePickerViewDidEndPresentingRoutes(_ routePickerView: AVRoutePickerView) {
-            Task { @MainActor in
-                self.onDidEndPresentingRoutes?()
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self.isPresentingRoutes = false
+                    self.onDidEndPresentingRoutes?()
+                }
+            } else {
+                Task { @MainActor in
+                    self.isPresentingRoutes = false
+                    self.onDidEndPresentingRoutes?()
+                }
             }
         }
     }

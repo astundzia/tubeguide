@@ -148,4 +148,47 @@ struct FileProtectedCredentialStoreTests {
         #expect(try mockKeychain.loadData(forKey: "k2") == Data("devsigned".utf8))
         #expect(try mockFile.loadData(forKey: "k2") == nil)
     }
+
+    @Test("FileProtectedCredentialStore encrypts payloads with AES-GCM, recovers from corrupt JSON, and AdaptiveCredentialStore migrates file credentials to Keychain")
+    func encryptionCorruptRecoveryAndKeychainMigration() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tubeguide-cred-enc-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fileURL = dir.appendingPathComponent("auth-credentials.json", isDirectory: false)
+        let fileStore = FileProtectedCredentialStore(fileURL: fileURL)
+        let secret = Data("ya29.super-secret-refresh-token-value".utf8)
+        try fileStore.saveData(secret, forKey: "google_oauth_tokens")
+
+        // Raw file on disk MUST NOT contain plaintext or raw base64 of the secret
+        let rawOnDisk = try Data(contentsOf: fileURL)
+        let rawString = String(decoding: rawOnDisk, as: UTF8.self)
+        #expect(rawString.contains("tg-local-cred-aesgcm-v1"))
+        #expect(!rawString.contains("super-secret-refresh-token"))
+        #expect(!rawString.contains(secret.base64EncodedString()))
+        #expect(try fileStore.loadData(forKey: "google_oauth_tokens") == secret)
+
+        // Upgrading to a Developer-signed AdaptiveCredentialStore migrates credentials into Keychain and removes legacy file
+        let mockKeychain = InMemoryCredentialStore()
+        let upgraded = AdaptiveCredentialStore(
+            keychainStore: mockKeychain,
+            fileStore: fileStore,
+            hasDeveloperSignature: true
+        )
+        #expect(upgraded.activeBackend == .keychain)
+        #expect(try mockKeychain.loadData(forKey: "google_oauth_tokens") == secret)
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+
+        // Corrupt JSON recovery on both deleteData and saveData (never permanently bricks sign-out/sign-in)
+        try Data("{truncated-corrupt-json".utf8).write(to: fileURL)
+        #expect(Darwin.chmod(fileURL.path, mode_t(0o600)) == 0)
+        try fileStore.deleteData(forKey: "google_oauth_tokens")
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+
+        try Data("{corrupt-again".utf8).write(to: fileURL)
+        #expect(Darwin.chmod(fileURL.path, mode_t(0o600)) == 0)
+        let recoveredSecret = Data("fresh-after-corruption".utf8)
+        try fileStore.saveData(recoveredSecret, forKey: "google_oauth_tokens")
+        #expect(try fileStore.loadData(forKey: "google_oauth_tokens") == recoveredSecret)
+    }
 }

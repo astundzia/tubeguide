@@ -11,7 +11,7 @@
         <string>CloudKit</string>
     </array>
     <key>com.apple.developer.ubiquity-kvstore-identifier</key>
-    <string>$(TeamIdentifierPrefix)$(CFBundleIdentifier)</string>
+    <string>$(TeamIdentifierPrefix)com.astundzia.tubeguide</string>
     <key>com.apple.security.application-groups</key>
     <array>
         <string>group.com.astundzia.tubeguide</string>

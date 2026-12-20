@@ -14,8 +14,10 @@ public enum SponsorBlockDecision: Sendable, Equatable {
 public struct SponsorBlockSkipController: Sendable, Equatable {
     /// Tail guard (`0.25s`) preventing seek loops when landing right near a segment boundary.
     public static let skipTailGuardSec: Double = 0.25
-    /// Upper bound on waiting for an async programmatic skip seek to settle before allowing new skips.
+    /// Upper bound on waiting for an async programmatic skip seek to settle before allowing retry/new skips.
     public static let pendingSeekTimeoutSec: TimeInterval = 2.0
+    /// Maximum bounded seek attempts per segment before giving up to prevent infinite seek loops.
+    public static let maxSkipAttemptsPerSegment: Int = 3
 
     public private(set) var videoId: String
     public private(set) var segments: [SponsorSegment]
@@ -29,17 +31,25 @@ public struct SponsorBlockSkipController: Sendable, Equatable {
     /// Whether TubeGuide initiated the current SponsorBlock mute (vs the player already being user-muted).
     public private(set) var didInitiateMute: Bool = false
     private var isUserManuallyMuted: Bool = false
+    private var hasExplicitManualMuteState: Bool = false
     public private(set) var skippedSegmentUUIDs: Set<String> = []
     public private(set) var lastObservedTimeSec: Double?
     public private(set) var expectedStartSeconds: Double = 0
 
     private var hasSettledInitialStart: Bool = true
     private var initialStartSettleDeadline: TimeInterval = 0
+    private var preStartSuppressedUUIDs: Set<String> = []
     private var lastObservedDurationSec: Double = 0
     private var lastSkippedSegmentUUIDs: Set<String> = []
     private var graceLockExpiries: [String: TimeInterval] = [:]
     private var pendingSeekTarget: Double?
     private var pendingSeekExpiresAt: TimeInterval = 0
+    private var pendingSeekSegmentUUIDs: Set<String> = []
+    private var nextSeekToken: UInt64 = 0
+    public private(set) var activePendingSeekToken: UInt64 = 0
+    private var skipAttemptCounts: [String: Int] = [:]
+    private var hasUserScrubbedSinceReset: Bool = false
+    private var lastEvaluatedTelemetry: PlayerTelemetry?
     private var unavailableSince: TimeInterval?
     private var confirmedUnplayableVideoId: String?
 
@@ -75,9 +85,15 @@ public struct SponsorBlockSkipController: Sendable, Equatable {
         self.activeMuteSegment = nil
         self.didInitiateMute = false
         self.skippedSegmentUUIDs.removeAll()
+        self.preStartSuppressedUUIDs.removeAll()
         self.graceLockExpiries.removeAll()
         self.pendingSeekTarget = nil
         self.pendingSeekExpiresAt = 0
+        self.pendingSeekSegmentUUIDs.removeAll()
+        self.activePendingSeekToken = 0
+        self.skipAttemptCounts.removeAll()
+        self.hasUserScrubbedSinceReset = false
+        self.lastEvaluatedTelemetry = nil
         self.unavailableSince = nil
         self.confirmedUnplayableVideoId = nil
         self.lastObservedTimeSec = nil
@@ -87,7 +103,7 @@ public struct SponsorBlockSkipController: Sendable, Equatable {
             self.hasSettledInitialStart = false
             self.initialStartSettleDeadline = 0
             for segment in self.segments where segment.endSec <= safeStart - Self.skipTailGuardSec {
-                self.skippedSegmentUUIDs.insert(segment.segmentUUID)
+                self.preStartSuppressedUUIDs.insert(segment.segmentUUID)
             }
         } else {
             self.hasSettledInitialStart = true
@@ -104,24 +120,57 @@ public struct SponsorBlockSkipController: Sendable, Equatable {
         self.didInitiateMute = false
         self.pendingSeekTarget = nil
         self.pendingSeekExpiresAt = 0
+        self.pendingSeekSegmentUUIDs.removeAll()
+        self.activePendingSeekToken = 0
+        self.hasUserScrubbedSinceReset = false
+        self.lastEvaluatedTelemetry = nil
         self.expectedStartSeconds = safeStart
         if safeStart > 1.0 {
             self.hasSettledInitialStart = false
             self.initialStartSettleDeadline = 0
             for segment in self.segments where segment.endSec <= safeStart - Self.skipTailGuardSec {
-                self.skippedSegmentUUIDs.insert(segment.segmentUUID)
+                self.preStartSuppressedUUIDs.insert(segment.segmentUUID)
             }
         }
     }
 
     /// Replaces the segment list for the current video without clearing playback timers or grace locks.
+    /// Pre-suppresses earlier segments only while the initial resume start is still active (never after
+    /// the viewer has manually scrubbed back to an earlier timestamp).
     public mutating func updateSegments(_ segments: [SponsorSegment]) {
         self.segments = Self.sortedSegments(segments)
-        if expectedStartSeconds > 1.0 {
+        let shouldPreSuppressBeforeStart = expectedStartSeconds > 1.0
+            && (!hasSettledInitialStart
+                || (!hasUserScrubbedSinceReset
+                    && (lastObservedTimeSec ?? expectedStartSeconds) >= expectedStartSeconds - 5.0))
+        if shouldPreSuppressBeforeStart {
             for segment in self.segments where segment.endSec <= expectedStartSeconds - Self.skipTailGuardSec {
-                self.skippedSegmentUUIDs.insert(segment.segmentUUID)
+                self.preStartSuppressedUUIDs.insert(segment.segmentUUID)
             }
         }
+    }
+
+    /// Re-evaluates the latest valid telemetry snapshot immediately after segments or settings change.
+    public mutating func reevaluateLastTelemetry(now: TimeInterval) -> [SponsorBlockDecision] {
+        guard let telemetry = lastEvaluatedTelemetry else { return [] }
+        return evaluate(telemetry: telemetry, now: now)
+    }
+
+    /// Rolls back an in-flight programmatic skip ONLY when `token` matches `activePendingSeekToken`.
+    public mutating func handlePendingSeekFailed(token: UInt64) {
+        guard token != 0, activePendingSeekToken == token, pendingSeekTarget != nil else { return }
+        rollbackPendingSeekUUIDsForRetry()
+        pendingSeekTarget = nil
+        pendingSeekExpiresAt = 0
+        pendingSeekSegmentUUIDs.removeAll()
+        activePendingSeekToken = 0
+    }
+
+    /// Rolls back an in-flight programmatic skip if the player reported that `seekTo` failed
+    /// (e.g. player/video element not ready yet), allowing bounded retry on the next ready tick.
+    public mutating func handlePendingSeekFailed(targetSeconds: Double) {
+        guard let target = pendingSeekTarget, abs(target - targetSeconds) <= 0.5 else { return }
+        handlePendingSeekFailed(token: activePendingSeekToken)
     }
 
     /// Evaluates live player telemetry at monotonic/epoch timestamp `now` and returns all resulting decisions.
@@ -166,6 +215,14 @@ public struct SponsorBlockSkipController: Sendable, Equatable {
         guard currentTime.isFinite, currentTime >= 0 else {
             return decisions
         }
+        // Never evaluate or burn SponsorBlock segments while a YouTube ad is playing or
+        // before the player has loaded metadata/started playing (e.g. premature atDocumentEnd t=0).
+        guard !telemetry.isAdPlaying else {
+            return decisions
+        }
+        guard telemetry.durationSec > 0 || telemetry.isPlaying else {
+            return decisions
+        }
         if telemetry.durationSec.isFinite && telemetry.durationSec > 0 {
             lastObservedDurationSec = telemetry.durationSec
         }
@@ -184,19 +241,31 @@ public struct SponsorBlockSkipController: Sendable, Equatable {
         }
 
         lastObservedTimeSec = currentTime
+        lastEvaluatedTelemetry = telemetry
 
-        // Clear any in-flight skip seek ceiling once telemetry reaches the target or expires.
-        if let target = pendingSeekTarget,
-           currentTime >= target - Self.skipTailGuardSec || now >= pendingSeekExpiresAt
-        {
-            pendingSeekTarget = nil
-            pendingSeekExpiresAt = 0
+        // Confirm or time out any in-flight skip seek; if it timed out without reaching the target,
+        // roll back eligible UUIDs so the segment can retry (up to `maxSkipAttemptsPerSegment`).
+        if let target = pendingSeekTarget {
+            if currentTime >= target - Self.skipTailGuardSec {
+                pendingSeekTarget = nil
+                pendingSeekExpiresAt = 0
+                pendingSeekSegmentUUIDs.removeAll()
+                activePendingSeekToken = 0
+            } else if now >= pendingSeekExpiresAt {
+                rollbackPendingSeekUUIDsForRetry()
+                pendingSeekTarget = nil
+                pendingSeekExpiresAt = 0
+                pendingSeekSegmentUUIDs.removeAll()
+                activePendingSeekToken = 0
+            }
         }
 
         // 2. If SponsorBlock is disabled, clear any active mute/prompt and perform no skip/prompt actions.
         guard settings.sponsorBlockEnabled else {
             pendingSeekTarget = nil
             pendingSeekExpiresAt = 0
+            pendingSeekSegmentUUIDs.removeAll()
+            activePendingSeekToken = 0
             if activeMuteSegment != nil {
                 let shouldRestoreUnmute = didInitiateMute
                 activeMuteSegment = nil
@@ -225,8 +294,12 @@ public struct SponsorBlockSkipController: Sendable, Equatable {
 
             if let inFlightTarget = pendingSeekTarget, mergedEnd <= inFlightTarget {
                 skippedSegmentUUIDs.formUnion(subsumedUUIDs)
-            } else {
+                pendingSeekSegmentUUIDs.formUnion(subsumedUUIDs)
+            } else if mergedEnd > currentTime {
                 skippedSegmentUUIDs.formUnion(subsumedUUIDs)
+                for uuid in subsumedUUIDs {
+                    skipAttemptCounts[uuid, default: 0] += 1
+                }
                 let savedSec = max(0, mergedEnd - max(currentTime, primary.startSec))
                 let event = SponsorSkipEvent(
                     videoId: effectiveVideoId.isEmpty ? primary.videoId : effectiveVideoId,
@@ -241,10 +314,13 @@ public struct SponsorBlockSkipController: Sendable, Equatable {
                 lastSkippedSegmentUUIDs = subsumedUUIDs
                 pendingSeekTarget = mergedEnd
                 pendingSeekExpiresAt = now + Self.pendingSeekTimeoutSec
+                pendingSeekSegmentUUIDs.formUnion(subsumedUUIDs)
+                nextSeekToken &+= 1
+                activePendingSeekToken = nextSeekToken
                 didEmitAutoSkip = true
 
                 if let activePrompt = activePromptSegment,
-                   subsumedUUIDs.contains(activePrompt.segmentUUID)
+                   subsumedUUIDs.contains(activePrompt.segmentUUID) || activePrompt.endSec <= mergedEnd
                 {
                     activePromptSegment = nil
                     decisions.append(.clearPrompt)
@@ -261,17 +337,18 @@ public struct SponsorBlockSkipController: Sendable, Equatable {
             }
         }
 
-        // Do not emit stale pre-seek mute/prompt decisions on the tick an auto-skip fires.
-        guard !didEmitAutoSkip else {
+        // Do not emit stale pre-seek mute/prompt decisions while an auto-skip seek is in flight.
+        guard !didEmitAutoSkip && pendingSeekTarget == nil else {
             return decisions
         }
 
         // 4. Mute segment enter / exit evaluation (`actionType == .mute`), preserving user mute state.
+        let effectiveUserMuted = hasExplicitManualMuteState ? isUserManuallyMuted : (telemetry.isMuted || isUserManuallyMuted)
         let matchingMute = matchingMuteSegment(at: currentTime, now: now)
         if let muteSegment = matchingMute {
             if activeMuteSegment == nil {
                 activeMuteSegment = muteSegment
-                if !(telemetry.isMuted || isUserManuallyMuted) {
+                if !effectiveUserMuted {
                     didInitiateMute = true
                     decisions.append(.setMuted(true, segment: muteSegment))
                 } else {
@@ -279,7 +356,8 @@ public struct SponsorBlockSkipController: Sendable, Equatable {
                 }
             } else if activeMuteSegment?.segmentUUID != muteSegment.segmentUUID {
                 activeMuteSegment = muteSegment
-                if didInitiateMute {
+                if didInitiateMute || !effectiveUserMuted {
+                    didInitiateMute = true
                     decisions.append(.setMuted(true, segment: muteSegment))
                 }
             }
@@ -310,8 +388,14 @@ public struct SponsorBlockSkipController: Sendable, Equatable {
     /// Activates the manual-scrub grace lock (`manualSeekGraceSec`) for every segment covering `timeSec`.
     public mutating func recordManualScrub(to timeSec: Double, now: TimeInterval) {
         guard timeSec.isFinite, timeSec >= 0 else { return }
+        hasUserScrubbedSinceReset = true
+        hasSettledInitialStart = true
+        preStartSuppressedUUIDs.removeAll()
+        lastEvaluatedTelemetry = nil
         pendingSeekTarget = nil
         pendingSeekExpiresAt = 0
+        pendingSeekSegmentUUIDs.removeAll()
+        activePendingSeekToken = 0
         let expiry = now + manualSeekGraceSec
         for segment in segments where segment.startSec <= timeSec && timeSec < segment.endSec {
             graceLockExpiries[segment.segmentUUID] = max(graceLockExpiries[segment.segmentUUID] ?? 0, expiry)
@@ -321,6 +405,7 @@ public struct SponsorBlockSkipController: Sendable, Equatable {
     /// Records an explicit user mute/unmute command so exiting a SponsorBlock mute segment
     /// will not overwrite the user's chosen mute state.
     public mutating func recordManualMute(isMuted: Bool) {
+        hasExplicitManualMuteState = true
         isUserManuallyMuted = isMuted
         didInitiateMute = false
     }
@@ -352,8 +437,12 @@ public struct SponsorBlockSkipController: Sendable, Equatable {
         )
         lastSkippedEvent = event
         lastSkippedSegmentUUIDs = [segment.segmentUUID]
+        skipAttemptCounts[segment.segmentUUID, default: 0] += 1
         pendingSeekTarget = effectiveEnd
         pendingSeekExpiresAt = now + Self.pendingSeekTimeoutSec
+        pendingSeekSegmentUUIDs = [segment.segmentUUID]
+        nextSeekToken &+= 1
+        activePendingSeekToken = nextSeekToken
         return .seekTo(seconds: effectiveEnd, event: event)
     }
 
@@ -364,10 +453,16 @@ public struct SponsorBlockSkipController: Sendable, Equatable {
             return nil
         }
         let undoneUUIDs = lastSkippedSegmentUUIDs.union([event.segmentUUID])
+        hasUserScrubbedSinceReset = true
+        hasSettledInitialStart = true
+        preStartSuppressedUUIDs.removeAll()
+        lastEvaluatedTelemetry = nil
         lastSkippedEvent = nil
         lastSkippedSegmentUUIDs.removeAll()
         pendingSeekTarget = nil
         pendingSeekExpiresAt = 0
+        pendingSeekSegmentUUIDs.removeAll()
+        activePendingSeekToken = 0
 
         skippedSegmentUUIDs.formUnion(undoneUUIDs)
 
@@ -386,6 +481,14 @@ public struct SponsorBlockSkipController: Sendable, Equatable {
     }
 
     // MARK: - Private Helpers
+
+    private mutating func rollbackPendingSeekUUIDsForRetry() {
+        for uuid in pendingSeekSegmentUUIDs {
+            if (skipAttemptCounts[uuid] ?? 0) < Self.maxSkipAttemptsPerSegment {
+                skippedSegmentUUIDs.remove(uuid)
+            }
+        }
+    }
 
     private struct CoalescedAutoSkip {
         let primary: SponsorSegment
@@ -413,6 +516,7 @@ public struct SponsorBlockSkipController: Sendable, Equatable {
             segment.actionType == .skip
                 && behavior(for: segment.category) == .autoSkip
                 && !skippedSegmentUUIDs.contains(segment.segmentUUID)
+                && !preStartSuppressedUUIDs.contains(segment.segmentUUID)
                 && !isGraceLocked(segment.segmentUUID, at: now)
                 && isWithinSkipEntryWindow(timeSec, segment: segment)
         }
@@ -434,6 +538,7 @@ public struct SponsorBlockSkipController: Sendable, Equatable {
                       segment.actionType == .skip,
                       behavior(for: segment.category) == .autoSkip,
                       !skippedSegmentUUIDs.contains(segment.segmentUUID),
+                      !preStartSuppressedUUIDs.contains(segment.segmentUUID),
                       !isGraceLocked(segment.segmentUUID, at: now),
                       segment.endSec > segment.startSec,
                       segment.startSec <= mergedEnd + Self.skipTailGuardSec
@@ -473,6 +578,7 @@ public struct SponsorBlockSkipController: Sendable, Equatable {
             segment.actionType == .skip
                 && behavior(for: segment.category) == .promptToSkip
                 && !skippedSegmentUUIDs.contains(segment.segmentUUID)
+                && !preStartSuppressedUUIDs.contains(segment.segmentUUID)
                 && !isGraceLocked(segment.segmentUUID, at: now)
                 && isWithinSkipEntryWindow(timeSec, segment: segment)
         }

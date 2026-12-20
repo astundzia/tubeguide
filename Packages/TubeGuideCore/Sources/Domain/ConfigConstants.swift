@@ -16,6 +16,14 @@ public enum ConfigConstants {
     public static let epgPastHorizonSec: Int = 7200
     /// Pre-scheduled future guide window (24 hours).
     public static let epgFutureHorizonSec: Int = 86400
+    /// Periodic background cadence to auto-refresh and top up the rolling EPG guide (30 minutes).
+    public static let epgAutoRefreshIntervalSec: Int = 1800
+    /// Remaining queue threshold below which the guide refreshes faster to avoid running empty (3 hours).
+    public static let epgLowQueueThresholdSec: Int = 3 * 3600
+    /// Polling interval used to inspect remaining guide queue depth for low-queue fast refresh (5 minutes).
+    public static let epgLowQueueCheckIntervalSec: Int = 300
+    /// Minimum cooldown between consecutive low-queue top-up passes so small themes never spin (5 minutes).
+    public static let epgLowQueueRefreshCooldownSec: Int = 300
     /// Minimum hours before an unwatched video can reappear.
     public static let scheduleDedupHours: Int = 72
     /// Minimum eligible videos before recency window steps out one tier.
@@ -29,7 +37,17 @@ public enum ConfigConstants {
     /// Discovery `search.list` cache TTL (48 hours).
     public static let discoveryCacheTTLSec: Int = 48 * 3600
     /// Non-blocking HTTP timeout for SponsorBlock segment lookups (ms).
-    public static let sponsorBlockTimeoutMs: Int = 2000
+    public static let sponsorBlockTimeoutMs: Int = 6000
+    /// Maximum number of transient retry attempts for SponsorBlock lookups.
+    public static let sponsorBlockMaxRetries: Int = 2
+    /// Cache TTL (seconds) for empty/404 SponsorBlock lookups on mature videos (30 minutes).
+    public static let sponsorBlockEmptyCacheTTLSec: Int = 1800
+    /// Cache TTL (seconds) for SponsorBlock lookups on videos uploaded within `sponsorBlockRecentUploadAgeSec` (5 minutes).
+    public static let sponsorBlockRecentUploadTTLSec: Int = 300
+    /// Age threshold (seconds) below which a video is considered a recent upload whose segments may still be arriving (48 hours).
+    public static let sponsorBlockRecentUploadAgeSec: Int = 48 * 3600
+    /// Cache TTL (seconds) for mature videos that already have full-category SponsorBlock segments cached (7 days).
+    public static let sponsorBlockPopulatedCacheTTLSec: Int = 7 * 86400
     /// Grace window after manual scrub into a skipped segment (seconds).
     public static let sponsorBlockManualSeekGraceSec: Int = 10
     /// Default broadcast loudness normalization target (-16.0 LUFS; -14.0 in Night Mode).

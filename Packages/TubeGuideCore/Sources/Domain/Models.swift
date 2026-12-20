@@ -81,7 +81,10 @@ public struct Theme: Sendable, Codable, Equatable, Hashable, Identifiable {
     }
 
     public var formattedChannelNumber: String {
-        String(format: "CH %02d", channelNumber)
+        if channelNumber >= 0 && channelNumber < 10 {
+            return "CH 0\(channelNumber)"
+        }
+        return "CH \(channelNumber)"
     }
 }
 
@@ -285,6 +288,65 @@ public struct SponsorSegment: Sendable, Codable, Equatable, Hashable, Identifiab
 
     public var durationSec: Double {
         max(0, endSec - startSec)
+    }
+
+    /// Whether this segment has a non-empty time span actionable for skip/mute/scrubbar rendering
+    /// (excludes unhandled zero-span `.full` and `.poi` markers).
+    public var isActionableRange: Bool {
+        (actionType == .skip || actionType == .mute)
+            && startSec.isFinite
+            && endSec.isFinite
+            && endSec > startSec
+    }
+}
+
+/// Persisted SponsorBlock fetch metadata enabling TTL-based re-checks for recent uploads,
+/// empty/404 responses, and legacy partial-category caches.
+public struct SponsorSegmentFetchMetadata: Sendable, Codable, Equatable, Hashable {
+    public var videoId: String
+    public var fetchedAt: Int
+    public var segmentCount: Int
+    public var queriedAllCategories: Bool
+
+    public init(
+        videoId: String,
+        fetchedAt: Int,
+        segmentCount: Int,
+        queriedAllCategories: Bool = true
+    ) {
+        self.videoId = videoId
+        self.fetchedAt = fetchedAt
+        self.segmentCount = max(0, segmentCount)
+        self.queriedAllCategories = queriedAllCategories
+    }
+}
+
+/// Shared SponsorBlock cache freshness policy used by macOS, tvOS, and EPG scheduling.
+public enum SponsorBlockCachePolicy {
+    /// Returns `true` when the video's SponsorBlock cache is absent, was fetched with an incomplete
+    /// category subset, or has expired based on video age and whether segments were previously found.
+    public static func shouldFetch(
+        videoPublishedAt: Int,
+        cachedSegments: [SponsorSegment],
+        metadata: SponsorSegmentFetchMetadata?,
+        now: Int
+    ) -> Bool {
+        guard let metadata else {
+            return true
+        }
+        if !metadata.queriedAllCategories {
+            return true
+        }
+        let ageSinceFetch = max(0, now - metadata.fetchedAt)
+        let videoAge = max(0, now - videoPublishedAt)
+        if videoPublishedAt > 0 && videoAge < ConfigConstants.sponsorBlockRecentUploadAgeSec {
+            return ageSinceFetch >= ConfigConstants.sponsorBlockRecentUploadTTLSec
+        }
+        let hasActionableSegments = cachedSegments.contains(where: \.isActionableRange)
+        if !hasActionableSegments || metadata.segmentCount == 0 {
+            return ageSinceFetch >= ConfigConstants.sponsorBlockEmptyCacheTTLSec
+        }
+        return ageSinceFetch >= ConfigConstants.sponsorBlockPopulatedCacheTTLSec
     }
 }
 
@@ -705,7 +767,13 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
     public var resumePartiallyWatchedVideos: Bool
     public var skipEndScreenEnabled: Bool
     public var skipEndScreenLeadSeconds: Int
+    public var skipEndScreenLeadMs: Int
     public var maxNormalizationBoostDb: Double
+
+    /// Default end-screen skip lead time in milliseconds (400 ms trims only the final fraction of a second).
+    public static let defaultSkipEndScreenLeadMs: Int = 400
+    public static let minSkipEndScreenLeadMs: Int = 100
+    public static let maxSkipEndScreenLeadMs: Int = 15_000
 
     public static let defaultSponsorBlockRules: [SponsorCategory: SponsorCategoryBehavior] = [
         .sponsor: .autoSkip,
@@ -739,17 +807,19 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
         epgZoomPointsPerMinute: Double = ConfigConstants.defaultEPGZoomPointsPerMinute,
         launchAtLogin: Bool = false,
         cloudKitSyncEnabled: Bool = true,
-        syncAuthSessionsViaICloud: Bool = true,
+        syncAuthSessionsViaICloud: Bool = false,
         resumePartiallyWatchedVideos: Bool = true,
         skipEndScreenEnabled: Bool = true,
-        skipEndScreenLeadSeconds: Int = 5,
+        skipEndScreenLeadSeconds: Int? = nil,
+        skipEndScreenLeadMs: Int? = nil,
         maxNormalizationBoostDb: Double = 6.0
     ) {
         self.doNotReplayWatched = doNotReplayWatched
         self.recordWatchHistory = recordWatchHistory
         self.watchedThresholdPct = min(100, max(5, watchedThresholdPct))
         self.viewPriority = viewPriority
-        self.preferSubscribedRatio = min(1.0, max(0.0, preferSubscribedRatio))
+        let safeRatio = preferSubscribedRatio.isFinite ? preferSubscribedRatio : 0.80
+        self.preferSubscribedRatio = min(1.0, max(0.0, safeRatio))
         self.dynamicCreatorVariety = dynamicCreatorVariety
         self.recencyWindow = recencyWindow
         self.defaultQuality = defaultQuality
@@ -769,7 +839,18 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
         self.syncAuthSessionsViaICloud = syncAuthSessionsViaICloud
         self.resumePartiallyWatchedVideos = resumePartiallyWatchedVideos
         self.skipEndScreenEnabled = skipEndScreenEnabled
-        self.skipEndScreenLeadSeconds = min(30, max(1, skipEndScreenLeadSeconds))
+        let resolvedLeadMs: Int
+        if let skipEndScreenLeadMs {
+            resolvedLeadMs = skipEndScreenLeadMs
+        } else if let skipEndScreenLeadSeconds {
+            let safeSec = min(15, max(0, skipEndScreenLeadSeconds))
+            resolvedLeadMs = safeSec * 1000
+        } else {
+            resolvedLeadMs = Self.defaultSkipEndScreenLeadMs
+        }
+        self.skipEndScreenLeadMs = min(Self.maxSkipEndScreenLeadMs, max(Self.minSkipEndScreenLeadMs, resolvedLeadMs))
+        let resolvedLeadSec = skipEndScreenLeadSeconds ?? max(1, Int((Double(self.skipEndScreenLeadMs) / 1000.0).rounded()))
+        self.skipEndScreenLeadSeconds = min(15, max(1, resolvedLeadSec))
         let safeMaxBoost = maxNormalizationBoostDb.isFinite ? maxNormalizationBoostDb : 6.0
         self.maxNormalizationBoostDb = min(ConfigConstants.audioNormMaxMakeupGainDb, max(0.0, safeMaxBoost))
     }
@@ -799,7 +880,86 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
         case resumePartiallyWatchedVideos
         case skipEndScreenEnabled
         case skipEndScreenLeadSeconds
+        case skipEndScreenLeadMs
         case maxNormalizationBoostDb
+    }
+
+    private static func decodeLossyEnum<E: RawRepresentable>(
+        _ type: E.Type,
+        from container: KeyedDecodingContainer<CodingKeys>,
+        forKey key: CodingKeys,
+        default fallback: E
+    ) -> E where E.RawValue == String {
+        guard container.contains(key) else { return fallback }
+        guard let raw = try? container.decodeIfPresent(String.self, forKey: key),
+              let parsed = E(rawValue: raw) else {
+            return fallback
+        }
+        return parsed
+    }
+
+    private static func decodeLossyIntEnum<E: RawRepresentable>(
+        _ type: E.Type,
+        from container: KeyedDecodingContainer<CodingKeys>,
+        forKey key: CodingKeys,
+        default fallback: E
+    ) -> E where E.RawValue == Int {
+        guard container.contains(key) else { return fallback }
+        guard let raw = try? container.decodeIfPresent(Int.self, forKey: key),
+              let parsed = E(rawValue: raw) else {
+            return fallback
+        }
+        return parsed
+    }
+
+    private static func decodeLossyAudioOverrides(
+        from container: KeyedDecodingContainer<CodingKeys>,
+        default fallback: [String: AudioNormalizationMode]
+    ) -> [String: AudioNormalizationMode] {
+        guard container.contains(.perThemeAudioOverrides) else { return fallback }
+        guard let rawMap = try? container.decodeIfPresent([String: String].self, forKey: .perThemeAudioOverrides) else {
+            return fallback
+        }
+        var result: [String: AudioNormalizationMode] = [:]
+        result.reserveCapacity(rawMap.count)
+        for (themeId, rawMode) in rawMap {
+            if let mode = AudioNormalizationMode(rawValue: rawMode) {
+                result[themeId] = mode
+            }
+        }
+        return result
+    }
+
+    private static func decodeLossySponsorBlockRules(
+        from container: KeyedDecodingContainer<CodingKeys>,
+        default fallback: [SponsorCategory: SponsorCategoryBehavior]
+    ) -> [SponsorCategory: SponsorCategoryBehavior] {
+        guard container.contains(.sponsorBlockCategoryRules) else { return fallback }
+        // Support both flat alternating JSON array (Swift's default `[Enum: Enum]` wire format)
+        // and JSON object `[String: String]`, skipping any unknown future enum cases cleanly.
+        if let flatPairs = try? container.decodeIfPresent([String].self, forKey: .sponsorBlockCategoryRules) {
+            var rules: [SponsorCategory: SponsorCategoryBehavior] = [:]
+            var idx = 0
+            while idx + 1 < flatPairs.count {
+                if let category = SponsorCategory(rawValue: flatPairs[idx]),
+                   let behavior = SponsorCategoryBehavior(rawValue: flatPairs[idx + 1]) {
+                    rules[category] = behavior
+                }
+                idx += 2
+            }
+            return rules
+        }
+        if let rawDict = try? container.decodeIfPresent([String: String].self, forKey: .sponsorBlockCategoryRules) {
+            var rules: [SponsorCategory: SponsorCategoryBehavior] = [:]
+            for (rawCat, rawBehavior) in rawDict {
+                if let category = SponsorCategory(rawValue: rawCat),
+                   let behavior = SponsorCategoryBehavior(rawValue: rawBehavior) {
+                    rules[category] = behavior
+                }
+            }
+            return rules
+        }
+        return fallback
     }
 
     public init(from decoder: Decoder) throws {
@@ -809,20 +969,30 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
         self.recordWatchHistory = try container.decodeIfPresent(Bool.self, forKey: .recordWatchHistory) ?? defaults.recordWatchHistory
         let rawThreshold = try container.decodeIfPresent(Int.self, forKey: .watchedThresholdPct) ?? defaults.watchedThresholdPct
         self.watchedThresholdPct = min(100, max(5, rawThreshold))
-        self.viewPriority = try container.decodeIfPresent(ViewPriorityLevel.self, forKey: .viewPriority) ?? defaults.viewPriority
+        self.viewPriority = Self.decodeLossyIntEnum(ViewPriorityLevel.self, from: container, forKey: .viewPriority, default: defaults.viewPriority)
         let ratio = try container.decodeIfPresent(Double.self, forKey: .preferSubscribedRatio) ?? defaults.preferSubscribedRatio
-        self.preferSubscribedRatio = min(1.0, max(0.0, ratio))
+        self.preferSubscribedRatio = ratio.isFinite ? min(1.0, max(0.0, ratio)) : defaults.preferSubscribedRatio
         self.dynamicCreatorVariety = try container.decodeIfPresent(Bool.self, forKey: .dynamicCreatorVariety) ?? defaults.dynamicCreatorVariety
-        self.recencyWindow = try container.decodeIfPresent(RecencyWindow.self, forKey: .recencyWindow) ?? defaults.recencyWindow
-        self.defaultQuality = try container.decodeIfPresent(VideoQualityPreference.self, forKey: .defaultQuality) ?? defaults.defaultQuality
-        self.audioNormalizationMode = try container.decodeIfPresent(AudioNormalizationMode.self, forKey: .audioNormalizationMode) ?? defaults.audioNormalizationMode
-        self.speechEnhancementMode = try container.decodeIfPresent(SpeechEnhancementMode.self, forKey: .speechEnhancementMode) ?? defaults.speechEnhancementMode
-        self.perThemeAudioOverrides = try container.decodeIfPresent([String: AudioNormalizationMode].self, forKey: .perThemeAudioOverrides) ?? defaults.perThemeAudioOverrides
+        self.recencyWindow = Self.decodeLossyEnum(RecencyWindow.self, from: container, forKey: .recencyWindow, default: defaults.recencyWindow)
+        self.defaultQuality = Self.decodeLossyEnum(VideoQualityPreference.self, from: container, forKey: .defaultQuality, default: defaults.defaultQuality)
+        self.audioNormalizationMode = Self.decodeLossyEnum(
+            AudioNormalizationMode.self,
+            from: container,
+            forKey: .audioNormalizationMode,
+            default: defaults.audioNormalizationMode
+        )
+        self.speechEnhancementMode = Self.decodeLossyEnum(
+            SpeechEnhancementMode.self,
+            from: container,
+            forKey: .speechEnhancementMode,
+            default: defaults.speechEnhancementMode
+        )
+        self.perThemeAudioOverrides = Self.decodeLossyAudioOverrides(from: container, default: defaults.perThemeAudioOverrides)
         self.launchFullScreenOnSelect = try container.decodeIfPresent(Bool.self, forKey: .launchFullScreenOnSelect) ?? defaults.launchFullScreenOnSelect
         self.continuousPlay = try container.decodeIfPresent(Bool.self, forKey: .continuousPlay) ?? defaults.continuousPlay
-        self.channelTuningMode = try container.decodeIfPresent(ChannelTuningMode.self, forKey: .channelTuningMode) ?? defaults.channelTuningMode
+        self.channelTuningMode = Self.decodeLossyEnum(ChannelTuningMode.self, from: container, forKey: .channelTuningMode, default: defaults.channelTuningMode)
         self.sponsorBlockEnabled = try container.decodeIfPresent(Bool.self, forKey: .sponsorBlockEnabled) ?? defaults.sponsorBlockEnabled
-        self.sponsorBlockCategoryRules = try container.decodeIfPresent([SponsorCategory: SponsorCategoryBehavior].self, forKey: .sponsorBlockCategoryRules) ?? defaults.sponsorBlockCategoryRules
+        self.sponsorBlockCategoryRules = Self.decodeLossySponsorBlockRules(from: container, default: defaults.sponsorBlockCategoryRules)
         let rawPoll = try container.decodeIfPresent(Int.self, forKey: .rssPollIntervalSec) ?? defaults.rssPollIntervalSec
         self.rssPollIntervalSec = min(86_400, max(60, rawPoll))
         let rawZoom = try container.decodeIfPresent(Double.self, forKey: .epgZoomPointsPerMinute) ?? defaults.epgZoomPointsPerMinute
@@ -834,12 +1004,61 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
         self.syncAuthSessionsViaICloud = try container.decodeIfPresent(Bool.self, forKey: .syncAuthSessionsViaICloud) ?? defaults.syncAuthSessionsViaICloud
         self.resumePartiallyWatchedVideos = try container.decodeIfPresent(Bool.self, forKey: .resumePartiallyWatchedVideos) ?? defaults.resumePartiallyWatchedVideos
         self.skipEndScreenEnabled = try container.decodeIfPresent(Bool.self, forKey: .skipEndScreenEnabled) ?? defaults.skipEndScreenEnabled
-        let rawLead = try container.decodeIfPresent(Int.self, forKey: .skipEndScreenLeadSeconds) ?? defaults.skipEndScreenLeadSeconds
-        self.skipEndScreenLeadSeconds = min(30, max(1, rawLead))
+        if let rawLeadMs = try container.decodeIfPresent(Int.self, forKey: .skipEndScreenLeadMs) {
+            self.skipEndScreenLeadMs = min(Self.maxSkipEndScreenLeadMs, max(Self.minSkipEndScreenLeadMs, rawLeadMs))
+            let rawLeadSec = try container.decodeIfPresent(Int.self, forKey: .skipEndScreenLeadSeconds)
+                ?? max(1, Int((Double(self.skipEndScreenLeadMs) / 1000.0).rounded()))
+            self.skipEndScreenLeadSeconds = min(15, max(1, rawLeadSec))
+        } else {
+            // Migrate legacy settings JSON (which stored the old 5s default without millisecond precision)
+            // cleanly to the default millisecond lead so videos no longer lose their final seconds.
+            self.skipEndScreenLeadMs = Self.defaultSkipEndScreenLeadMs
+            self.skipEndScreenLeadSeconds = 1
+        }
         let rawMaxBoost = try container.decodeIfPresent(Double.self, forKey: .maxNormalizationBoostDb) ?? defaults.maxNormalizationBoostDb
         self.maxNormalizationBoostDb = rawMaxBoost.isFinite
             ? min(ConfigConstants.audioNormMaxMakeupGainDb, max(0.0, rawMaxBoost))
             : defaults.maxNormalizationBoostDb
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(doNotReplayWatched, forKey: .doNotReplayWatched)
+        try container.encode(recordWatchHistory, forKey: .recordWatchHistory)
+        try container.encode(watchedThresholdPct, forKey: .watchedThresholdPct)
+        try container.encode(viewPriority, forKey: .viewPriority)
+        try container.encode(preferSubscribedRatio, forKey: .preferSubscribedRatio)
+        try container.encode(dynamicCreatorVariety, forKey: .dynamicCreatorVariety)
+        try container.encode(recencyWindow, forKey: .recencyWindow)
+        try container.encode(defaultQuality, forKey: .defaultQuality)
+        try container.encode(audioNormalizationMode, forKey: .audioNormalizationMode)
+        try container.encode(speechEnhancementMode, forKey: .speechEnhancementMode)
+        try container.encode(perThemeAudioOverrides, forKey: .perThemeAudioOverrides)
+        try container.encode(launchFullScreenOnSelect, forKey: .launchFullScreenOnSelect)
+        try container.encode(continuousPlay, forKey: .continuousPlay)
+        try container.encode(channelTuningMode, forKey: .channelTuningMode)
+        try container.encode(sponsorBlockEnabled, forKey: .sponsorBlockEnabled)
+        // Encode deterministically sorted by SponsorCategory.rawValue as an alternating
+        // [category, behavior] JSON array so output is byte-for-byte stable across runs
+        // and 100% wire-compatible with older Swift Dictionary Codable builds.
+        let sortedRules = sponsorBlockCategoryRules.sorted { $0.key.rawValue < $1.key.rawValue }
+        var flatRules: [String] = []
+        flatRules.reserveCapacity(sortedRules.count * 2)
+        for (category, behavior) in sortedRules {
+            flatRules.append(category.rawValue)
+            flatRules.append(behavior.rawValue)
+        }
+        try container.encode(flatRules, forKey: .sponsorBlockCategoryRules)
+        try container.encode(rssPollIntervalSec, forKey: .rssPollIntervalSec)
+        try container.encode(epgZoomPointsPerMinute, forKey: .epgZoomPointsPerMinute)
+        try container.encode(launchAtLogin, forKey: .launchAtLogin)
+        try container.encode(cloudKitSyncEnabled, forKey: .cloudKitSyncEnabled)
+        try container.encode(syncAuthSessionsViaICloud, forKey: .syncAuthSessionsViaICloud)
+        try container.encode(resumePartiallyWatchedVideos, forKey: .resumePartiallyWatchedVideos)
+        try container.encode(skipEndScreenEnabled, forKey: .skipEndScreenEnabled)
+        try container.encode(skipEndScreenLeadSeconds, forKey: .skipEndScreenLeadSeconds)
+        try container.encode(skipEndScreenLeadMs, forKey: .skipEndScreenLeadMs)
+        try container.encode(maxNormalizationBoostDb, forKey: .maxNormalizationBoostDb)
     }
 
     public func effectiveAudioMode(for themeId: String?) -> AudioNormalizationMode {
@@ -862,6 +1081,24 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
             (sponsorBlockCategoryRules[category] ?? .off) != .off
         }
     }
+
+    /// Segments visible in EPG badges and timeline scrub bars under the current SponsorBlock rules
+    /// (excludes `.off` categories, disabled SponsorBlock, and non-ranged `.full`/`.poi` markers).
+    public func visibleSponsorSegments(in segments: [SponsorSegment]) -> [SponsorSegment] {
+        guard sponsorBlockEnabled else { return [] }
+        return segments.filter { segment in
+            segment.isActionableRange
+                && (sponsorBlockCategoryRules[segment.category] ?? .off) != .off
+        }
+    }
+
+    public func hasVisibleSponsorSegments(in segments: [SponsorSegment]) -> Bool {
+        guard sponsorBlockEnabled else { return false }
+        return segments.contains { segment in
+            segment.isActionableRange
+                && (sponsorBlockCategoryRules[segment.category] ?? .off) != .off
+        }
+    }
 }
 
 /// Persisted registry of video IDs played in TubeGuide while "Don't Record Watch History"
@@ -871,8 +1108,20 @@ public enum PausedWatchHistoryRegistry {
     public static let settingKey = "paused_watch_ignored_video_ids"
     public static let maxStoredEntries = 2_000
 
+    private static func decodeIds(from valueJSON: String?) -> (ids: [String], wasCorrupt: Bool) {
+        guard let valueJSON, !valueJSON.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return ([], false)
+        }
+        guard let data = valueJSON.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode([String].self, from: data) else {
+            return ([], true)
+        }
+        return (decoded, false)
+    }
+
     private static func loadStrict(from store: any SettingsRepository) async throws -> [String] {
-        guard let row = try await store.fetchSetting(key: settingKey) else {
+        guard let row = try await store.fetchSetting(key: settingKey),
+              !row.valueJSON.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return []
         }
         guard let data = row.valueJSON.data(using: .utf8) else {
@@ -890,44 +1139,72 @@ public enum PausedWatchHistoryRegistry {
     }
 
     @discardableResult
-    public static func add(videoId: String, in store: any SettingsRepository, now: Int) async -> Set<String> {
+    public static func addStrict(videoId: String, in store: any SettingsRepository, now: Int) async throws -> Set<String> {
         let trimmed = videoId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let loaded = try? await loadStrict(from: store) else {
-            return []
-        }
-        var ids = loaded
-        guard !trimmed.isEmpty else { return Set(ids) }
-        if !ids.contains(trimmed) {
-            ids.append(trimmed)
-            if ids.count > maxStoredEntries {
-                ids.removeFirst(ids.count - maxStoredEntries)
+        let resultingJSON = try await store.updateSetting(key: settingKey, now: now) { existingJSON in
+            var (ids, wasCorrupt) = decodeIds(from: existingJSON)
+            var changed = wasCorrupt
+            if !trimmed.isEmpty, !ids.contains(trimmed) {
+                ids.append(trimmed)
+                if ids.count > maxStoredEntries {
+                    ids.removeFirst(ids.count - maxStoredEntries)
+                }
+                changed = true
             }
-            await persist(ids, in: store, now: now)
+            guard changed else { return nil }
+            let data = try JSONEncoder().encode(ids)
+            guard let json = String(data: data, encoding: .utf8) else {
+                throw DomainError.persistenceError("Failed to encode paused watch registry.")
+            }
+            return json
         }
-        return Set(ids)
+        return Set(decodeIds(from: resultingJSON).ids)
     }
 
     @discardableResult
-    public static func remove(videoId: String, in store: any SettingsRepository, now: Int) async -> Set<String> {
+    public static func removeStrict(videoId: String, in store: any SettingsRepository, now: Int) async throws -> Set<String> {
         let trimmed = videoId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let loaded = try? await loadStrict(from: store) else {
-            return []
+        let resultingJSON = try await store.updateSetting(key: settingKey, now: now) { existingJSON in
+            var (ids, wasCorrupt) = decodeIds(from: existingJSON)
+            let before = ids.count
+            ids.removeAll { $0 == trimmed }
+            let changed = wasCorrupt || ids.count != before
+            guard changed else { return nil }
+            let data = try JSONEncoder().encode(ids)
+            guard let json = String(data: data, encoding: .utf8) else {
+                throw DomainError.persistenceError("Failed to encode paused watch registry.")
+            }
+            return json
         }
-        var ids = loaded
-        let before = ids.count
-        ids.removeAll { $0 == trimmed }
-        if ids.count != before {
-            await persist(ids, in: store, now: now)
-        }
-        return Set(ids)
+        return Set(decodeIds(from: resultingJSON).ids)
     }
 
-    private static func persist(_ ids: [String], in store: any SettingsRepository, now: Int) async {
-        guard let data = try? JSONEncoder().encode(ids),
-              let json = String(data: data, encoding: .utf8) else {
-            return
+    @discardableResult
+    public static func add(
+        videoId: String,
+        in store: any SettingsRepository,
+        now: Int,
+        preserving fallback: Set<String> = []
+    ) async -> Set<String> {
+        do {
+            return try await addStrict(videoId: videoId, in: store, now: now)
+        } catch {
+            return fallback
         }
-        try? await store.saveSetting(key: settingKey, valueJSON: json, updatedAt: now)
+    }
+
+    @discardableResult
+    public static func remove(
+        videoId: String,
+        in store: any SettingsRepository,
+        now: Int,
+        preserving fallback: Set<String> = []
+    ) async -> Set<String> {
+        do {
+            return try await removeStrict(videoId: videoId, in: store, now: now)
+        } catch {
+            return fallback
+        }
     }
 }
 
@@ -1000,13 +1277,24 @@ public enum PlaybackResumeStore: Sendable {
         }
     }
 
+    private static func decodeMap(from valueJSON: String?) -> (map: [String: Entry], wasCorrupt: Bool) {
+        guard let valueJSON, !valueJSON.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return ([:], false)
+        }
+        guard let data = valueJSON.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode([String: Entry].self, from: data) else {
+            return ([:], true)
+        }
+        return (decoded, false)
+    }
+
     public static func loadAll(from store: any SettingsRepository) async -> [String: Entry] {
         (try? await loadAllStrict(from: store)) ?? [:]
     }
 
     private static func loadAllStrict(from store: any SettingsRepository) async throws -> [String: Entry] {
         guard let row = try await store.fetchSetting(key: settingKey),
-              !row.valueJSON.isEmpty,
+              !row.valueJSON.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let data = row.valueJSON.data(using: .utf8) else {
             return [:]
         }
@@ -1026,28 +1314,37 @@ public enum PlaybackResumeStore: Sendable {
         in store: any SettingsRepository
     ) async {
         guard !videoId.isEmpty, positionSec >= 5 else { return }
-        guard var map = try? await loadAllStrict(from: store) else { return }
-        map[videoId] = Entry(positionSec: positionSec, durationSec: durationSec, updatedAt: now)
-        if map.count > maxEntries {
-            let sortedKeys = map.sorted { $0.value.updatedAt > $1.value.updatedAt }
-            map = Dictionary(uniqueKeysWithValues: sortedKeys.prefix(maxEntries).map { ($0.key, $0.value) })
+        _ = try? await store.updateSetting(key: settingKey, now: now) { existingJSON in
+            var (map, _) = decodeMap(from: existingJSON)
+            map[videoId] = Entry(positionSec: positionSec, durationSec: durationSec, updatedAt: now)
+            if map.count > maxEntries {
+                let sortedKeys = map.sorted { $0.value.updatedAt > $1.value.updatedAt }
+                map = Dictionary(uniqueKeysWithValues: sortedKeys.prefix(maxEntries).map { ($0.key, $0.value) })
+            }
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            let data = try encoder.encode(map)
+            guard let json = String(data: data, encoding: .utf8) else {
+                throw DomainError.persistenceError("Failed to encode playback resume store.")
+            }
+            return json
         }
-        await persist(map, in: store, now: now)
     }
 
     public static func remove(videoId: String, now: Int, in store: any SettingsRepository) async {
         guard !videoId.isEmpty else { return }
-        guard var map = try? await loadAllStrict(from: store) else { return }
-        guard map.removeValue(forKey: videoId) != nil else { return }
-        await persist(map, in: store, now: now)
-    }
-
-    private static func persist(_ map: [String: Entry], in store: any SettingsRepository, now: Int) async {
-        guard let data = try? JSONEncoder().encode(map),
-              let json = String(data: data, encoding: .utf8) else {
-            return
+        _ = try? await store.updateSetting(key: settingKey, now: now) { existingJSON in
+            var (map, wasCorrupt) = decodeMap(from: existingJSON)
+            let removed = map.removeValue(forKey: videoId) != nil
+            guard removed || wasCorrupt else { return nil }
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            let data = try encoder.encode(map)
+            guard let json = String(data: data, encoding: .utf8) else {
+                throw DomainError.persistenceError("Failed to encode playback resume store.")
+            }
+            return json
         }
-        try? await store.saveSetting(key: settingKey, valueJSON: json, updatedAt: now)
     }
 }
 
@@ -1114,20 +1411,100 @@ public struct SyncedHTTPCookie: Sendable, Codable, Equatable, Hashable {
         self.sameSitePolicy = sameSitePolicy
     }
 
-    /// Strict domain allowlist ensuring only YouTube & Google session cookies are ever exported or imported.
+    /// Strict RFC DNS hostname allowlist ensuring ONLY `.youtube.com` / `youtube.com` cookies
+    /// are ever exported or imported (never `.google.com` or malformed domains).
+    public static func normalizedAllowedYouTubeDomain(_ domain: String) -> String? {
+        guard !domain.isEmpty, domain == domain.trimmingCharacters(in: .whitespacesAndNewlines) else {
+            return nil
+        }
+        let lowercased = domain.lowercased()
+        let hasLeadingDot = lowercased.hasPrefix(".")
+        let host = hasLeadingDot ? String(lowercased.dropFirst()) : lowercased
+        guard !host.isEmpty, !host.hasPrefix("."), !host.hasSuffix("."), host.utf8.count <= 253 else {
+            return nil
+        }
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard labels.count >= 2 else { return nil }
+        for label in labels {
+            guard !label.isEmpty, label.utf8.count <= 63 else { return nil }
+            guard let first = label.utf8.first, let last = label.utf8.last,
+                  first != 0x2D, last != 0x2D else { // no leading/trailing '-'
+                return nil
+            }
+            for byte in label.utf8 {
+                let isLowerAlpha = (byte >= 0x61 && byte <= 0x7A)
+                let isDigit = (byte >= 0x30 && byte <= 0x39)
+                let isHyphen = (byte == 0x2D)
+                guard isLowerAlpha || isDigit || isHyphen else { return nil }
+            }
+        }
+        guard host == "youtube.com" || host.hasSuffix(".youtube.com") else {
+            return nil
+        }
+        return hasLeadingDot ? ".\(host)" : host
+    }
+
     public static func isAllowedYouTubeSessionDomain(_ domain: String) -> Bool {
-        let normalized = domain.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalized.isEmpty else { return false }
-        let stripped = normalized.hasPrefix(".") ? String(normalized.dropFirst()) : normalized
-        return stripped == "youtube.com"
-            || stripped.hasSuffix(".youtube.com")
-            || stripped == "google.com"
-            || stripped.hasSuffix(".google.com")
+        normalizedAllowedYouTubeDomain(domain) != nil
     }
 
     public func isExpired(at now: Date = Date()) -> Bool {
         guard let expiresAt else { return false }
+        guard expiresAt.isFinite else { return true }
         return expiresAt <= now.timeIntervalSince1970
+    }
+}
+
+/// Shared canonical CloudSync record-name formatter so `SQLiteDatabaseStore` dirty-timestamp
+/// tracking and `CloudSyncRecordEnvelope` always produce identical keys.
+public enum SyncRecordKeyFormatter: Sendable {
+    public static let curationSettingsRecordName = "settings:curation_settings"
+
+    public static func themeRecordName(themeId: String) -> String {
+        "theme:\(escapeIdentifier(themeId))"
+    }
+
+    public static func themeChannelRecordName(themeId: String, channelId: String) -> String {
+        "themeChannel:\(escapeIdentifier(themeId)):\(escapeIdentifier(channelId))"
+    }
+
+    public static func blockedChannelRecordName(channelId: String) -> String {
+        "blockedChannel:\(escapeIdentifier(channelId))"
+    }
+
+    public static func themeExclusionRecordName(themeId: String, channelId: String) -> String {
+        "themeExclusion:\(escapeIdentifier(themeId)):\(escapeIdentifier(channelId))"
+    }
+
+    public static func watchLedgerRecordName(videoId: String) -> String {
+        "watchLedger:\(escapeIdentifier(videoId))"
+    }
+
+    /// Escapes delimiter (`:`), percent (`%`), and non-ASCII/control characters so composite
+    /// record names are injective and always satisfy CloudKit's ASCII record-name constraints.
+    public static func escapeIdentifier(_ raw: String) -> String {
+        var result = String()
+        result.reserveCapacity(raw.utf8.count)
+        for byte in raw.utf8 {
+            let isSafeUnescaped =
+                (byte >= 0x30 && byte <= 0x39) || // 0-9
+                (byte >= 0x41 && byte <= 0x5A) || // A-Z
+                (byte >= 0x61 && byte <= 0x7A) || // a-z
+                byte == 0x2D || // -
+                byte == 0x5F || // _
+                byte == 0x2E    // .
+            if isSafeUnescaped {
+                result.append(Character(UnicodeScalar(byte)))
+            } else {
+                result.append("%")
+                let hex = String(byte, radix: 16, uppercase: true)
+                if hex.count == 1 {
+                    result.append("0")
+                }
+                result.append(hex)
+            }
+        }
+        return result.isEmpty ? "empty" : result
     }
 }
 
@@ -1223,6 +1600,7 @@ public struct PlayerTelemetry: Sendable, Codable, Equatable {
     public var estimatedLUFS: Double
     public var contentLoudnessDb: Double?
     public var isUnavailable: Bool
+    public var isAdPlaying: Bool
 
     public init(
         videoId: String = "",
@@ -1236,7 +1614,8 @@ public struct PlayerTelemetry: Sendable, Codable, Equatable {
         loudnessGainDb: Double = 0,
         estimatedLUFS: Double = ConfigConstants.audioNormTargetLUFS,
         contentLoudnessDb: Double? = nil,
-        isUnavailable: Bool = false
+        isUnavailable: Bool = false,
+        isAdPlaying: Bool = false
     ) {
         self.videoId = videoId
         self.currentTimeSec = currentTimeSec
@@ -1250,6 +1629,7 @@ public struct PlayerTelemetry: Sendable, Codable, Equatable {
         self.estimatedLUFS = estimatedLUFS
         self.contentLoudnessDb = contentLoudnessDb
         self.isUnavailable = isUnavailable
+        self.isAdPlaying = isAdPlaying
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -1265,6 +1645,7 @@ public struct PlayerTelemetry: Sendable, Codable, Equatable {
         case estimatedLUFS
         case contentLoudnessDb
         case isUnavailable
+        case isAdPlaying
     }
 
     public init(from decoder: Decoder) throws {
@@ -1281,6 +1662,7 @@ public struct PlayerTelemetry: Sendable, Codable, Equatable {
         self.estimatedLUFS = try container.decodeIfPresent(Double.self, forKey: .estimatedLUFS) ?? ConfigConstants.audioNormTargetLUFS
         self.contentLoudnessDb = try container.decodeIfPresent(Double.self, forKey: .contentLoudnessDb)
         self.isUnavailable = try container.decodeIfPresent(Bool.self, forKey: .isUnavailable) ?? false
+        self.isAdPlaying = try container.decodeIfPresent(Bool.self, forKey: .isAdPlaying) ?? false
     }
 
     public var percentWatched: Int {

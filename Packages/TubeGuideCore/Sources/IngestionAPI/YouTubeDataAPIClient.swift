@@ -247,6 +247,7 @@ public actor YouTubeDataAPIClient: YouTubeDataAPIClienting {
 
         let existing = try await store.fetchVideos(ids: uniqueIds)
         let existingById = Dictionary(uniqueKeysWithValues: existing.map { ($0.videoId, $0) })
+        let nowUnix = clock.nowUnix
 
         var cached: [Video] = []
         var missingIds: [String] = []
@@ -256,7 +257,9 @@ public actor YouTubeDataAPIClient: YouTubeDataAPIClienting {
                     // Deleted/private/0s tombstone already recorded: skip API re-query (0 quota).
                     continue
                 }
-                if stored.rawDurationSec > 0 || stored.isLiveOrUpcoming {
+                let isFreshLiveOrUpcoming = stored.isLiveOrUpcoming
+                    && (nowUnix - stored.fetchedAt) < Self.liveOrUpcomingRecheckTTLSec
+                if stored.rawDurationSec > 0 || isFreshLiveOrUpcoming {
                     cached.append(stored)
                 } else {
                     missingIds.append(id)
@@ -343,13 +346,19 @@ public actor YouTubeDataAPIClient: YouTubeDataAPIClienting {
 
         let existingVideos = try await store.fetchVideos(ids: orderedVideoIds)
         var videosById = Dictionary(uniqueKeysWithValues: existingVideos.map { ($0.videoId, $0) })
+        let nowUnix = clock.nowUnix
 
         for videoId in orderedVideoIds {
             let existing = videosById[videoId]
             if existing?.isUnavailable == true {
                 continue
             }
-            let needsEnrichment = (existing == nil) || (existing?.rawDurationSec == 0 && existing?.isLiveOrUpcoming == false)
+            let isStaleLiveOrUpcoming = existing.map {
+                $0.isLiveOrUpcoming && (nowUnix - $0.fetchedAt) >= Self.liveOrUpcomingRecheckTTLSec
+            } ?? false
+            let needsEnrichment = (existing == nil)
+                || (existing?.rawDurationSec == 0 && existing?.isLiveOrUpcoming == false)
+                || isStaleLiveOrUpcoming
             if needsEnrichment, seenIdsNeedingEnrichment.insert(videoId).inserted {
                 idsNeedingEnrichment.append(videoId)
             }
@@ -365,24 +374,27 @@ public actor YouTubeDataAPIClient: YouTubeDataAPIClienting {
             }
         }
 
-        // Tag any already-stored non-subscribed videos that had no discoveryThemeId yet,
-        // without overwriting discoveryThemeId on already-subscribed channels' videos.
+        // Refresh latest video and channel state after enrichment awaits, then tag only
+        // non-subscribed videos whose `discoveryThemeId` is still NULL via targeted SQL UPDATE
+        // so concurrent `isDismissed`/`isUnavailable`/`effectiveDurationSec` edits are never clobbered.
+        let latestVideos = try await store.fetchVideos(ids: orderedVideoIds)
+        videosById = Dictionary(uniqueKeysWithValues: latestVideos.map { ($0.videoId, $0) })
         let existingChannels = try await store.fetchAllChannels()
         let subscribedChannelIds = Set(existingChannels.filter(\.isSubscribed).map(\.channelId))
 
-        var videosToTag: [Video] = []
+        var videoIdsToTag: [String] = []
         for videoId in orderedVideoIds {
             guard var video = videosById[videoId], !video.isUnavailable else { continue }
             if !subscribedChannelIds.contains(video.channelId), video.discoveryThemeId == nil {
                 video.discoveryThemeId = theme.themeId
                 videosById[videoId] = video
-                videosToTag.append(video)
+                videoIdsToTag.append(videoId)
             }
         }
 
-        if !videosToTag.isEmpty {
+        if !videoIdsToTag.isEmpty {
             try await ensureThemeExistsIfNeeded(theme)
-            try await store.upsertVideos(videosToTag)
+            try await store.updateVideoDiscoveryThemeIfNil(videoIds: videoIdsToTag, themeId: theme.themeId)
         }
 
         return orderedVideoIds.compactMap { videoId in
@@ -401,9 +413,6 @@ public actor YouTubeDataAPIClient: YouTubeDataAPIClienting {
         guard !uniqueVideoIds.isEmpty else {
             return []
         }
-
-        let existingChannels = try await store.fetchAllChannels()
-        var channelsById = Dictionary(uniqueKeysWithValues: existingChannels.map { ($0.channelId, $0) })
 
         var enrichedById: [String: Video] = [:]
         enrichedById.reserveCapacity(uniqueVideoIds.count)
@@ -431,6 +440,10 @@ public actor YouTubeDataAPIClient: YouTubeDataAPIClienting {
 
                 let response = try decodeResponse(YouTubeVideoListResponse.self, from: data, operation: "videos.list")
                 let fetchedAt = clock.nowUnix
+                // Refresh channel & video state right after network I/O so concurrent subscription,
+                // blocklist, RSS, or dismissal updates are never clobbered by stale snapshots.
+                let latestChannels = try await store.fetchAllChannels()
+                let latestChannelsById = Dictionary(uniqueKeysWithValues: latestChannels.map { ($0.channelId, $0) })
                 let existingBatchVideos = try await store.fetchVideos(ids: batch)
                 let existingVideosById = Dictionary(uniqueKeysWithValues: existingBatchVideos.map { ($0.videoId, $0) })
 
@@ -448,7 +461,7 @@ public actor YouTubeDataAPIClient: YouTubeDataAPIClienting {
                         continue
                     }
                     returnedIdsInBatch.insert(videoId)
-                    if channelsById[channelId] == nil, queuedMissingChannelIds.insert(channelId).inserted {
+                    if latestChannelsById[channelId] == nil, queuedMissingChannelIds.insert(channelId).inserted {
                         let channelTitle = Self.nonEmptyTrimmed(item.snippet?.channelTitle) ?? channelId
                         let newChannel = Channel(
                             channelId: channelId,
@@ -456,14 +469,13 @@ public actor YouTubeDataAPIClient: YouTubeDataAPIClienting {
                             isSubscribed: false
                         )
                         missingChannels.append(newChannel)
-                        channelsById[channelId] = newChannel
                     }
                 }
 
                 let omittedIds = batch.filter { !returnedIdsInBatch.contains($0) }
                 let needsUnavailablePlaceholderChannel = omittedIds.contains { existingVideosById[$0] == nil }
                 if needsUnavailablePlaceholderChannel,
-                   channelsById[Self.unavailablePlaceholderChannelId] == nil,
+                   latestChannelsById[Self.unavailablePlaceholderChannelId] == nil,
                    queuedMissingChannelIds.insert(Self.unavailablePlaceholderChannelId).inserted
                 {
                     let placeholderChannel = Channel(
@@ -472,11 +484,10 @@ public actor YouTubeDataAPIClient: YouTubeDataAPIClienting {
                         isSubscribed: false
                     )
                     missingChannels.append(placeholderChannel)
-                    channelsById[Self.unavailablePlaceholderChannelId] = placeholderChannel
                 }
 
                 if !missingChannels.isEmpty {
-                    try await store.upsertChannels(missingChannels)
+                    try await store.insertChannelsIfAbsent(missingChannels)
                 }
 
                 var batchVideosToPersist: [Video] = []
@@ -525,10 +536,11 @@ public actor YouTubeDataAPIClient: YouTubeDataAPIClienting {
                         title: title,
                         tags: tags
                     )
-                    // Mark non-live 0-second items unavailable so subsequent refreshes do not re-query them endlessly.
-                    let isUnavailable = (existing?.isUnavailable ?? false) || (rawDurationSec == 0 && !isLiveOrUpcoming)
+                    // Compute unavailability directly from the fresh API response so an explicit
+                    // re-enrichment can heal a video that now has a valid playable duration.
+                    let isUnavailable = (rawDurationSec == 0 && !isLiveOrUpcoming)
 
-                    let isSubscribedChannel = channelsById[channelId]?.isSubscribed ?? false
+                    let isSubscribedChannel = latestChannelsById[channelId]?.isSubscribed ?? false
                     let discoveryThemeId: String?
                     if let existingThemeId = existing?.discoveryThemeId {
                         discoveryThemeId = existingThemeId
@@ -826,34 +838,13 @@ public actor YouTubeDataAPIClient: YouTubeDataAPIClienting {
         }
 
         let authProvider = self.auth
-        let clockProvider = self.clock
         let refreshId = UUID()
         let refreshTask = Task<String?, Error> {
             if let refreshable = authProvider as? any ForceRefreshableAuthProviding {
                 return Self.nonEmptyTrimmed(try await refreshable.forceRefreshAccessToken())
             }
-            if let macAuth = authProvider as? MacAuthService {
-                guard let tokens = try await macAuth.currentTokens() else {
-                    return nil
-                }
-                if let currentTrimmed = Self.nonEmptyTrimmed(tokens.accessToken),
-                   currentTrimmed != rejectedToken,
-                   !tokens.isExpired(at: clockProvider.nowUnix, leewaySec: 60)
-                {
-                    return currentTrimmed
-                }
-                guard let refreshToken = tokens.refreshToken, !refreshToken.isEmpty else {
-                    return nil
-                }
-                if !tokens.isExpired(at: clockProvider.nowUnix, leewaySec: 60) {
-                    var expired = tokens
-                    expired.expiresAt = 0
-                    try await macAuth.saveManualTokens(expired)
-                }
-                return Self.nonEmptyTrimmed(try await macAuth.validAccessToken())
-            }
-            let candidate = try await authProvider.validAccessToken()
-            if let trimmed = Self.nonEmptyTrimmed(candidate), trimmed != rejectedToken {
+            let refreshed = try await authProvider.forceRefreshAccessToken(ifMatching: rejectedToken)
+            if let trimmed = Self.nonEmptyTrimmed(refreshed), trimmed != rejectedToken {
                 return trimmed
             }
             return nil
@@ -991,6 +982,15 @@ public actor YouTubeDataAPIClient: YouTubeDataAPIClienting {
         return nil
     }
 
+    private static let rfc3986UnreservedSet = CharacterSet(
+        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+    )
+    public static let liveOrUpcomingRecheckTTLSec: Int = 1_800
+
+    private static func percentEncodeRFC3986(_ string: String) -> String {
+        string.addingPercentEncoding(withAllowedCharacters: rfc3986UnreservedSet) ?? string
+    }
+
     private func buildEndpointURL(
         pathComponent: String,
         queryItems: [URLQueryItem],
@@ -1000,7 +1000,12 @@ public actor YouTubeDataAPIClient: YouTubeDataAPIClienting {
         guard var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else {
             throw DomainError.invalidInput("Invalid YouTube Data API base URL: \(baseURL.absoluteString)")
         }
-        components.queryItems = queryItems
+        components.percentEncodedQueryItems = queryItems.map { item in
+            URLQueryItem(
+                name: Self.percentEncodeRFC3986(item.name),
+                value: item.value.map(Self.percentEncodeRFC3986)
+            )
+        }
         guard let url = components.url else {
             throw DomainError.invalidInput("Failed to construct YouTube Data API URL for '\(operation)'.")
         }

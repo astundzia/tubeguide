@@ -46,11 +46,12 @@ struct SponsorBlockTests {
 
     // MARK: - Request Construction & Defaults
 
-    @Test("Default configuration uses SponsorBlock API base URL and 2000ms timeout")
+    @Test("Default configuration uses SponsorBlock API base URL, 6000ms timeout, and bounded retries")
     func defaultConfigurationMatchesSpec() {
         let client = SponsorBlockClient()
         #expect(client.baseURL.absoluteString == "https://sponsor.ajay.app/api/skipSegments")
-        #expect(client.timeoutInterval == 2.0)
+        #expect(client.timeoutInterval == 6.0)
+        #expect(client.maxRetries == 2)
     }
 
     @Test("Request uses hash prefix path, percent-encoded categories JSON, and never sends plaintext videoId")
@@ -408,7 +409,7 @@ struct SponsorBlockTests {
         }
         defer { MockURLProtocol.unregister(sessionId: sessionId) }
 
-        let client = SponsorBlockClient(session: session)
+        let client = SponsorBlockClient(session: session, maxRetries: 0)
 
         do {
             _ = try await client.fetchSegments(videoId: "dQw4w9WgXcQ", categories: [.sponsor])
@@ -431,7 +432,7 @@ struct SponsorBlockTests {
         }
         defer { MockURLProtocol.unregister(sessionId: timeoutSessionId) }
 
-        let timeoutClient = SponsorBlockClient(session: timeoutSession)
+        let timeoutClient = SponsorBlockClient(session: timeoutSession, maxRetries: 0)
         do {
             _ = try await timeoutClient.fetchSegments(videoId: "dQw4w9WgXcQ", categories: [.sponsor])
             Issue.record("Expected DomainError.networkError on timeout")
@@ -587,5 +588,144 @@ struct SponsorBlockTests {
             SponsorSegment(segmentUUID: "s3", videoId: "v1", category: .sponsor, actionType: .skip, startSec: -20, endSec: 30)
         ]
         #expect(client.effectiveDuration(rawDurationSec: 300, segments: negativeStart, autoSkipCategories: autoSkip) == 270)
+    }
+
+    // MARK: - Transient Retries, 429 Retry-After, and Sort Order
+
+    @Test("Retries transient URLError timeouts and HTTP 429 with Retry-After, succeeding on recovery")
+    func retriesTransientTimeoutAnd429WithRetryAfter() async throws {
+        let targetVideoId = "dQw4w9WgXcQ"
+        let attemptCounter = LockedBox<Int>(0)
+        let recordedRetryDelays = LockedBox<[TimeInterval?]>([])
+
+        let successPayload = """
+        [
+          {
+            "videoID": "\(targetVideoId)",
+            "segments": [
+              { "UUID": "seg-short", "category": "sponsor", "actionType": "skip", "segment": [10.0, 25.0], "votes": 2 },
+              { "UUID": "seg-long", "category": "sponsor", "actionType": "skip", "segment": [10.0, 50.0], "votes": 8 }
+            ]
+          }
+        ]
+        """
+
+        let (session, sessionId) = MockURLProtocol.makeSession { request in
+            var currentAttempt = 0
+            attemptCounter.update {
+                $0 += 1
+                currentAttempt = $0
+            }
+            if currentAttempt == 1 {
+                throw URLError(.timedOut)
+            }
+            if currentAttempt == 2 {
+                let response = HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: 429,
+                    httpVersion: nil,
+                    headerFields: ["Retry-After": "3"]
+                )!
+                return (response, Data("Too Many Requests".utf8))
+            }
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (response, Data(successPayload.utf8))
+        }
+        defer { MockURLProtocol.unregister(sessionId: sessionId) }
+
+        let client = SponsorBlockClient(
+            session: session,
+            maxRetries: 2,
+            retryDelay: { _, retryAfter in
+                recordedRetryDelays.update { $0.append(retryAfter) }
+            }
+        )
+
+        let segments = try await client.fetchSegments(videoId: targetVideoId, categories: SponsorCategory.allCases)
+        #expect(attemptCounter.get() == 3)
+        #expect(recordedRetryDelays.get().count == 2)
+        #expect(recordedRetryDelays.get()[0] == nil)
+        #expect(recordedRetryDelays.get()[1] == 3.0)
+        // Equal startSec sorts by endSec DESC to match SQLite and skip controllers.
+        #expect(segments.map(\.segmentUUID) == ["seg-long", "seg-short"])
+    }
+
+    @Test("HTTP 400 and 404 do not waste retries")
+    func nonRetryableStatusesShortCircuitImmediately() async throws {
+        let attempts = LockedBox<Int>(0)
+        let (session, sessionId) = MockURLProtocol.makeSession { request in
+            attempts.update { $0 += 1 }
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 400,
+                httpVersion: nil,
+                headerFields: nil
+            )!
+            return (response, Data("Bad Request".utf8))
+        }
+        defer { MockURLProtocol.unregister(sessionId: sessionId) }
+
+        let client = SponsorBlockClient(
+            session: session,
+            maxRetries: 2,
+            retryDelay: { _, _ in }
+        )
+
+        await #expect(throws: DomainError.self) {
+            _ = try await client.fetchSegments(videoId: "dQw4w9WgXcQ", categories: [.sponsor])
+        }
+        #expect(attempts.get() == 1)
+    }
+
+    @Test("Long HTTP 429 Retry-After fails fast with shared cooldown and .full-only rows do not inflate cache TTL")
+    func long429CooldownFailsFastAndFullOnlyRowsUseEmptyTTL() async throws {
+        // 1. Long Retry-After: 60 fails fast without sleeping/retrying and blocks follow-up call immediately
+        let attempts = LockedBox<Int>(0)
+        let (session, sessionId) = MockURLProtocol.makeSession { request in
+            attempts.update { $0 += 1 }
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 429,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Retry-After": "60"]
+            )!
+            return (response, Data("Too Many Requests".utf8))
+        }
+        defer { MockURLProtocol.unregister(sessionId: sessionId) }
+
+        let client = SponsorBlockClient(session: session, maxRetries: 2, retryDelay: { _, _ in })
+        await #expect(throws: DomainError.self) {
+            _ = try await client.fetchSegments(videoId: "dQw4w9WgXcQ", categories: [.sponsor])
+        }
+        #expect(attempts.get() == 1)
+
+        // Immediate second request during active 60s cooldown fails fast without touching network
+        await #expect(throws: DomainError.self) {
+            _ = try await client.fetchSegments(videoId: "jNQXAC9IVRw", categories: [.sponsor])
+        }
+        #expect(attempts.get() == 1)
+
+        // 2. Unhandled `.full`-only segments use the 30-min empty TTL instead of 7-day populated TTL
+        let now = 1_765_900_000
+        let fullOnly = [SponsorSegment(segmentUUID: "f1", videoId: "v1", category: .sponsor, actionType: .full, startSec: 0, endSec: 0)]
+        let meta = SponsorSegmentFetchMetadata(
+            videoId: "v1",
+            fetchedAt: now - (ConfigConstants.sponsorBlockEmptyCacheTTLSec + 60),
+            segmentCount: 1,
+            queriedAllCategories: true
+        )
+        #expect(
+            SponsorBlockCachePolicy.shouldFetch(
+                videoPublishedAt: now - (30 * 86_400),
+                cachedSegments: fullOnly,
+                metadata: meta,
+                now: now
+            ) == true
+        )
     }
 }

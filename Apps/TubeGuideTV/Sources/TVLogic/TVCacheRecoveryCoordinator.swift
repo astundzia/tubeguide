@@ -61,6 +61,8 @@ public actor TVCacheRecoveryCoordinator {
     private let seedStarterThemes: StarterThemeSeederClosure
 
     private var lastReport: TVCacheRecoveryReport?
+    private var isOperationRunning: Bool = false
+    private var operationWaiters: [CheckedContinuation<Void, Never>] = []
 
     public init(
         store: any DatabaseStore,
@@ -86,16 +88,96 @@ public actor TVCacheRecoveryCoordinator {
         lastReport
     }
 
-    /// Inspects the local SQLite cache and executes full eviction recovery only when
-    /// themes or cached videos have been purged (`themes.isEmpty || videos.isEmpty`).
+    /// Inspects the local SQLite cache and executes full eviction recovery when themes or cached
+    /// videos have been purged (`themes.isEmpty || videos.isEmpty`), or when `forceFullSync` is true.
+    /// Serialized via an internal FIFO gate so concurrent callers never race CloudKit restores.
     @discardableResult
-    public func recoverIfNeeded(now: Int? = nil) async throws -> TVCacheRecoveryReport {
+    public func recoverIfNeeded(
+        now: Int? = nil,
+        forceFullSync: Bool = false
+    ) async throws -> TVCacheRecoveryReport {
+        await acquireOperationGate()
+        defer { releaseOperationGate() }
+        return try await performRecovery(now: now ?? clock.nowUnix, forceFullSync: forceFullSync)
+    }
+
+    /// Runs a serialized incremental sync (CloudKit pull + subscription/RSS poll + FEhistory sync +
+    /// rolling schedule update + Top Shelf refresh) even when the local cache is already warm.
+    @discardableResult
+    public func syncIncremental(now: Int? = nil) async throws -> TVCacheRecoveryReport {
+        await acquireOperationGate()
+        defer { releaseOperationGate() }
+
         let timestamp = now ?? clock.nowUnix
+        let existingThemes = try await store.fetchAllThemes()
+        let existingVideos = try await store.fetchAllVideos()
+        if existingThemes.isEmpty || existingVideos.isEmpty {
+            return try await performRecovery(now: timestamp, forceFullSync: true)
+        }
+
+        var warning: String?
+        var cloudStatus: CloudSyncStatus?
+        if let cloudSync {
+            do {
+                cloudStatus = try await cloudSync.restoreFromRemote()
+            } catch {
+                warning = Self.appendWarning(
+                    warning,
+                    "iCloud sync unavailable: \(error.localizedDescription)"
+                )
+            }
+        }
+
+        if let syncSubscriptions {
+            do {
+                _ = try await syncSubscriptions()
+            } catch {
+                warning = Self.appendWarning(
+                    warning,
+                    "Subscription sync failed: \(error.localizedDescription)"
+                )
+            }
+        }
+
+        var syncedHistoryCount = 0
+        if let syncHistory {
+            do {
+                syncedHistoryCount = try await syncHistory()
+            } catch {
+                warning = Self.appendWarning(
+                    warning,
+                    "Watch history sync failed: \(error.localizedDescription)"
+                )
+            }
+        }
+
+        try await scheduler.ensureRollingSchedule(now: timestamp)
+        let (slotsCount, cardsWritten, topShelfWarning) = try await publishTopShelfAndCountSlots(now: timestamp)
+        if let topShelfWarning {
+            warning = Self.appendWarning(warning, topShelfWarning)
+        }
+
+        let finalThemesCount = try await store.fetchAllThemes().count
+        let report = TVCacheRecoveryReport(
+            wasCacheEvicted: false,
+            restoredThemesCount: finalThemesCount,
+            syncedHistoryCount: syncedHistoryCount,
+            scheduledSlotsCount: slotsCount,
+            topShelfCardsWritten: cardsWritten,
+            cloudSyncStatus: cloudStatus,
+            usedStarterThemeFallback: false,
+            warningMessage: warning
+        )
+        lastReport = report
+        return report
+    }
+
+    private func performRecovery(now timestamp: Int, forceFullSync: Bool) async throws -> TVCacheRecoveryReport {
         let existingThemes = try await store.fetchAllThemes()
         let existingVideos = try await store.fetchAllVideos()
         let wasEvicted = existingThemes.isEmpty || existingVideos.isEmpty
 
-        if !wasEvicted {
+        if !wasEvicted && !forceFullSync {
             try await scheduler.ensureRollingSchedule(now: timestamp)
             let (slotsCount, cardsWritten, warning) = try await publishTopShelfAndCountSlots(now: timestamp)
             let report = TVCacheRecoveryReport(
@@ -112,7 +194,7 @@ public actor TVCacheRecoveryCoordinator {
             return report
         }
 
-        // Cache was purged by tvOS: restore durable state from CloudKit first.
+        // Cache was purged by tvOS (or caller requested full sync): restore durable state from CloudKit first.
         var warning: String?
         var cloudStatus: CloudSyncStatus?
 
@@ -170,7 +252,7 @@ public actor TVCacheRecoveryCoordinator {
 
         let finalThemesCount = try await store.fetchAllThemes().count
         let report = TVCacheRecoveryReport(
-            wasCacheEvicted: true,
+            wasCacheEvicted: wasEvicted,
             restoredThemesCount: finalThemesCount,
             syncedHistoryCount: syncedHistoryCount,
             scheduledSlotsCount: slotsCount,
@@ -181,6 +263,25 @@ public actor TVCacheRecoveryCoordinator {
         )
         lastReport = report
         return report
+    }
+
+    private func acquireOperationGate() async {
+        if !isOperationRunning {
+            isOperationRunning = true
+            return
+        }
+        await withCheckedContinuation { continuation in
+            operationWaiters.append(continuation)
+        }
+    }
+
+    private func releaseOperationGate() {
+        if !operationWaiters.isEmpty {
+            let next = operationWaiters.removeFirst()
+            next.resume()
+        } else {
+            isOperationRunning = false
+        }
     }
 
     /// Recomputes and writes the latest `ON NOW` Top Shelf snapshot directly from SQLite.
@@ -331,5 +432,88 @@ public actor TVCacheRecoveryCoordinator {
             try await store.upsertTheme(theme)
         }
         return try await store.fetchAllThemes()
+    }
+}
+
+/// Pure, deterministically testable non-destructive merge helpers for tvOS cache recovery and
+/// incremental subscription/RSS/FEhistory sync so CloudKit-restored blocks, replay flags, RSS
+/// polling metadata, and enriched video metadata are never clobbered.
+public enum TVCacheRecoveryMergeHelper {
+    /// Merges freshly fetched subscribed channels with existing SQLite channel rows, preserving
+    /// `isBlocked`, `medianViews`, `rssETag`, `rssLastModified`, and `lastPolledAt`.
+    public static func mergeSubscribedChannels(
+        incoming: [Channel],
+        existingById: [String: Channel]
+    ) -> [Channel] {
+        incoming.map { remote in
+            guard let existing = existingById[remote.channelId] else {
+                return remote
+            }
+            var merged = remote
+            merged.isSubscribed = true
+            merged.isBlocked = existing.isBlocked
+            merged.medianViews = max(existing.medianViews, remote.medianViews)
+            merged.rssETag = existing.rssETag
+            merged.rssLastModified = existing.rssLastModified
+            merged.lastPolledAt = existing.lastPolledAt
+            if merged.handle == nil { merged.handle = existing.handle }
+            if merged.thumbnailURL == nil { merged.thumbnailURL = existing.thumbnailURL }
+            return merged
+        }
+    }
+
+    /// Merges newly parsed RSS stub videos with existing SQLite rows so already-enriched durations,
+    /// categories, Shorts flags, and dismissal/unavailable flags are preserved intact.
+    public static func mergeRSSStubVideos(
+        incomingStubs: [Video],
+        existingById: [String: Video]
+    ) -> [Video] {
+        incomingStubs.map { stub in
+            guard let existing = existingById[stub.videoId] else {
+                var fresh = stub
+                if !fresh.isShort && fresh.title.localizedCaseInsensitiveContains("#shorts") {
+                    fresh.isShort = true
+                }
+                return fresh
+            }
+            var merged = existing
+            if !stub.title.isEmpty { merged.title = stub.title }
+            if let desc = stub.description, !desc.isEmpty,
+               (merged.description == nil || merged.description?.isEmpty == true) {
+                merged.description = desc
+            }
+            if let thumb = stub.thumbnailURL, !thumb.isEmpty {
+                merged.thumbnailURL = thumb
+            }
+            merged.fetchedAt = max(existing.fetchedAt, stub.fetchedAt)
+            return merged
+        }
+    }
+
+    /// Filters out `PausedWatchHistoryRegistry` video IDs and non-destructively merges `FEhistory`
+    /// rows with existing SQLite `watch_history`, preserving `allowReplay`, maximum progress,
+    /// and local/manual/tvOS source precedence.
+    public static func mergeWatchHistoryEntries(
+        incoming: [WatchHistoryEntry],
+        existingById: [String: WatchHistoryEntry],
+        pausedIgnoredVideoIds: Set<String>
+    ) -> [WatchHistoryEntry] {
+        incoming.compactMap { remote in
+            guard !pausedIgnoredVideoIds.contains(remote.videoId) else {
+                return nil
+            }
+            guard let existing = existingById[remote.videoId] else {
+                return remote
+            }
+            let keepLocalSource = (existing.source == .local || existing.source == .manual || existing.source == .tvos)
+            return WatchHistoryEntry(
+                videoId: remote.videoId,
+                watchedAt: max(existing.watchedAt, remote.watchedAt),
+                progressSec: max(existing.progressSec, remote.progressSec),
+                percentWatched: max(existing.percentWatched, remote.percentWatched),
+                allowReplay: existing.allowReplay || remote.allowReplay,
+                source: keepLocalSource ? existing.source : remote.source
+            )
+        }
     }
 }

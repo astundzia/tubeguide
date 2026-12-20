@@ -656,11 +656,29 @@ struct GuideViewModelTests {
         #expect(vm2.activeSlot?.video.videoId == firstSlot.video.videoId)
         #expect(abs(vm2.requestedStartSeconds - 240) < 2.0)
 
-        // Simulate reaching end-screen lead window (`duration - 4s` with default 5s lead):
-        // must mark video 100% watched in SQLite and immediately advance to `secondSlot`.
+        // At `duration - 4s` (seconds before end), millisecond end-screen skip (default 400 ms)
+        // must NOT prematurely cut off the video.
         await vm2.handleTelemetry(PlayerTelemetry(
             videoId: firstSlot.video.videoId,
             currentTimeSec: durationSec - 4.0,
+            durationSec: durationSec,
+            isPlaying: true
+        ))
+        #expect(vm2.activeSlot?.video.videoId == firstSlot.video.videoId)
+
+        // Missing live telemetry duration (`durationSec == 0`) must never trigger early skip via integer `rawDurationSec`.
+        await vm2.handleTelemetry(PlayerTelemetry(
+            videoId: firstSlot.video.videoId,
+            currentTimeSec: durationSec - 0.2,
+            durationSec: 0,
+            isPlaying: true
+        ))
+        #expect(vm2.activeSlot?.video.videoId == firstSlot.video.videoId)
+
+        // Within the final 400 ms (`duration - 0.3s`), must mark video 100% watched and advance to `secondSlot`.
+        await vm2.handleTelemetry(PlayerTelemetry(
+            videoId: firstSlot.video.videoId,
+            currentTimeSec: durationSec - 0.3,
             durationSec: durationSec,
             isPlaying: true
         ))
@@ -691,5 +709,185 @@ struct GuideViewModelTests {
         await vmEnabled.loadGuide(ensureSchedule: false)
         await vmEnabled.selectSlot(secondSlot, startFromBeginning: false)
         #expect(abs(vmEnabled.requestedStartSeconds - 185) < 1.0)
+    }
+
+    @Test("handleVideoEnded preserves past slot so blocking next creator never repeats just-played creator even with watch history paused")
+    func handleVideoEndedThenBlockNextDoesNotRepeatJustPlayedCreator() async throws {
+        let store = try SQLiteDatabaseStore(inMemory: true)
+        let clock = FixedClock(nowUnix: 1_750_000_000)
+        let theme = TestFixtures.theme(id: "t_no_repeat", channelNumber: 2, name: "Tech & Hardware")
+        try await store.upsertTheme(theme)
+
+        let chA = TestFixtures.channel(id: "UC_A", title: "Creator A", isSubscribed: true, medianViews: 5_000_000)
+        let chB = TestFixtures.channel(id: "UC_B", title: "Creator B", isSubscribed: true, medianViews: 400_000)
+        let chC = TestFixtures.channel(id: "UC_C", title: "Creator C", isSubscribed: true, medianViews: 10_000)
+        try await store.upsertChannels([chA, chB, chC])
+        for ch in [chA, chB, chC] {
+            try await store.assignChannel(ch.channelId, toTheme: theme.themeId)
+        }
+
+        let baseNow = clock.nowUnix
+        try await store.upsertVideos([
+            TestFixtures.video(id: "v_a1", channelId: "UC_A", publishedAt: baseNow - 3600, rawDurationSec: 900, viewCount: 10_000_000, likeCount: 900_000),
+            TestFixtures.video(id: "v_a2", channelId: "UC_A", publishedAt: baseNow - 1800, rawDurationSec: 900, viewCount: 9_000_000, likeCount: 800_000),
+            TestFixtures.video(id: "v_b1", channelId: "UC_B", publishedAt: baseNow - 2400, rawDurationSec: 900, viewCount: 300_000, likeCount: 20_000),
+            TestFixtures.video(id: "v_c1", channelId: "UC_C", publishedAt: baseNow - 7200, rawDurationSec: 900, viewCount: 5_000, likeCount: 150)
+        ])
+
+        // Disable watch history recording to prove SQLite past-slot preservation alone prevents repeats!
+        var settings = CurationSettings(preferSubscribedRatio: 1.0, dynamicCreatorVariety: true)
+        settings.recordWatchHistory = false
+        try await store.saveCurationSettings(settings, updatedAt: baseNow)
+
+        try await store.replaceAllSlots(forTheme: theme.themeId, with: [
+            EPGSlot(themeId: theme.themeId, videoId: "v_a1", startTime: baseNow, endTime: baseNow + 900, curationScore: 0.95),
+            EPGSlot(themeId: theme.themeId, videoId: "v_b1", startTime: baseNow + 900, endTime: baseNow + 1800, curationScore: 0.80)
+        ])
+
+        let scheduler = EPGScheduler(store: store, segmentProvider: MockSegmentProvider(), prefetchSponsorBlockOnSchedule: false)
+        let vm = GuideViewModel(store: store, scheduler: scheduler, clock: clock, autoTuneOnLoad: true)
+        await vm.loadGuide(ensureSchedule: false)
+        #expect(vm.activeSlot?.video.videoId == "v_a1")
+
+        // Finish Video A1 and advance to Video B1 (Creator B).
+        clock.advance(by: 600)
+        await vm.handleVideoEnded()
+        #expect(vm.activeSlot?.video.videoId == "v_b1")
+
+        // Immediately block Creator B -> must tune to Creator C (v_c1), NEVER repeat Creator A (v_a2)!
+        clock.advance(by: 10)
+        await vm.blockCurrentChannelGlobally()
+        #expect(vm.activeSlot?.video.channelId == "UC_C")
+        #expect(vm.activeSlot?.video.videoId == "v_c1")
+    }
+
+    @Test("Guide auto-refreshes every 30 minutes or faster when queue drops to <= 3 hours without interrupting playback")
+    func rollingGuideAutoRefreshCadenceAndLowQueueTopUp() async throws {
+        let store = try SQLiteDatabaseStore(inMemory: true)
+        let clock = FixedClock(nowUnix: 1_750_000_000)
+        let theme = TestFixtures.theme(id: "t_rolling", channelNumber: 4, name: "Science & Space")
+        try await store.upsertTheme(theme)
+
+        let ch1 = TestFixtures.channel(id: "UC_R1", title: "Channel 1", isSubscribed: true, medianViews: 100_000)
+        let ch2 = TestFixtures.channel(id: "UC_R2", title: "Channel 2", isSubscribed: true, medianViews: 100_000)
+        let ch3 = TestFixtures.channel(id: "UC_R3", title: "Channel 3", isSubscribed: true, medianViews: 100_000)
+        try await store.upsertChannels([ch1, ch2, ch3])
+        for ch in [ch1, ch2, ch3] {
+            try await store.assignChannel(ch.channelId, toTheme: theme.themeId)
+        }
+
+        let baseNow = clock.nowUnix
+        // Seed 18 one-hour videos (18h total), but initially schedule only a 3-hour queue (3 slots).
+        var allVideos: [Video] = []
+        for idx in 0..<18 {
+            let chId = ["UC_R1", "UC_R2", "UC_R3"][idx % 3]
+            allVideos.append(TestFixtures.video(
+                id: "roll_\(idx)",
+                channelId: chId,
+                publishedAt: baseNow - (idx + 1) * 600,
+                rawDurationSec: 3600,
+                viewCount: 100_000 - idx * 500,
+                likeCount: 5_000
+            ))
+        }
+        try await store.upsertVideos(allVideos)
+        try await store.saveCurationSettings(CurationSettings(preferSubscribedRatio: 1.0), updatedAt: baseNow)
+
+        // Start with only 3 hours queued on the channel.
+        try await store.replaceAllSlots(forTheme: theme.themeId, with: [
+            EPGSlot(themeId: theme.themeId, videoId: "roll_0", startTime: baseNow, endTime: baseNow + 3600, curationScore: 0.9),
+            EPGSlot(themeId: theme.themeId, videoId: "roll_1", startTime: baseNow + 3600, endTime: baseNow + 7200, curationScore: 0.8),
+            EPGSlot(themeId: theme.themeId, videoId: "roll_2", startTime: baseNow + 7200, endTime: baseNow + 10_800, curationScore: 0.7)
+        ])
+
+        let scheduler = EPGScheduler(store: store, segmentProvider: MockSegmentProvider(), prefetchSponsorBlockOnSchedule: false)
+        let vm = GuideViewModel(store: store, scheduler: scheduler, clock: clock, autoTuneOnLoad: true)
+        await vm.loadGuide(ensureSchedule: false)
+
+        let initialActiveId = try #require(vm.activeSlot?.video.videoId)
+        let initialRequestId = vm.playbackRequestId
+        #expect(vm.remainingQueueSeconds(for: theme.themeId) == 10_800)
+        #expect(vm.themesNeedingQueueTopUp() == [theme.themeId])
+        #expect(vm.shouldRefreshRollingSchedule() == true)
+
+        // Fast refresh triggers immediately for <= 3h queue and tops up to all 18h WITHOUT disrupting active playback!
+        let didFastRefresh = await vm.refreshRollingScheduleIfNeeded()
+        #expect(didFastRefresh == true)
+        #expect(vm.activeSlot?.video.videoId == initialActiveId)
+        #expect(vm.playbackRequestId == initialRequestId)
+        #expect(vm.remainingQueueSeconds(for: theme.themeId) > ConfigConstants.epgLowQueueThresholdSec)
+        #expect(vm.themesNeedingQueueTopUp().isEmpty)
+
+        // With healthy >3h queue, should NOT refresh at +10 min, MUST refresh at +30 min (1800s).
+        clock.advance(by: 600)
+        #expect(vm.shouldRefreshRollingSchedule() == false)
+        #expect(await vm.refreshRollingScheduleIfNeeded() == false)
+
+        clock.advance(by: 1200) // total +1800s (30 minutes)
+        #expect(vm.shouldRefreshRollingSchedule() == true)
+        let didPeriodicRefresh = await vm.refreshRollingScheduleIfNeeded()
+        #expect(didPeriodicRefresh == true)
+        #expect(vm.activeSlot?.video.videoId == initialActiveId)
+        #expect(vm.playbackRequestId == initialRequestId)
+    }
+
+    @Test("Early end-screen skip plus native ended never double-advances, deduped recordSponsorSkip clears prompt, and SponsorBlock resume keeps endTime > now")
+    func endScreenNoDoubleAdvancePromptClearAndSponsorResumeEndTime() async throws {
+        let store = try SQLiteDatabaseStore(inMemory: true)
+        let clock = FixedClock(nowUnix: 1_750_000_000)
+        let theme = TestFixtures.theme(id: "t_p3", channelNumber: 6, name: "Tech")
+        let ch = TestFixtures.channel(id: "UC_P3", title: "Creator", isSubscribed: true, medianViews: 50_000)
+        try await store.upsertTheme(theme)
+        try await store.upsertChannel(ch)
+        try await store.assignChannel(ch.channelId, toTheme: theme.themeId)
+
+        let now = clock.nowUnix
+        // Video A has rawDurationSec = 600, SponsorBlock effectiveDurationSec = 480
+        var vA = TestFixtures.video(id: "vA", channelId: ch.channelId, publishedAt: now - 3600, rawDurationSec: 600)
+        vA.effectiveDurationSec = 480
+        let vB = TestFixtures.video(id: "vB", channelId: ch.channelId, publishedAt: now - 1800, rawDurationSec: 600)
+        let vC = TestFixtures.video(id: "vC", channelId: ch.channelId, publishedAt: now - 900, rawDurationSec: 600)
+        try await store.upsertVideos([vA, vB, vC])
+        try await store.replaceAllSlots(forTheme: theme.themeId, with: [
+            EPGSlot(themeId: theme.themeId, videoId: "vA", startTime: now, endTime: now + 480, curationScore: 0.9),
+            EPGSlot(themeId: theme.themeId, videoId: "vB", startTime: now + 480, endTime: now + 1080, curationScore: 0.8),
+            EPGSlot(themeId: theme.themeId, videoId: "vC", startTime: now + 1080, endTime: now + 1680, curationScore: 0.7)
+        ])
+
+        // 1. Resuming vA at 520s (past effectiveDurationSec=480, before rawDurationSec=600) MUST persist endTime > now!
+        await LastPlaybackSession.save(
+            LastPlaybackSession(themeId: theme.themeId, videoId: "vA", positionSec: 520, durationSec: 600, savedAt: now - 10),
+            in: store
+        )
+        let scheduler = EPGScheduler(store: store, segmentProvider: MockSegmentProvider(), prefetchSponsorBlockOnSchedule: false)
+        let vm = GuideViewModel(store: store, scheduler: scheduler, clock: clock, autoTuneOnLoad: false)
+        await vm.loadGuide(ensureSchedule: false)
+        let restored = await vm.restoreLastPlaybackSessionIfNeeded()
+        #expect(restored == true)
+        #expect(vm.activeSlot?.video.videoId == "vA")
+        let restoredEndTime = try #require(vm.slotsByTheme[theme.themeId]?.first?.slot.endTime)
+        #expect(restoredEndTime > now)
+
+        // 2. Deduped recordSponsorSkip on retry MUST still clear pendingSponsorPrompt!
+        let promptSeg = SponsorSegment(segmentUUID: "seg-pr-1", videoId: "vA", category: .musicOfftopic, actionType: .skip, startSec: 530, endSec: 550)
+        let skipEvt = SponsorSkipEvent(videoId: "vA", segmentUUID: "seg-pr-1", category: .musicOfftopic, startSec: 530, endSec: 550, savedSec: 20, skippedAt: now)
+        vm.pendingSponsorPrompt = promptSeg
+        await vm.recordSponsorSkip(skipEvt)
+        #expect(vm.pendingSponsorPrompt == nil)
+        // Simulate retry re-prompting same UUID -> second recordSponsorSkip hits dedup yet MUST still clear prompt!
+        vm.pendingSponsorPrompt = promptSeg
+        await vm.recordSponsorSkip(skipEvt)
+        #expect(vm.pendingSponsorPrompt == nil)
+
+        // 3. Early end-screen skip advances vA -> vB; trailing native handleVideoEnded with vA's stale requestId MUST NOT advance vB -> vC!
+        let vARequestId = vm.playbackRequestId
+        let didEarly = await vm.handleTelemetry(
+            PlayerTelemetry(videoId: "vA", currentTimeSec: 599.7, durationSec: 600.0, isPlaying: true)
+        )
+        #expect(didEarly == true)
+        #expect(vm.activeSlot?.video.videoId == "vB")
+
+        await vm.handleVideoEnded(expectedVideoId: "vA", expectedPlaybackRequestId: vARequestId)
+        #expect(vm.activeSlot?.video.videoId == "vB")
     }
 }

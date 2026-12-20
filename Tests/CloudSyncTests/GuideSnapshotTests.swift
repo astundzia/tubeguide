@@ -698,4 +698,44 @@ struct GuideSnapshotTests {
         #expect(syncedRich.title == "Deep Dive Documentary")
         #expect(syncedRich.rawDurationSec == 1800)
     }
+
+    @Test("GuideSnapshotCoordinator.mergeChannel and snapshot apply never resurrect unblocked channels or clobber isSubscribed")
+    func guideSnapshotNeverResurrectsUnblockedChannels() async throws {
+        let localUnblocked = Channel(channelId: "UC_UNBLK", title: "Creator", isSubscribed: false, isBlocked: false)
+        let staleRemoteBlocked = Channel(channelId: "UC_UNBLK", title: "Creator", isSubscribed: true, isBlocked: true)
+        let merged = GuideSnapshotCoordinator.mergeChannel(existing: localUnblocked, remote: staleRemoteBlocked)
+        #expect(merged.isBlocked == false)
+        #expect(merged.isSubscribed == false)
+
+        // End-to-end: own prior snapshot had channel blocked; after unblocking locally, publishing & repairing MUST keep isBlocked == false!
+        let syncDir = try makeTempSyncDir()
+        defer { try? FileManager.default.removeItem(at: syncDir) }
+
+        let now = 1_766_120_000
+        let clock = FixedClock(nowUnix: now)
+        let store = try SQLiteDatabaseStore(inMemory: true)
+        let transport = ICloudDriveSyncTransport(customSyncDirectoryURL: syncDir, deviceId: "mac-1")
+        let coord = GuideSnapshotCoordinator(store: store, transport: transport, clock: clock)
+
+        let theme = TestFixtures.theme(id: "t-1", channelNumber: 1, name: "Tech")
+        let ch = Channel(channelId: "UC_UNBLK", title: "Creator", isSubscribed: true, isBlocked: true)
+        let chLive = Channel(channelId: "UC_LIVE", title: "Live Creator", isSubscribed: true, isBlocked: false)
+        try await store.upsertTheme(theme)
+        try await store.upsertChannels([ch, chLive])
+        try await store.upsertVideo(TestFixtures.video(id: "vid_live", channelId: chLive.channelId, publishedAt: now - 100, rawDurationSec: 1200))
+        try await store.replaceAllSlots(
+            forTheme: theme.themeId,
+            with: [EPGSlot(themeId: theme.themeId, videoId: "vid_live", startTime: now, endTime: now + 1200, curationScore: 90)]
+        )
+        _ = try await coord.publishCurrentGuideSnapshot(now: now, force: true)
+
+        // Unblock UC_UNBLK locally and re-run repair + publish + apply
+        try await store.setChannelBlocked(channelId: "UC_UNBLK", isBlocked: false)
+        _ = try await coord.repairPlaceholderChannelsFromCloud()
+        _ = try await coord.publishCurrentGuideSnapshot(now: now + 60, force: true)
+        _ = try await coord.applyLatestRemoteSnapshot(now: now + 120, preferRemote: false)
+
+        let afterUnblock = try #require(try await store.fetchChannel(id: "UC_UNBLK"))
+        #expect(afterUnblock.isBlocked == false)
+    }
 }

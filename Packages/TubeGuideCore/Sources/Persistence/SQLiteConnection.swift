@@ -10,6 +10,7 @@ import TubeGuideDomain
 internal final class SQLiteConnection: @unchecked Sendable {
     internal let pointer: OpaquePointer
     internal private(set) var transactionDepth: Int = 0
+    internal private(set) var isReadOnlyTransaction: Bool = false
     private var preservedErrorCode: Int32?
     private var preservedErrorMessage: String?
 
@@ -103,7 +104,21 @@ internal final class SQLiteConnection: @unchecked Sendable {
         return stmt.columnOptionalInt(0)
     }
 
+    internal var isInAutocommitMode: Bool {
+        sqlite3_get_autocommit(pointer) != 0
+    }
+
     internal func inTransaction<T>(_ body: () throws -> T) throws -> T {
+        if isReadOnlyTransaction {
+            throw DomainError.persistenceError(
+                "Cannot begin a write transaction inside an active read-only transaction."
+            )
+        }
+        if transactionDepth > 0 && isInAutocommitMode {
+            transactionDepth = 0
+            isReadOnlyTransaction = false
+        }
+
         let isOuter = transactionDepth == 0
         let savepointName = "tg_sp_\(transactionDepth)"
 
@@ -114,11 +129,21 @@ internal final class SQLiteConnection: @unchecked Sendable {
         }
         transactionDepth += 1
         defer {
-            transactionDepth -= 1
+            if isInAutocommitMode {
+                transactionDepth = 0
+                isReadOnlyTransaction = false
+            } else if transactionDepth > 0 {
+                transactionDepth -= 1
+            }
         }
 
         do {
             let result = try body()
+            if isInAutocommitMode {
+                throw DomainError.persistenceError(
+                    "SQLite transaction was aborted by an automatic rollback before commit."
+                )
+            }
             if isOuter {
                 try execute("COMMIT TRANSACTION;")
             } else {
@@ -131,11 +156,19 @@ internal final class SQLiteConnection: @unchecked Sendable {
             // corruption detection in configureAndMigrate can inspect the true failure code.
             let failedCode = lastErrorCode
             let failedMessage = lastErrorMessage
-            if isOuter {
-                try? execute("ROLLBACK TRANSACTION;")
-            } else {
-                try? execute("ROLLBACK TO SAVEPOINT \(savepointName);")
-                try? execute("RELEASE SAVEPOINT \(savepointName);")
+            if !isInAutocommitMode {
+                if isOuter {
+                    try? execute("ROLLBACK TRANSACTION;")
+                } else {
+                    try? execute("ROLLBACK TO SAVEPOINT \(savepointName);")
+                    if !isInAutocommitMode {
+                        try? execute("RELEASE SAVEPOINT \(savepointName);")
+                    }
+                }
+            }
+            if isInAutocommitMode {
+                transactionDepth = 0
+                isReadOnlyTransaction = false
             }
             if failedCode != SQLITE_OK {
                 recordFailure(code: failedCode, message: failedMessage)
@@ -147,23 +180,44 @@ internal final class SQLiteConnection: @unchecked Sendable {
     }
 
     internal func inReadTransaction<T>(_ body: () throws -> T) throws -> T {
+        if transactionDepth > 0 && isInAutocommitMode {
+            transactionDepth = 0
+            isReadOnlyTransaction = false
+        }
         if transactionDepth > 0 {
             return try body()
         }
         try execute("BEGIN DEFERRED TRANSACTION;")
         transactionDepth += 1
+        isReadOnlyTransaction = true
         defer {
-            transactionDepth -= 1
+            if isInAutocommitMode {
+                transactionDepth = 0
+                isReadOnlyTransaction = false
+            } else if transactionDepth > 0 {
+                transactionDepth -= 1
+                if transactionDepth == 0 {
+                    isReadOnlyTransaction = false
+                }
+            }
         }
 
         do {
             let result = try body()
-            try execute("COMMIT TRANSACTION;")
+            if !isInAutocommitMode {
+                try execute("COMMIT TRANSACTION;")
+            }
             return result
         } catch {
             let failedCode = lastErrorCode
             let failedMessage = lastErrorMessage
-            try? execute("ROLLBACK TRANSACTION;")
+            if !isInAutocommitMode {
+                try? execute("ROLLBACK TRANSACTION;")
+            }
+            if isInAutocommitMode {
+                transactionDepth = 0
+                isReadOnlyTransaction = false
+            }
             if failedCode != SQLITE_OK {
                 recordFailure(code: failedCode, message: failedMessage)
             } else {
@@ -241,6 +295,11 @@ internal final class SQLiteStatement {
     internal func bindDouble(_ value: Double?, at index: Int32) throws {
         let rc: Int32
         if let value {
+            guard value.isFinite else {
+                throw DomainError.invalidInput(
+                    "SQLite bindDouble rejects non-finite value (\(value)) at parameter \(index)."
+                )
+            }
             rc = sqlite3_bind_double(pointer, index, value)
         } else {
             rc = sqlite3_bind_null(pointer, index)

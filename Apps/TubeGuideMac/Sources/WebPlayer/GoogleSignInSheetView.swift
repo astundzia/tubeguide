@@ -106,7 +106,7 @@ public struct GoogleSignInSheetView: View {
                 }
             }
             .buttonStyle(.borderedProminent)
-            .keyboardShortcut(.defaultAction)
+            .keyboardShortcut("w", modifiers: .command)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
@@ -176,6 +176,7 @@ public struct GoogleEmbeddedSignInWebView: NSViewRepresentable {
 
         let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = context.coordinator
+        webView.uiDelegate = context.coordinator
         webView.allowsBackForwardNavigationGestures = true
         webView.underPageBackgroundColor = NSColor(srgbRed: 0.071, green: 0.078, blue: 0.090, alpha: 1.0)
         webView.load(URLRequest(url: url))
@@ -188,15 +189,46 @@ public struct GoogleEmbeddedSignInWebView: NSViewRepresentable {
 
     public static func dismantleNSView(_ nsView: WKWebView, coordinator: Coordinator) {
         nsView.navigationDelegate = nil
+        nsView.uiDelegate = nil
         nsView.stopLoading()
     }
 
     @MainActor
-    public final class Coordinator: NSObject, WKNavigationDelegate {
+    public final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         var onNavigationFinished: @MainActor () -> Void
 
         init(onNavigationFinished: @escaping @MainActor () -> Void) {
             self.onNavigationFinished = onNavigationFinished
+        }
+
+        public func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void
+        ) {
+            guard let url = navigationAction.request.url else {
+                decisionHandler(.cancel)
+                return
+            }
+            let scheme = url.scheme?.lowercased() ?? ""
+            if scheme == "https" || scheme == "about" {
+                decisionHandler(.allow)
+            } else {
+                decisionHandler(.cancel)
+            }
+        }
+
+        public func webView(
+            _ webView: WKWebView,
+            createWebViewWith configuration: WKWebViewConfiguration,
+            for navigationAction: WKNavigationAction,
+            windowFeatures: WKWindowFeatures
+        ) -> WKWebView? {
+            if let url = navigationAction.request.url,
+               url.scheme?.lowercased() == "https" {
+                webView.load(URLRequest(url: url))
+            }
+            return nil
         }
 
         public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {

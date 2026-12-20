@@ -1,12 +1,32 @@
+import CryptoKit
 import Darwin
 import Foundation
+import os
 import Security
 import TubeGuideDomain
 
-/// Owner-only (`0600`) local file credential store in `~/Library/Application Support/TubeGuide`
-/// used automatically for ad-hoc / locally built macOS apps so rebuilds never trigger repeated
-/// legacy login-Keychain password prompts due to changing ad-hoc `CDHash` values.
+@_silgen_name("flock")
+private func tgFlock(_ fd: Int32, _ operation: Int32) -> Int32
+
+/// Owner-only (`0600`) AES-256-GCM encrypted local file credential store in
+/// `~/Library/Application Support/TubeGuide` used automatically for ad-hoc / locally built
+/// macOS apps so rebuilds never trigger repeated legacy login-Keychain password prompts due
+/// to changing ad-hoc `CDHash` values.
 public final class FileProtectedCredentialStore: CredentialStoring, @unchecked Sendable {
+    public static let maxCredentialFileBytes: Int = 256 * 1024
+    private static let encryptedFormatIdentifier = "tg-local-cred-aesgcm-v1"
+    private static let keyDomainSalt = "com.astundzia.tubeguide.local-credentials.aesgcm.v1"
+
+    /// Process-wide per-path lock registry so separate `FileProtectedCredentialStore` instances
+    /// targeting the same path serialize cleanly even before directory `flock(2)` is acquired.
+    private static let pathLocks = OSAllocatedUnfairLock<[String: NSLock]>(initialState: [:])
+
+    private struct EncryptedStoreEnvelope: Codable {
+        var format: String
+        var saltBase64: String
+        var combinedBase64: String
+    }
+
     public static func defaultStorageURL() -> URL {
         #if os(macOS)
         let baseDirectory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -29,40 +49,207 @@ public final class FileProtectedCredentialStore: CredentialStoring, @unchecked S
     }
 
     public let fileURL: URL
-    private let lock = NSLock()
 
     public init(fileURL: URL = FileProtectedCredentialStore.defaultStorageURL()) {
         self.fileURL = fileURL
     }
 
     public func saveData(_ data: Data, forKey key: String) throws {
-        lock.lock()
-        defer { lock.unlock() }
-
-        var map = try loadMapLocked()
-        map[key] = data.base64EncodedString()
-        try saveMapLocked(map)
+        try withFileLock(exclusive: true) {
+            var map: [String: String]
+            do {
+                map = try loadMapLocked()
+            } catch DomainError.decodingError {
+                quarantineCorruptFileLocked()
+                map = [:]
+            }
+            map[key] = data.base64EncodedString()
+            try saveMapLocked(map)
+        }
     }
 
     public func loadData(forKey key: String) throws -> Data? {
-        lock.lock()
-        defer { lock.unlock() }
-
-        let map = try loadMapLocked()
-        guard let encoded = map[key] else { return nil }
-        guard let decoded = Data(base64Encoded: encoded) else {
-            throw DomainError.decodingError("Stored credential for key '\(key)' is not valid base64.")
+        try withFileLock(exclusive: false) {
+            let map = try loadMapLocked()
+            guard let encoded = map[key] else { return nil }
+            guard let decoded = Data(base64Encoded: encoded) else {
+                throw DomainError.decodingError("Stored credential for key '\(key)' is not valid base64.")
+            }
+            return decoded
         }
-        return decoded
     }
 
     public func deleteData(forKey key: String) throws {
-        lock.lock()
-        defer { lock.unlock() }
+        try withFileLock(exclusive: true) {
+            var map: [String: String]
+            do {
+                map = try loadMapLocked()
+            } catch DomainError.decodingError {
+                quarantineCorruptFileLocked()
+                return
+            }
+            guard map.removeValue(forKey: key) != nil else { return }
+            try saveMapLocked(map)
+        }
+    }
 
-        var map = try loadMapLocked()
-        guard map.removeValue(forKey: key) != nil else { return }
-        try saveMapLocked(map)
+    /// Loads every valid key/value pair from this file store (used by `AdaptiveCredentialStore`
+    /// to migrate ad-hoc credentials into Keychain when upgrading to a Developer-signed build).
+    internal func loadAllEntries() throws -> [String: Data] {
+        try withFileLock(exclusive: false) {
+            let map = try loadMapLocked()
+            var entries: [String: Data] = [:]
+            entries.reserveCapacity(map.count)
+            for (key, encoded) in map {
+                if let decoded = Data(base64Encoded: encoded) {
+                    entries[key] = decoded
+                }
+            }
+            return entries
+        }
+    }
+
+    /// Removes the underlying credential file (only called after successful Keychain migration).
+    internal func removeStorageFile() throws {
+        try withFileLock(exclusive: true) {
+            var st = Darwin.stat()
+            guard Darwin.lstat(fileURL.path, &st) == 0 else { return }
+            guard (st.st_mode & S_IFMT) == S_IFREG else { return }
+            if Darwin.unlink(fileURL.path) != 0 && errno != ENOENT {
+                throw DomainError.persistenceError(
+                    "Failed to remove migrated local credentials file: \(Self.errnoMessage(errno))"
+                )
+            }
+        }
+    }
+
+    // MARK: - Cross-Instance & Cross-Process Locking
+
+    private func withFileLock<T>(exclusive: Bool, _ body: () throws -> T) throws -> T {
+        let canonicalPath = fileURL.standardizedFileURL.path
+        let processLock = Self.pathLocks.withLock { table -> NSLock in
+            if let existing = table[canonicalPath] {
+                return existing
+            }
+            let created = NSLock()
+            table[canonicalPath] = created
+            return created
+        }
+
+        processLock.lock()
+        defer { processLock.unlock() }
+
+        let dirPath = fileURL.deletingLastPathComponent().path
+        let dirFD = Darwin.open(dirPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        if dirFD >= 0 {
+            let flockOp = exclusive ? LOCK_EX : LOCK_SH
+            while tgFlock(dirFD, flockOp) != 0 && errno == EINTR {}
+        }
+        defer {
+            if dirFD >= 0 {
+                _ = tgFlock(dirFD, LOCK_UN)
+                _ = Darwin.close(dirFD)
+            }
+        }
+
+        return try body()
+    }
+
+    // MARK: - Device-Bound AES-256-GCM Encryption
+
+    private static func deviceBindingSeed() -> Data {
+        var seed = keyDomainSalt
+        seed += "|uid=\(Darwin.getuid())"
+        #if os(macOS)
+        var uuidBytes = [UInt8](repeating: 0, count: 16)
+        var timeout = timespec(tv_sec: 1, tv_nsec: 0)
+        let rc = uuidBytes.withUnsafeMutableBufferPointer { buf -> Int32 in
+            guard let base = buf.baseAddress else { return -1 }
+            return Darwin.gethostuuid(base, &timeout)
+        }
+        if rc == 0 {
+            let hex = uuidBytes.map { String(format: "%02x", $0) }.joined()
+            seed += "|hw=\(hex)"
+        } else {
+            seed += "|home=\(FileManager.default.homeDirectoryForCurrentUser.path)"
+        }
+        #else
+        seed += "|home=\(FileManager.default.homeDirectoryForCurrentUser.path)"
+        #endif
+        return Data(seed.utf8)
+    }
+
+    private static func deriveEncryptionKey(salt: Data) -> SymmetricKey {
+        let ikm = SymmetricKey(data: deviceBindingSeed())
+        return HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: ikm,
+            salt: salt,
+            info: Data(encryptedFormatIdentifier.utf8),
+            outputByteCount: 32
+        )
+    }
+
+    private static func encryptPayload(_ plaintext: Data) throws -> Data {
+        let salt = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+        let key = deriveEncryptionKey(salt: salt)
+        let aad = Data(encryptedFormatIdentifier.utf8)
+        let sealedBox = try AES.GCM.seal(plaintext, using: key, authenticating: aad)
+        guard let combined = sealedBox.combined else {
+            throw DomainError.persistenceError("Failed to seal encrypted local credentials payload.")
+        }
+        let envelope = EncryptedStoreEnvelope(
+            format: encryptedFormatIdentifier,
+            saltBase64: salt.base64EncodedString(),
+            combinedBase64: combined.base64EncodedString()
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return try encoder.encode(envelope)
+    }
+
+    private static func decodeAndDecryptMap(from data: Data) throws -> [String: String] {
+        let decoder = JSONDecoder()
+        if let envelope = try? decoder.decode(EncryptedStoreEnvelope.self, from: data),
+           envelope.format == encryptedFormatIdentifier {
+            guard let salt = Data(base64Encoded: envelope.saltBase64),
+                  let combined = Data(base64Encoded: envelope.combinedBase64) else {
+                throw DomainError.decodingError("Malformed base64 in encrypted local credentials envelope.")
+            }
+            let key = deriveEncryptionKey(salt: salt)
+            let aad = Data(encryptedFormatIdentifier.utf8)
+            do {
+                let sealedBox = try AES.GCM.SealedBox(combined: combined)
+                let plaintext = try AES.GCM.open(sealedBox, using: key, authenticating: aad)
+                return try decoder.decode([String: String].self, from: plaintext)
+            } catch {
+                throw DomainError.decodingError(
+                    "Failed to decrypt local credentials file: \(error.localizedDescription)"
+                )
+            }
+        }
+        // Seamless migration from legacy plaintext JSON maps; next save re-encrypts with AES-GCM.
+        do {
+            return try decoder.decode([String: String].self, from: data)
+        } catch {
+            throw DomainError.decodingError("Failed to decode local credentials file: \(error.localizedDescription)")
+        }
+    }
+
+    private func quarantineCorruptFileLocked() {
+        var st = Darwin.stat()
+        guard Darwin.lstat(fileURL.path, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG else {
+            return
+        }
+        let stamp = Int(Date().timeIntervalSince1970)
+        let dir = fileURL.deletingLastPathComponent()
+        let quarantineURL = dir.appendingPathComponent(
+            "\(fileURL.lastPathComponent).corrupt-\(stamp)-\(UUID().uuidString.prefix(6).lowercased())",
+            isDirectory: false
+        )
+        if Darwin.rename(fileURL.path, quarantineURL.path) != 0 {
+            _ = Darwin.unlink(fileURL.path)
+        }
     }
 
     // MARK: - Private Locked I/O (0600 Owner-Only)
@@ -101,12 +288,29 @@ public final class FileProtectedCredentialStore: CredentialStoring, @unchecked S
                 "Local credentials file is not owned by the current user."
             )
         }
+        if (st.st_mode & 0o077) != 0 {
+            guard Darwin.fchmod(fd, mode_t(0o600)) == 0 else {
+                throw DomainError.persistenceError(
+                    "Local credentials file has overly permissive permissions and could not be tightened to 0600."
+                )
+            }
+        }
+        guard st.st_size <= Int64(Self.maxCredentialFileBytes) else {
+            throw DomainError.decodingError(
+                "Local credentials file exceeds maximum size limit (\(Self.maxCredentialFileBytes) bytes)."
+            )
+        }
 
         var data = Data()
         var buffer = [UInt8](repeating: 0, count: 4096)
         while true {
             let bytesRead = Darwin.read(fd, &buffer, buffer.count)
             if bytesRead > 0 {
+                if data.count + bytesRead > Self.maxCredentialFileBytes {
+                    throw DomainError.decodingError(
+                        "Local credentials file exceeds maximum size limit (\(Self.maxCredentialFileBytes) bytes)."
+                    )
+                }
                 data.append(contentsOf: buffer[0..<bytesRead])
             } else if bytesRead == 0 {
                 break
@@ -122,11 +326,7 @@ public final class FileProtectedCredentialStore: CredentialStoring, @unchecked S
         }
 
         guard !data.isEmpty else { return [:] }
-        do {
-            return try JSONDecoder().decode([String: String].self, from: data)
-        } catch {
-            throw DomainError.decodingError("Failed to decode local credentials file: \(error.localizedDescription)")
-        }
+        return try Self.decodeAndDecryptMap(from: data)
     }
 
     private func saveMapLocked(_ map: [String: String]) throws {
@@ -164,10 +364,13 @@ public final class FileProtectedCredentialStore: CredentialStoring, @unchecked S
         do {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys]
-            data = try encoder.encode(map)
+            let plaintext = try encoder.encode(map)
+            data = try Self.encryptPayload(plaintext)
+        } catch let domainError as DomainError {
+            throw domainError
         } catch {
             throw DomainError.persistenceError(
-                "Failed to encode local credentials file: \(error.localizedDescription)"
+                "Failed to encrypt local credentials file: \(error.localizedDescription)"
             )
         }
 
@@ -339,11 +542,38 @@ public final class AdaptiveCredentialStore: CredentialStoring, Sendable {
         if hasDeveloperSignature {
             self.activeBackend = .keychain
             self.underlying = keychainStore
+            Self.migrateLegacyFileCredentialsIfPresent(from: fileStore, to: keychainStore)
         } else {
             self.activeBackend = .localProtectedFile
             self.underlying = fileStore
         }
         #endif
+    }
+
+    /// Migrates any credentials stored in `FileProtectedCredentialStore` (from an earlier ad-hoc
+    /// or unsigned build) into macOS Keychain upon upgrading to a Developer-signed build, then
+    /// removes the legacy file once all keys are safely persisted in Keychain.
+    private static func migrateLegacyFileCredentialsIfPresent(
+        from fileStore: any CredentialStoring,
+        to keychainStore: any CredentialStoring
+    ) {
+        guard let localFileStore = fileStore as? FileProtectedCredentialStore else { return }
+        guard FileManager.default.fileExists(atPath: localFileStore.fileURL.path) else { return }
+        guard let entries = try? localFileStore.loadAllEntries() else { return }
+
+        var allMigrated = true
+        for (key, value) in entries {
+            do {
+                if try keychainStore.loadData(forKey: key) == nil {
+                    try keychainStore.saveData(value, forKey: key)
+                }
+            } catch {
+                allMigrated = false
+            }
+        }
+        if allMigrated {
+            try? localFileStore.removeStorageFile()
+        }
     }
 
     public func saveData(_ data: Data, forKey key: String) throws {

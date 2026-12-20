@@ -127,10 +127,6 @@ private struct ImportSession {
     private var pendingMetadata: [String: TakeoutVideoMetadata] = [:]
     private var pendingOrder: [String] = []
 
-    // Pre-fetched once per import session to eliminate O(N²) channel scans and N+1 watch_history queries.
-    private var hasPreloadedStoreState: Bool = false
-    private var existingWatchHistoryByVideoId: [String: WatchHistoryEntry] = [:]
-    private var knownChannelIds: Set<String> = []
     private var cachedMetadataVideoIds: Set<String> = []
 
     private var totalEntries: Int = 0
@@ -257,30 +253,13 @@ private struct ImportSession {
         }
     }
 
-    private mutating func preloadStoreStateIfNeeded() async throws {
-        guard !hasPreloadedStoreState else { return }
-
-        let existingHistory = try await store.fetchAllWatchHistory()
-        existingWatchHistoryByVideoId.reserveCapacity(existingHistory.count)
-        for entry in existingHistory {
-            existingWatchHistoryByVideoId[entry.videoId] = entry
-        }
-
-        let existingChannels = try await store.fetchAllChannels()
-        knownChannelIds.reserveCapacity(existingChannels.count)
-        for channel in existingChannels {
-            knownChannelIds.insert(channel.channelId)
-        }
-
-        hasPreloadedStoreState = true
-    }
-
     private mutating func flushPendingBatch() async throws {
         guard !pendingOrder.isEmpty || !pendingMetadata.isEmpty else { return }
 
-        try await preloadStoreStateIfNeeded()
-
         if !pendingOrder.isEmpty {
+            // Query fresh watch_history per batch immediately before computing upserts so concurrent
+            // local, manual, tvOS, or allowReplay updates during multi-batch imports are never clobbered.
+            let freshExistingByVideoId = try await store.fetchWatchHistory(videoIds: pendingOrder)
             var entriesToUpsert: [WatchHistoryEntry] = []
             entriesToUpsert.reserveCapacity(pendingOrder.count)
 
@@ -291,7 +270,7 @@ private struct ImportSession {
                     continue
                 }
 
-                let existing = existingWatchHistoryByVideoId[videoId]
+                let existing = freshExistingByVideoId[videoId]
                 let shouldWrite: Bool
                 if let existing {
                     if Self.isProtected(existing) {
@@ -334,14 +313,12 @@ private struct ImportSession {
 
             if !entriesToUpsert.isEmpty {
                 try await store.upsertWatchHistoryBatch(entriesToUpsert)
-                for entry in entriesToUpsert {
-                    existingWatchHistoryByVideoId[entry.videoId] = entry
-                }
             }
         }
 
         // Non-destructively cache video titles & creator names extracted from Takeout JSON (0 API calls)
-        // so Watch History and Watch-History Theme Recommendations work offline immediately.
+        // using atomic INSERT ... ON CONFLICT DO NOTHING so concurrent subscription, blocklist,
+        // RSS, or enriched video updates are never overwritten.
         if !pendingMetadata.isEmpty {
             let metaVideoIds = pendingMetadata.keys.filter { !cachedMetadataVideoIds.contains($0) }.sorted()
             if !metaVideoIds.isEmpty {
@@ -349,6 +326,7 @@ private struct ImportSession {
                 let existingVideoIds = Set(existingVideos.map(\.videoId))
 
                 var channelsToInsert: [Channel] = []
+                var queuedChannelIds: Set<String> = []
                 var videosToInsert: [Video] = []
 
                 for videoId in metaVideoIds {
@@ -359,7 +337,7 @@ private struct ImportSession {
                         continue
                     }
 
-                    if knownChannelIds.insert(meta.channelId).inserted {
+                    if queuedChannelIds.insert(meta.channelId).inserted {
                         channelsToInsert.append(
                             Channel(
                                 channelId: meta.channelId,
@@ -382,10 +360,10 @@ private struct ImportSession {
                 }
 
                 if !channelsToInsert.isEmpty {
-                    try await store.upsertChannels(channelsToInsert)
+                    try await store.insertChannelsIfAbsent(channelsToInsert)
                 }
                 if !videosToInsert.isEmpty {
-                    try await store.upsertVideos(videosToInsert)
+                    try await store.insertVideosIfAbsent(videosToInsert)
                 }
             }
         }

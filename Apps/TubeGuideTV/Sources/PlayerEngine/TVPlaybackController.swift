@@ -13,6 +13,7 @@ private final class PlaybackCleanupBox: @unchecked Sendable {
         var resolveTask: Task<StreamResolution, Error>?
         var audioMixTask: Task<Void, Never>?
         var heartbeatTask: Task<Void, Never>?
+        var stallTask: Task<Void, Never>?
         var unplayableTask: Task<Void, Never>?
         var statusObservation: NSKeyValueObservation?
         var timeControlObservation: NSKeyValueObservation?
@@ -43,6 +44,18 @@ private final class PlaybackCleanupBox: @unchecked Sendable {
             return state.heartbeatTask
         }
         old?.cancel()
+    }
+
+    func setStallTask(_ task: Task<Void, Never>?) {
+        let old = lock.withLockUnchecked { state -> Task<Void, Never>? in
+            defer { state.stallTask = task }
+            return state.stallTask
+        }
+        old?.cancel()
+    }
+
+    func hasActiveStallTask() -> Bool {
+        lock.withLockUnchecked { $0.stallTask != nil }
     }
 
     func setUnplayableTask(_ task: Task<Void, Never>?) {
@@ -82,6 +95,7 @@ private final class PlaybackCleanupBox: @unchecked Sendable {
         snapshot.resolveTask?.cancel()
         snapshot.audioMixTask?.cancel()
         snapshot.heartbeatTask?.cancel()
+        snapshot.stallTask?.cancel()
         snapshot.unplayableTask?.cancel()
         snapshot.statusObservation?.invalidate()
         snapshot.timeControlObservation?.invalidate()
@@ -123,6 +137,9 @@ public final class TVPlaybackController {
     // MARK: - Lifecycle Callbacks
 
     @ObservationIgnored public var onUnplayableVideo: (@MainActor (String) -> Void)?
+    /// Fired when sustained buffering/network stall exceeds `stallRecoveryDelaySec` without
+    /// permanently marking the video `is_unavailable = 1` in SQLite.
+    @ObservationIgnored public var onPlaybackStalled: (@MainActor (String) -> Void)?
     @ObservationIgnored public var onVideoEnded: (@MainActor () -> Void)?
     @ObservationIgnored public var onSponsorSkip: (@MainActor (SponsorSkipEvent) -> Void)?
     @ObservationIgnored public var onTelemetryUpdate: (@MainActor (PlayerTelemetry) -> Void)?
@@ -133,15 +150,19 @@ public final class TVPlaybackController {
     @ObservationIgnored private let heartbeatReporter: (any WatchtimeHeartbeatReporting)?
     @ObservationIgnored private let heartbeatIntervalSec: TimeInterval
     @ObservationIgnored private let unplayableDelaySec: TimeInterval
+    @ObservationIgnored private let stallRecoveryDelaySec: TimeInterval
     @ObservationIgnored private let audioMixFactory: AudioMixFactory
+    @ObservationIgnored private let usesCustomAudioMixFactory: Bool
     @ObservationIgnored private let cleanupBox = PlaybackCleanupBox()
 
-    @ObservationIgnored private var loadGeneration: UInt64 = 0
+    @ObservationIgnored internal private(set) var loadGeneration: UInt64 = 0
     @ObservationIgnored private var lastHeartbeatTimeSec: Double = 0
     @ObservationIgnored private var lastObservedProgressSec: Double = 0
     @ObservationIgnored private var didReportUnplayableForGeneration: Bool = false
     @ObservationIgnored private var didFlushTerminalHeartbeat: Bool = false
     @ObservationIgnored private var pendingJumpToLiveEdge: Bool = false
+    @ObservationIgnored private var pendingInitialStartSeconds: Double?
+    @ObservationIgnored private var latestSponsorSegmentsForActiveVideo: (videoId: String, segments: [SponsorSegment])?
     @ObservationIgnored private var didAttachAudioMixForGeneration: Bool = false
     @ObservationIgnored private var activeCreatorLoudnessLUFS: Double?
     @ObservationIgnored private var lastFlushTask: Task<Void, Never>?
@@ -152,6 +173,7 @@ public final class TVPlaybackController {
         player: AVPlayer = AVPlayer(),
         heartbeatIntervalSec: TimeInterval = TimeInterval(ConfigConstants.innerTubeWatchtimeHeartbeatSec),
         unplayableDelaySec: TimeInterval = TimeInterval(ConfigConstants.unplayableAutoReplaceDelaySec),
+        stallRecoveryDelaySec: TimeInterval = 15.0,
         undoToastDurationSec: TimeInterval = AVSponsorSkipEngine.undoToastDurationSec,
         audioMixFactory: AudioMixFactory? = nil
     ) {
@@ -160,7 +182,9 @@ public final class TVPlaybackController {
         self.player = player
         self.heartbeatIntervalSec = max(0.05, heartbeatIntervalSec)
         self.unplayableDelaySec = max(0.0, unplayableDelaySec)
+        self.stallRecoveryDelaySec = max(1.0, stallRecoveryDelaySec)
         self.sponsorCoordinator = SponsorBlockAVCoordinator(undoToastDurationSec: undoToastDurationSec)
+        self.usesCustomAudioMixFactory = (audioMixFactory != nil)
         self.audioMixFactory = audioMixFactory ?? { asset, mode, creatorLoudnessDb in
             try await CoreAudioLoudnessTapFactory.makeAudioMix(
                 for: asset,
@@ -208,6 +232,7 @@ public final class TVPlaybackController {
 
         let safeStartSec = (startSeconds.isFinite && startSeconds > 0.0) ? startSeconds : 0.0
         prepareLoadingState(videoId: videoId, startSeconds: safeStartSec, audioMode: audioMode)
+        latestSponsorSegmentsForActiveVideo = (videoId, segments)
 
         let resolver = self.streamResolver
         let resolveTask = Task<StreamResolution, Error> {
@@ -226,7 +251,13 @@ public final class TVPlaybackController {
             guard generation == loadGeneration else { return }
             isLoadingStream = false
             playbackError = error.localizedDescription
-            scheduleUnplayableRecovery(for: videoId, generation: generation)
+            // Only permanently blacklist (`is_unavailable = 1`) on terminal per-video errors
+            // (e.g., UNPLAYABLE / AGE_CHECK_REQUIRED / notFound). Never wipe healthy videos
+            // on transient network outages, HTTP 401/429, or auth failures.
+            if Self.isTerminalPerVideoError(error) {
+                scheduleUnplayableRecovery(for: videoId, generation: generation)
+            }
+            onTelemetryUpdate?(telemetry)
             return
         }
 
@@ -267,6 +298,7 @@ public final class TVPlaybackController {
     public func seek(to seconds: Double) {
         guard seconds.isFinite else { return }
         let clamped = durationSec > 0.0 ? min(max(0.0, seconds), durationSec) : max(0.0, seconds)
+        pendingInitialStartSeconds = nil
         sponsorCoordinator.recordManualScrub(to: clamped)
         currentTimeSec = clamped
         lastHeartbeatTimeSec = clamped
@@ -286,6 +318,9 @@ public final class TVPlaybackController {
     }
 
     public func updateSponsorSegments(_ segments: [SponsorSegment]) {
+        if let activeVideoId {
+            latestSponsorSegmentsForActiveVideo = (activeVideoId, segments)
+        }
         sponsorCoordinator.updateSegments(segments)
     }
 
@@ -307,6 +342,8 @@ public final class TVPlaybackController {
         if let seekBackSec {
             currentTimeSec = seekBackSec
             lastHeartbeatTimeSec = seekBackSec
+            lastObservedProgressSec = seekBackSec
+            onTelemetryUpdate?(telemetry)
         }
         activeUndoToast = sponsorCoordinator.activeUndoToast
         return seekBackSec
@@ -349,6 +386,7 @@ private extension TVPlaybackController {
         didReportUnplayableForGeneration = false
         didFlushTerminalHeartbeat = false
         pendingJumpToLiveEdge = false
+        pendingInitialStartSeconds = nil
         didAttachAudioMixForGeneration = false
         activeCreatorLoudnessLUFS = nil
     }
@@ -371,28 +409,62 @@ private extension TVPlaybackController {
         }
         activeCreatorLoudnessLUFS = creatorLUFS
 
-        let initialHandle = CoreAudioLoudnessTapHandle(mode: audioMode, creatorLoudnessDb: creatorLUFS)
-        audioTapHandle = initialHandle
-        appliedGainDb = initialHandle.currentAppliedGainDb()
+        if usesCustomAudioMixFactory {
+            let initialHandle = CoreAudioLoudnessTapHandle(mode: audioMode, creatorLoudnessDb: creatorLUFS)
+            audioTapHandle = initialHandle
+            appliedGainDb = initialHandle.currentAppliedGainDb()
+        } else {
+            audioTapHandle = nil
+            appliedGainDb = 0.0
+        }
 
         let asset = AVURLAsset(url: resolution.hlsManifestURL)
         let playerItem = AVPlayerItem(asset: asset)
 
+        let initialStartTarget: Double = {
+            if resolution.isLive && jumpToLiveEdgeIfLive { return 0.0 }
+            guard startSeconds > 0.0 else { return 0.0 }
+            return durationSec > 0.0 ? min(startSeconds, max(0.0, durationSec - 0.5)) : startSeconds
+        }()
+
+        let effectiveSegments: [SponsorSegment] = {
+            if let latest = latestSponsorSegmentsForActiveVideo, latest.videoId == requestedVideoId {
+                return latest.segments
+            }
+            return segments
+        }()
+
         player.replaceCurrentItem(with: playerItem)
         attachItemObservers(for: playerItem, videoId: requestedVideoId, generation: generation)
-        sponsorCoordinator.attach(to: player, videoId: requestedVideoId, segments: segments, settings: settings)
+        sponsorCoordinator.attach(
+            to: player,
+            videoId: requestedVideoId,
+            segments: effectiveSegments,
+            settings: settings,
+            expectedStartSeconds: initialStartTarget,
+            durationSec: durationSec
+        )
         attachCoreAudioMix(for: playerItem, mode: audioMode, creatorLoudnessLUFS: creatorLUFS, generation: generation)
 
         if resolution.isLive && jumpToLiveEdgeIfLive {
             pendingJumpToLiveEdge = true
+            pendingInitialStartSeconds = nil
             seekToLiveEdgeIfAvailable(playerItem: playerItem)
-        } else if startSeconds > 0.0 {
-            let clamped = durationSec > 0.0 ? min(startSeconds, max(0.0, durationSec - 0.5)) : startSeconds
-            currentTimeSec = clamped
-            lastHeartbeatTimeSec = clamped
-            lastObservedProgressSec = clamped
-            let startTime = CMTime(seconds: clamped, preferredTimescale: AVSponsorSkipEngine.boundaryTimescale)
-            player.seek(to: startTime, toleranceBefore: .zero, toleranceAfter: .zero) { _ in }
+        } else if initialStartTarget > 0.0 {
+            currentTimeSec = initialStartTarget
+            lastHeartbeatTimeSec = initialStartTarget
+            lastObservedProgressSec = initialStartTarget
+            pendingInitialStartSeconds = initialStartTarget
+            let startTime = CMTime(seconds: initialStartTarget, preferredTimescale: AVSponsorSkipEngine.boundaryTimescale)
+            player.seek(to: startTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
+                guard finished else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, self.loadGeneration == generation else { return }
+                    self.pendingInitialStartSeconds = nil
+                }
+            }
+        } else {
+            pendingInitialStartSeconds = nil
         }
 
         player.play()
@@ -412,13 +484,36 @@ private extension TVPlaybackController {
         for playerItem: AVPlayerItem,
         mode: AudioNormalizationMode,
         creatorLoudnessLUFS: Double?,
-        generation: UInt64
+        generation: UInt64,
+        allowPlayerItemTrackFallback: Bool = false
     ) {
         let factory = self.audioMixFactory
+        let customFactory = self.usesCustomAudioMixFactory
+        let hydratedAudioTrackIDs: [CMPersistentTrackID] = allowPlayerItemTrackFallback
+            ? playerItem.tracks.compactMap { itemTrack in
+                guard let assetTrack = itemTrack.assetTrack, assetTrack.mediaType == .audio else {
+                    return nil
+                }
+                return assetTrack.trackID
+            }
+            : []
         let mixTask = Task { @MainActor [weak self] in
             do {
-                let result = try await factory(playerItem.asset, mode, creatorLoudnessLUFS)
+                let result: (audioMix: AVAudioMix, handle: CoreAudioLoudnessTapHandle)
+                do {
+                    result = try await factory(playerItem.asset, mode, creatorLoudnessLUFS)
+                } catch CoreAudioLoudnessTapError.noAudioTracksAvailable where !hydratedAudioTrackIDs.isEmpty {
+                    result = try CoreAudioLoudnessTapFactory.makeAudioMix(
+                        forTrackIDs: hydratedAudioTrackIDs,
+                        mode: mode,
+                        creatorLoudnessDb: creatorLoudnessLUFS
+                    )
+                }
                 guard let self, self.loadGeneration == generation, !Task.isCancelled else { return }
+                if !customFactory, result.audioMix.inputParameters.isEmpty {
+                    // Never mark attached or publish fake gain when no CoreAudio tap was attached.
+                    return
+                }
                 result.handle.setMode(self.activeAudioMode)
                 playerItem.audioMix = result.audioMix
                 self.audioTapHandle = result.handle
@@ -434,9 +529,9 @@ private extension TVPlaybackController {
     func attachItemObservers(for playerItem: AVPlayerItem, videoId: String, generation: UInt64) {
         let statusObservation = playerItem.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
             let status = item.status
-            let errorDescription = item.error?.localizedDescription
+            let itemError = item.error
             Task { @MainActor [weak self] in
-                self?.handleItemStatusChange(status, errorDescription: errorDescription, generation: generation, videoId: videoId)
+                self?.handleItemStatusChange(status, itemError: itemError, generation: generation, videoId: videoId)
             }
         }
 
@@ -461,10 +556,12 @@ private extension TVPlaybackController {
             object: playerItem,
             queue: .main
         ) { [weak self] notification in
-            let errorMessage = (notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error)?.localizedDescription
+            let underlyingError = notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+            let errorMessage = underlyingError?.localizedDescription
             MainActor.assumeIsolated {
                 self?.handlePlaybackFailure(
                     message: errorMessage ?? "Playback failed before reaching the end of the stream.",
+                    underlyingError: underlyingError,
                     videoId: videoId,
                     generation: generation
                 )
@@ -476,7 +573,7 @@ private extension TVPlaybackController {
             object: playerItem,
             queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.scheduleUnplayableRecovery(for: videoId, generation: generation) }
+            MainActor.assumeIsolated { self?.scheduleStallRecovery(for: videoId, generation: generation) }
         }
 
         cleanupBox.setItemObservers(
@@ -488,7 +585,7 @@ private extension TVPlaybackController {
 
     func handleItemStatusChange(
         _ status: AVPlayerItem.Status,
-        errorDescription: String?,
+        itemError: Error?,
         generation: UInt64,
         videoId: String
     ) {
@@ -499,20 +596,44 @@ private extension TVPlaybackController {
             cleanupBox.setUnplayableTask(nil)
             if let item = player.currentItem {
                 let itemDuration = CMTimeGetSeconds(item.duration)
-                if itemDuration.isFinite && itemDuration > 0.0 { durationSec = itemDuration }
-                if pendingJumpToLiveEdge { seekToLiveEdgeIfAvailable(playerItem: item) }
+                if itemDuration.isFinite && itemDuration > 0.0 {
+                    durationSec = itemDuration
+                    sponsorCoordinator.updateDuration(itemDuration)
+                }
+                if pendingJumpToLiveEdge {
+                    seekToLiveEdgeIfAvailable(playerItem: item)
+                } else if let pendingStart = pendingInitialStartSeconds, pendingStart > 0.0 {
+                    let currentSec = CMTimeGetSeconds(player.currentTime())
+                    if !currentSec.isFinite || abs(currentSec - pendingStart) > 5.0 {
+                        let clamped = durationSec > 0.0 ? min(pendingStart, max(0.0, durationSec - 0.5)) : pendingStart
+                        let startTime = CMTime(seconds: clamped, preferredTimescale: AVSponsorSkipEngine.boundaryTimescale)
+                        player.seek(to: startTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
+                            guard finished else { return }
+                            Task { @MainActor [weak self] in
+                                guard let self, self.loadGeneration == generation else { return }
+                                self.pendingInitialStartSeconds = nil
+                                self.sponsorCoordinator.evaluateCurrentPositionIfReady()
+                            }
+                        }
+                    } else {
+                        pendingInitialStartSeconds = nil
+                    }
+                }
+                sponsorCoordinator.evaluateCurrentPositionIfReady()
                 if !didAttachAudioMixForGeneration {
                     attachCoreAudioMix(
                         for: item,
                         mode: activeAudioMode,
                         creatorLoudnessLUFS: activeCreatorLoudnessLUFS,
-                        generation: generation
+                        generation: generation,
+                        allowPlayerItemTrackFallback: true
                     )
                 }
             }
         case .failed:
             handlePlaybackFailure(
-                message: errorDescription ?? "Unable to play stream for \(videoId).",
+                message: itemError?.localizedDescription ?? "Unable to play stream for \(videoId).",
+                underlyingError: itemError,
                 videoId: videoId,
                 generation: generation
             )
@@ -529,24 +650,83 @@ private extension TVPlaybackController {
         case .playing:
             isPlaying = true
             playbackError = nil
+            cleanupBox.setStallTask(nil)
             cleanupBox.setUnplayableTask(nil)
         case .paused:
             isPlaying = false
+            cleanupBox.setStallTask(nil)
             cleanupBox.setUnplayableTask(nil)
         case .waitingToPlayAtSpecifiedRate:
-            if isPlaying { scheduleUnplayableRecovery(for: videoId, generation: generation) }
+            // Routine HLS buffering or post-seek rebuffering MUST NOT permanently blacklist videos;
+            // only surface a transient stall notification after `stallRecoveryDelaySec`.
+            if isPlaying { scheduleStallRecovery(for: videoId, generation: generation) }
         @unknown default:
             break
         }
         onTelemetryUpdate?(telemetry)
     }
 
-    func handlePlaybackFailure(message: String, videoId: String, generation: UInt64) {
+    func handlePlaybackFailure(message: String, underlyingError: Error?, videoId: String, generation: UInt64) {
         guard generation == loadGeneration else { return }
         isPlaying = false
+        cleanupBox.setStallTask(nil)
         playbackError = message
-        scheduleUnplayableRecovery(for: videoId, generation: generation)
+        if Self.isTerminalMediaFailure(underlyingError) {
+            scheduleUnplayableRecovery(for: videoId, generation: generation)
+        }
         onTelemetryUpdate?(telemetry)
+    }
+
+    /// Returns `true` ONLY for terminal per-video InnerTube/playability errors that warrant
+    /// marking `is_unavailable = 1` in SQLite (never network errors, HTTP 401/429, or auth errors).
+    static func isTerminalPerVideoError(_ error: Error) -> Bool {
+        if let domainError = error as? DomainError {
+            switch domainError {
+            case .notFound, .invalidInput:
+                return true
+            case .networkError, .authenticationRequired, .authenticationFailed,
+                 .quotaExceeded, .syncError, .persistenceError, .decodingError:
+                return false
+            }
+        }
+        return false
+    }
+
+    /// Returns `true` for non-network `AVPlayerItem` media/codec failures while excluding transient
+    /// `NSURLErrorDomain` connectivity/timeout/HTTP-auth errors so Wi-Fi dropouts never blacklist videos.
+    static func isTerminalMediaFailure(_ error: Error?) -> Bool {
+        guard let error else { return false }
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain {
+            return false
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError,
+           underlying.domain == NSURLErrorDomain {
+            return false
+        }
+        if nsError.domain == AVFoundationErrorDomain,
+           nsError.code == AVError.serverIncorrectlyConfigured.rawValue {
+            return false
+        }
+        return true
+    }
+
+    func scheduleStallRecovery(for videoId: String, generation: UInt64) {
+        guard generation == loadGeneration, !didReportUnplayableForGeneration else { return }
+        guard !cleanupBox.hasActiveStallTask(), !cleanupBox.hasActiveUnplayableTask() else { return }
+
+        let delaySec = stallRecoveryDelaySec
+        let stallTask = Task { @MainActor [weak self] in
+            if delaySec > 0.0 {
+                try? await Task.sleep(nanoseconds: UInt64((delaySec * 1_000_000_000.0).rounded()))
+            }
+            guard let self, !Task.isCancelled, self.loadGeneration == generation else { return }
+            self.cleanupBox.setStallTask(nil)
+            self.playbackError = "Stream buffering stalled — check your connection or skip to the next video."
+            self.onPlaybackStalled?(videoId)
+            self.onTelemetryUpdate?(self.telemetry)
+        }
+        cleanupBox.setStallTask(stallTask)
     }
 
     func handleItemDidPlayToEnd(generation: UInt64) {
@@ -554,6 +734,7 @@ private extension TVPlaybackController {
         isPlaying = false
         if durationSec > currentTimeSec { currentTimeSec = durationSec }
         cleanupBox.setHeartbeatTask(nil)
+        cleanupBox.setStallTask(nil)
         cleanupBox.setUnplayableTask(nil)
         flushOutgoingHeartbeatIfNeeded()
         onTelemetryUpdate?(telemetry)
@@ -562,6 +743,7 @@ private extension TVPlaybackController {
 
     func scheduleUnplayableRecovery(for videoId: String, generation: UInt64) {
         guard generation == loadGeneration, !didReportUnplayableForGeneration else { return }
+        cleanupBox.setStallTask(nil)
         guard !cleanupBox.hasActiveUnplayableTask() else { return }
 
         let delaySec = unplayableDelaySec
@@ -654,12 +836,22 @@ private extension TVPlaybackController {
             didReportUnplayableForGeneration = false
             didFlushTerminalHeartbeat = false
             pendingJumpToLiveEdge = false
+            pendingInitialStartSeconds = nil
+            latestSponsorSegmentsForActiveVideo = nil
             didAttachAudioMixForGeneration = false
             activeCreatorLoudnessLUFS = nil
         }
     }
 
     func seekToLiveEdgeIfAvailable(playerItem: AVPlayerItem) {
+        // Only jump to the seekable end for genuinely live/indefinite HLS broadcasts;
+        // finite VOD items (including archived livestreams) must never jump straight to EOF.
+        guard CMTIME_IS_INDEFINITE(playerItem.duration) else {
+            if playerItem.duration.isValid && playerItem.duration.isNumeric {
+                pendingJumpToLiveEdge = false
+            }
+            return
+        }
         guard let lastRangeValue = playerItem.seekableTimeRanges.last else { return }
         let liveEnd = CMTimeRangeGetEnd(lastRangeValue.timeRangeValue)
         guard liveEnd.isValid, liveEnd.isNumeric else { return }
@@ -686,7 +878,10 @@ private extension TVPlaybackController {
             }
             if let item = self.player.currentItem {
                 let itemDuration = CMTimeGetSeconds(item.duration)
-                if itemDuration.isFinite && itemDuration > 0.0 { self.durationSec = itemDuration }
+                if itemDuration.isFinite && itemDuration > 0.0 {
+                    self.durationSec = itemDuration
+                    self.sponsorCoordinator.updateDuration(itemDuration)
+                }
             }
             self.onTelemetryUpdate?(self.telemetry)
         }
@@ -705,5 +900,29 @@ private extension TVPlaybackController {
         sponsorCoordinator.onUndoToastChanged = { [weak self] toast in
             self?.activeUndoToast = toast
         }
+    }
+}
+
+extension TVPlaybackController {
+    func simulateTimeControlStatusChangeForTesting(
+        _ status: AVPlayer.TimeControlStatus,
+        generation: UInt64,
+        videoId: String
+    ) {
+        handleTimeControlStatusChange(status, generation: generation, videoId: videoId)
+    }
+
+    func simulatePlaybackFailureForTesting(
+        message: String,
+        underlyingError: Error?,
+        videoId: String,
+        generation: UInt64
+    ) {
+        handlePlaybackFailure(
+            message: message,
+            underlyingError: underlyingError,
+            videoId: videoId,
+            generation: generation
+        )
     }
 }

@@ -209,4 +209,39 @@ struct SettingsViewModelTests {
         await vm.saveSettings()
         #expect(vm.hasPendingRebuildChanges == false)
     }
+
+    @Test("SettingsViewModel saveAndApplyToLiveGuide and ThemeEditorViewModel updateDiscoveryQueries preserve concurrent overrides and drafts")
+    func atomicSettingsSaveAndTargetedDiscoveryQueryUpdate() async throws {
+        let env = try await SeededGuideEnvironment.make()
+        let settingsVM = SettingsViewModel(
+            store: env.store,
+            scheduler: env.scheduler,
+            clock: env.clock
+        )
+        let themeVM = ThemeEditorViewModel(
+            store: env.store,
+            scheduler: env.scheduler,
+            clock: env.clock
+        )
+        await settingsVM.load()
+        await themeVM.load()
+
+        // Concurrent per-theme audio override + SettingsViewModel saveAndApplyToLiveGuide must preserve both writes.
+        await themeVM.selectTheme("theme-tech")
+        await themeVM.setThemeAudioOverride(.lateNightBoost)
+        settingsVM.settings.sponsorBlockEnabled = false
+        await settingsVM.saveAndApplyToLiveGuide()
+
+        let persisted = try await env.store.fetchCurationSettings()
+        #expect(persisted.sponsorBlockEnabled == false)
+        #expect(persisted.perThemeAudioOverrides["theme-tech"] == .lateNightBoost)
+
+        // updateDiscoveryQueries patches only discoveryQueries without touching persisted name/color.
+        let beforeTheme = try #require(try await env.store.fetchTheme(id: "theme-tech"))
+        await themeVM.updateDiscoveryQueries(forTheme: "theme-tech", queries: ["swift 6 concurrency", "apple silicon"])
+        let afterTheme = try #require(try await env.store.fetchTheme(id: "theme-tech"))
+        #expect(afterTheme.name == beforeTheme.name)
+        #expect(afterTheme.colorHex == beforeTheme.colorHex)
+        #expect(afterTheme.discoveryQueries == ["swift 6 concurrency", "apple silicon"])
+    }
 }

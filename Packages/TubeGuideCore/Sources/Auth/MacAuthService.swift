@@ -15,7 +15,7 @@ public actor MacAuthService: AuthProviding {
         config.urlCache = nil
         config.httpCookieStorage = nil
         config.httpShouldSetCookies = false
-        return URLSession(configuration: config)
+        return URLSession(configuration: config, delegate: OAuthNoRedirectDelegate.shared, delegateQueue: nil)
     }()
 
     private var configuration: OAuthClientConfiguration
@@ -27,6 +27,7 @@ public actor MacAuthService: AuthProviding {
     private var cachedTokens: OAuthTokenSet?
     private var hasLoadedFromStore: Bool = false
     private var inFlightRefreshTask: Task<OAuthTokenSet, Error>?
+    private var refreshWaiters: [UUID: CheckedContinuation<OAuthTokenSet, Error>] = [:]
     private var stateGeneration: UInt64 = 0
 
     public init(
@@ -79,13 +80,20 @@ public actor MacAuthService: AuthProviding {
         stateGeneration &+= 1
         inFlightRefreshTask?.cancel()
         inFlightRefreshTask = nil
-        try persistTokens(tokens)
+        do {
+            try persistTokens(tokens)
+            resumeAllRefreshWaiters(with: .success(tokens))
+        } catch {
+            resumeAllRefreshWaiters(with: .failure(error))
+            throw error
+        }
     }
 
     public func signOut() async throws {
         stateGeneration &+= 1
         inFlightRefreshTask?.cancel()
         inFlightRefreshTask = nil
+        resumeAllRefreshWaiters(with: .failure(DomainError.authenticationRequired))
         cachedTokens = nil
         hasLoadedFromStore = true
         try credentialStore.deleteData(forKey: Self.tokenStorageKey)
@@ -100,13 +108,20 @@ public actor MacAuthService: AuthProviding {
         timeoutSec: TimeInterval = 60,
         openAuthorizationURL: @Sendable (URL) async throws -> Void
     ) async throws -> OAuthTokenSet {
-        try OAuthClientConfigurationStore.validateAuthorizationEndpoint(configuration.authorizationEndpoint)
+        let snapshotConfig = configuration
+        guard !snapshotConfig.clientId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw DomainError.invalidInput("OAuth clientId must not be empty.")
+        }
+        try OAuthClientConfigurationStore.validateAuthorizationEndpoint(snapshotConfig.authorizationEndpoint)
+        if !Self.isAllowedMockTestTokenEndpoint(snapshotConfig.tokenEndpoint, session: session) {
+            try OAuthClientConfigurationStore.validateTokenEndpoint(snapshotConfig.tokenEndpoint)
+        }
 
         let server = try LoopbackOAuthServer()
         defer { server.close() }
 
         let pkce = PKCEGenerator.generate()
-        let authURL = configuration.buildAuthorizationURL(
+        let authURL = snapshotConfig.buildAuthorizationURL(
             redirectURI: server.redirectURI,
             pkce: pkce
         )
@@ -121,7 +136,8 @@ public actor MacAuthService: AuthProviding {
         return try await exchangeAuthorizationCode(
             code: authorizationCode,
             codeVerifier: pkce.codeVerifier,
-            redirectURI: server.redirectURI
+            redirectURI: server.redirectURI,
+            using: snapshotConfig
         )
     }
 
@@ -131,7 +147,21 @@ public actor MacAuthService: AuthProviding {
         codeVerifier: String,
         redirectURI: String
     ) async throws -> OAuthTokenSet {
-        guard !configuration.clientId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        try await exchangeAuthorizationCode(
+            code: code,
+            codeVerifier: codeVerifier,
+            redirectURI: redirectURI,
+            using: configuration
+        )
+    }
+
+    private func exchangeAuthorizationCode(
+        code: String,
+        codeVerifier: String,
+        redirectURI: String,
+        using config: OAuthClientConfiguration
+    ) async throws -> OAuthTokenSet {
+        guard !config.clientId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw DomainError.invalidInput("OAuth clientId must not be empty.")
         }
         guard !code.isEmpty else {
@@ -144,7 +174,7 @@ public actor MacAuthService: AuthProviding {
             throw DomainError.invalidInput("Redirect URI must not be empty.")
         }
 
-        let config = configuration
+        let generationBeforeAwait = stateGeneration
         var parameters: [(String, String)] = [
             ("grant_type", "authorization_code"),
             ("code", code),
@@ -163,6 +193,11 @@ public actor MacAuthService: AuthProviding {
             failureContext: "Token exchange"
         )
 
+        try Task.checkCancellation()
+        guard stateGeneration == generationBeforeAwait else {
+            throw DomainError.authenticationRequired
+        }
+
         let tokenSet = OAuthTokenSet(
             accessToken: response.accessToken,
             refreshToken: response.refreshToken,
@@ -175,6 +210,7 @@ public actor MacAuthService: AuthProviding {
         stateGeneration &+= 1
         inFlightRefreshTask?.cancel()
         inFlightRefreshTask = nil
+        resumeAllRefreshWaiters(with: .success(tokenSet))
         try persistTokens(tokenSet)
         return tokenSet
     }
@@ -189,12 +225,37 @@ public actor MacAuthService: AuthProviding {
             return tokens.accessToken
         }
 
-        if let existingRefreshTask = inFlightRefreshTask {
-            let refreshed = try await existingRefreshTask.value
-            return refreshed.accessToken
+        return try await refreshTokensSingleFlight(existingTokens: tokens).accessToken
+    }
+
+    /// Forces a single-flight OAuth token refresh using the stored `refresh_token`, even if the
+    /// cached access token has not reached its local expiration timestamp (e.g., after an HTTP 401).
+    public func forceRefreshAccessToken() async throws -> String {
+        try await forceRefreshAccessToken(ifMatching: nil)
+    }
+
+    /// Forces a single-flight OAuth token refresh only if the current stored token still matches
+    /// `failedAccessToken` (or if `failedAccessToken` is nil), guarded by `stateGeneration` so
+    /// concurrent sign-outs or account switches are never resurrected into Keychain.
+    public func forceRefreshAccessToken(ifMatching failedAccessToken: String?) async throws -> String {
+        guard let tokens = try loadTokensIfNeeded() else {
+            throw DomainError.authenticationRequired
+        }
+        if let failedAccessToken,
+           !failedAccessToken.isEmpty,
+           tokens.accessToken != failedAccessToken,
+           !tokens.isExpired(at: clock.nowUnix, leewaySec: expiryLeewaySec) {
+            return tokens.accessToken
+        }
+        return try await refreshTokensSingleFlight(existingTokens: tokens).accessToken
+    }
+
+    private func refreshTokensSingleFlight(existingTokens: OAuthTokenSet) async throws -> OAuthTokenSet {
+        if inFlightRefreshTask != nil {
+            return try await awaitInFlightRefresh()
         }
 
-        guard let refreshToken = tokens.refreshToken, !refreshToken.isEmpty else {
+        guard let refreshToken = existingTokens.refreshToken, !refreshToken.isEmpty else {
             throw DomainError.authenticationRequired
         }
 
@@ -207,21 +268,58 @@ public actor MacAuthService: AuthProviding {
             do {
                 let refreshed = try await Self.performTokenRefresh(
                     refreshToken: refreshToken,
-                    existingTokens: tokens,
+                    existingTokens: existingTokens,
                     configuration: config,
                     session: session,
                     clock: clock
                 )
                 return try self.commitRefreshedTokens(refreshed, generation: generation)
             } catch {
-                self.clearInFlightRefreshIfMatching(generation: generation)
+                self.failInFlightRefreshIfMatching(error: error, generation: generation)
                 throw error
             }
         }
 
         inFlightRefreshTask = refreshTask
-        let refreshed = try await refreshTask.value
-        return refreshed.accessToken
+        return try await awaitInFlightRefresh()
+    }
+
+    private func awaitInFlightRefresh() async throws -> OAuthTokenSet {
+        let waiterId = UUID()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                if inFlightRefreshTask == nil {
+                    if let tokens = cachedTokens,
+                       !tokens.isExpired(at: clock.nowUnix, leewaySec: expiryLeewaySec) {
+                        continuation.resume(returning: tokens)
+                    } else {
+                        continuation.resume(throwing: DomainError.authenticationRequired)
+                    }
+                    return
+                }
+                refreshWaiters[waiterId] = continuation
+            }
+        } onCancel: {
+            Task { await self.cancelRefreshWaiter(id: waiterId) }
+        }
+    }
+
+    private func cancelRefreshWaiter(id: UUID) {
+        if let continuation = refreshWaiters.removeValue(forKey: id) {
+            continuation.resume(throwing: CancellationError())
+        }
+    }
+
+    private func resumeAllRefreshWaiters(with result: Result<OAuthTokenSet, Error>) {
+        let waiters = Array(refreshWaiters.values)
+        refreshWaiters.removeAll()
+        for continuation in waiters {
+            continuation.resume(with: result)
+        }
     }
 
     // MARK: - Persistence Helpers
@@ -272,13 +370,20 @@ public actor MacAuthService: AuthProviding {
             throw DomainError.authenticationRequired
         }
         inFlightRefreshTask = nil
-        try persistTokens(refreshed)
+        do {
+            try persistTokens(refreshed)
+        } catch {
+            resumeAllRefreshWaiters(with: .failure(error))
+            throw error
+        }
+        resumeAllRefreshWaiters(with: .success(refreshed))
         return refreshed
     }
 
-    private func clearInFlightRefreshIfMatching(generation: UInt64) {
+    private func failInFlightRefreshIfMatching(error: Error, generation: UInt64) {
         if stateGeneration == generation {
             inFlightRefreshTask = nil
+            resumeAllRefreshWaiters(with: .failure(error))
         }
     }
 
@@ -408,7 +513,7 @@ public actor MacAuthService: AuthProviding {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await session.data(for: request)
+            (data, response) = try await session.data(for: request, delegate: OAuthNoRedirectDelegate.shared)
         } catch is CancellationError {
             throw CancellationError()
         } catch let urlError as URLError where urlError.code == .cancelled {

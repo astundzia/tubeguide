@@ -16,9 +16,33 @@ final class StartupLoginUIState: ObservableObject {
     @Published var isWorking: Bool = false
     @Published var statusNote: String?
     @Published var errorMessage: String?
+    var oauthAttemptGeneration: UInt64 = 0
+    var activeSignInTask: Task<Void, Never>?
 
     init(initialClientID: String) {
         self.draftClientID = initialClientID
+    }
+
+    func startOAuthAttempt(
+        _ operation: @escaping @MainActor (UInt64) async -> Void
+    ) {
+        activeSignInTask?.cancel()
+        oauthAttemptGeneration &+= 1
+        let generation = oauthAttemptGeneration
+        activeSignInTask = Task { @MainActor [weak self] in
+            await operation(generation)
+            if let self, self.oauthAttemptGeneration == generation {
+                self.activeSignInTask = nil
+            }
+        }
+    }
+
+    func cancelActiveOAuthAttempt() {
+        oauthAttemptGeneration &+= 1
+        activeSignInTask?.cancel()
+        activeSignInTask = nil
+        isWorking = false
+        statusNote = nil
     }
 }
 
@@ -348,7 +372,9 @@ struct GoogleStartupLoginView: View {
 
                             HStack(spacing: 12) {
                                 Button {
-                                    Task { await runGoogleOAuthSignIn() }
+                                    uiState.startOAuthAttempt { attemptGen in
+                                        await runGoogleOAuthSignIn(attemptGen: attemptGen)
+                                    }
                                 } label: {
                                     HStack(spacing: 8) {
                                         if uiState.isWorking {
@@ -367,8 +393,7 @@ struct GoogleStartupLoginView: View {
                                 if uiState.isWorking {
                                     Button("Cancel") {
                                         container.cancelGoogleOAuthSignIn()
-                                        uiState.isWorking = false
-                                        uiState.statusNote = nil
+                                        uiState.cancelActiveOAuthAttempt()
                                     }
                                     .buttonStyle(.bordered)
                                     .controlSize(.large)
@@ -400,10 +425,15 @@ struct GoogleStartupLoginView: View {
                                 expandedByDefault: !container.hasConfiguredOAuthClient,
                                 isBusy: uiState.isWorking,
                                 onImportJSONFile: { fileURL in
-                                    Task { await importOAuthJSONAndSignIn(from: fileURL) }
+                                    uiState.startOAuthAttempt { attemptGen in
+                                        await importOAuthJSONAndSignIn(from: fileURL, attemptGen: attemptGen)
+                                    }
                                 },
                                 onChooseJSONFile: {
-                                    Task { await pickAndImportOAuthJSONAndSignIn() }
+                                    guard let url = SettingsFilePanels.chooseOAuthClientJSONURL() else { return }
+                                    uiState.startOAuthAttempt { attemptGen in
+                                        await importOAuthJSONAndSignIn(from: url, attemptGen: attemptGen)
+                                    }
                                 }
                             )
 
@@ -423,7 +453,9 @@ struct GoogleStartupLoginView: View {
 
                             HStack(spacing: 12) {
                                 Button {
-                                    Task { await saveManualCredentialsAndSignIn() }
+                                    uiState.startOAuthAttempt { attemptGen in
+                                        await saveManualCredentialsAndSignIn(attemptGen: attemptGen)
+                                    }
                                 } label: {
                                     HStack(spacing: 8) {
                                         if uiState.isWorking {
@@ -442,8 +474,7 @@ struct GoogleStartupLoginView: View {
                                 if uiState.isWorking {
                                     Button("Cancel") {
                                         container.cancelGoogleOAuthSignIn()
-                                        uiState.isWorking = false
-                                        uiState.statusNote = nil
+                                        uiState.cancelActiveOAuthAttempt()
                                     }
                                     .buttonStyle(.bordered)
                                 }
@@ -644,53 +675,69 @@ struct GoogleStartupLoginView: View {
         }
     }
 
-    private func runGoogleOAuthSignIn() async {
+    private func runGoogleOAuthSignIn(attemptGen: UInt64) async {
         uiState.isWorking = true
         uiState.errorMessage = nil
         uiState.statusNote = "Opening Google Sign-In in your browser…"
-        defer { uiState.isWorking = false }
+        defer {
+            if uiState.oauthAttemptGeneration == attemptGen {
+                uiState.isWorking = false
+            }
+        }
 
         do {
             try await container.performGoogleOAuthSignIn()
+            guard uiState.oauthAttemptGeneration == attemptGen else { return }
             uiState.statusNote = "Signed in and synced subscriptions!"
         } catch is CancellationError {
-            uiState.statusNote = nil
+            if uiState.oauthAttemptGeneration == attemptGen {
+                uiState.statusNote = nil
+            }
         } catch {
+            guard uiState.oauthAttemptGeneration == attemptGen else { return }
             uiState.statusNote = nil
             uiState.errorMessage = error.localizedDescription
         }
     }
 
-    private func pickAndImportOAuthJSONAndSignIn() async {
-        guard let url = SettingsFilePanels.chooseOAuthClientJSONURL() else { return }
-        await importOAuthJSONAndSignIn(from: url)
-    }
-
-    private func importOAuthJSONAndSignIn(from url: URL) async {
+    private func importOAuthJSONAndSignIn(from url: URL, attemptGen: UInt64) async {
         uiState.isWorking = true
         uiState.errorMessage = nil
         uiState.statusNote = "Importing \(url.lastPathComponent) and launching Google Sign-In…"
-        defer { uiState.isWorking = false }
+        defer {
+            if uiState.oauthAttemptGeneration == attemptGen {
+                uiState.isWorking = false
+            }
+        }
 
         do {
             let clientId = try await container.importOAuthClientJSON(from: url)
+            guard uiState.oauthAttemptGeneration == attemptGen else { return }
             uiState.draftClientID = clientId
             uiState.isEditingClientID = false
             try await container.performGoogleOAuthSignIn()
+            guard uiState.oauthAttemptGeneration == attemptGen else { return }
             uiState.statusNote = "Signed in and synced subscriptions!"
         } catch is CancellationError {
-            uiState.statusNote = nil
+            if uiState.oauthAttemptGeneration == attemptGen {
+                uiState.statusNote = nil
+            }
         } catch {
+            guard uiState.oauthAttemptGeneration == attemptGen else { return }
             uiState.statusNote = nil
             uiState.errorMessage = error.localizedDescription
         }
     }
 
-    private func saveManualCredentialsAndSignIn() async {
+    private func saveManualCredentialsAndSignIn(attemptGen: UInt64) async {
         uiState.isWorking = true
         uiState.errorMessage = nil
         uiState.statusNote = "Saving credentials to Keychain and opening Google Sign-In…"
-        defer { uiState.isWorking = false }
+        defer {
+            if uiState.oauthAttemptGeneration == attemptGen {
+                uiState.isWorking = false
+            }
+        }
 
         do {
             let trimmedSecret = uiState.draftClientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -698,12 +745,17 @@ struct GoogleStartupLoginView: View {
                 clientID: uiState.draftClientID,
                 clientSecret: trimmedSecret.isEmpty ? nil : trimmedSecret
             )
+            guard uiState.oauthAttemptGeneration == attemptGen else { return }
             uiState.isEditingClientID = false
             try await container.performGoogleOAuthSignIn()
+            guard uiState.oauthAttemptGeneration == attemptGen else { return }
             uiState.statusNote = "Signed in and synced subscriptions!"
         } catch is CancellationError {
-            uiState.statusNote = nil
+            if uiState.oauthAttemptGeneration == attemptGen {
+                uiState.statusNote = nil
+            }
         } catch {
+            guard uiState.oauthAttemptGeneration == attemptGen else { return }
             uiState.statusNote = nil
             uiState.errorMessage = error.localizedDescription
         }

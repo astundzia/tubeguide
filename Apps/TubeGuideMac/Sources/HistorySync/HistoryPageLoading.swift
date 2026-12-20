@@ -202,6 +202,7 @@ internal enum HistoryPageScripts: Sendable {
             ? [...initial.onResponseReceivedActions]
             : [];
         let continuationPageCount = 0;
+        let hasInitialContinuationToken = false;
 
         try {
             const ytcfg = window.ytcfg;
@@ -216,6 +217,7 @@ internal enum HistoryPageScripts: Sendable {
             const authHeader = await buildAuthHeader();
 
             let nextToken = findContinuationToken(initial.contents);
+            hasInitialContinuationToken = Boolean(nextToken);
             const seenTokens = new Set();
             const limit = typeof maxPages === 'number' && maxPages > 0 ? Math.floor(maxPages) : 0;
 
@@ -264,7 +266,8 @@ internal enum HistoryPageScripts: Sendable {
         return JSON.stringify({
             contents: initial.contents,
             onResponseReceivedActions: allActions,
-            continuationPageCount
+            continuationPageCount,
+            hasInitialContinuationToken
         });
         """
 }
@@ -322,8 +325,38 @@ private final class OffscreenHistoryWebViewSession: NSObject, WKNavigationDelega
                     return null;
                 };
 
-                const scrolledRenderers = [];
+                const initial = (typeof window.ytInitialData === 'object' && window.ytInitialData !== null)
+                    ? window.ytInitialData
+                    : null;
+
+                // Seed `seen` with every videoId already present in `window.ytInitialData` so DOM
+                // fallback cards never overwrite real partial progress from `ytInitialData.contents`.
                 const seen = new Set();
+                const collectInitialVideoIds = (node) => {
+                    if (!node || typeof node !== 'object') return;
+                    if (Array.isArray(node)) {
+                        for (let i = 0; i < node.length; i++) collectInitialVideoIds(node[i]);
+                        return;
+                    }
+                    if (typeof node.videoId === 'string' && /^[A-Za-z0-9_-]{11}$/.test(node.videoId)) {
+                        seen.add(node.videoId);
+                    }
+                    if (typeof node.contentId === 'string' && /^[A-Za-z0-9_-]{11}$/.test(node.contentId)) {
+                        seen.add(node.contentId);
+                    }
+                    for (const key of Object.keys(node)) {
+                        if (key === 'topbar' || key === 'header' || key === 'responseContext' || key === 'trackingParams') {
+                            continue;
+                        }
+                        collectInitialVideoIds(node[key]);
+                    }
+                };
+                if (initial) {
+                    collectInitialVideoIds(initial.contents);
+                    collectInitialVideoIds(initial.onResponseReceivedActions);
+                }
+
+                const scrolledRenderers = [];
                 const cards = document.querySelectorAll('ytd-video-renderer, yt-lockup-view-model');
 
                 for (const card of cards) {
@@ -362,13 +395,13 @@ private final class OffscreenHistoryWebViewSession: NSObject, WKNavigationDelega
                         renderer.thumbnailOverlays = [{
                             thumbnailOverlayResumePlaybackRenderer: { percentDurationWatched: pct }
                         }];
+                    } else {
+                        // Never assume an unhydrated/missing DOM progress bar means 100% watched.
+                        renderer.tgDomFallbackMissingProgress = true;
                     }
                     scrolledRenderers.push({ videoRenderer: renderer });
                 }
 
-                const initial = (typeof window.ytInitialData === 'object' && window.ytInitialData !== null)
-                    ? window.ytInitialData
-                    : null;
                 const actions = [];
                 if (initial && Array.isArray(initial.onResponseReceivedActions)) {
                     for (const a of initial.onResponseReceivedActions) actions.push(a);
@@ -475,7 +508,8 @@ private final class OffscreenHistoryWebViewSession: NSObject, WKNavigationDelega
                 // Avoid decoding multi-MB JSON synchronously on @MainActor just to check continuationPageCount.
                 let hasExtraPages = paginatedJSON.contains("\"continuationPageCount\":")
                     && !paginatedJSON.contains("\"continuationPageCount\":0")
-                if hasExtraPages || maxScrollPages == 0 {
+                let hadNoContinuationToken = paginatedJSON.contains("\"hasInitialContinuationToken\":false")
+                if hasExtraPages || hadNoContinuationToken || maxScrollPages == 0 {
                     return paginatedJSON
                 }
             }

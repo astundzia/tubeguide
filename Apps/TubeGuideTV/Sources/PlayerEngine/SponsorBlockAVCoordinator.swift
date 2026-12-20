@@ -47,6 +47,7 @@ public struct AVSponsorSkipEngine: Sendable, Equatable {
     public static let periodicIntervalSec: Double = 0.25
     public static let skipTailGuardSec: Double = 0.25
     public static let pendingSeekTimeoutSec: TimeInterval = 2.0
+    public static let maxSkipAttemptsPerSegment: Int = 3
     public static let undoToastDurationSec: TimeInterval = SponsorSkipUndoToast.defaultDurationSec
 
     public private(set) var videoId: String
@@ -59,13 +60,24 @@ public struct AVSponsorSkipEngine: Sendable, Equatable {
     public private(set) var activeMuteSegment: SponsorSegment?
     /// True only when TubeGuide muted the player (false when the viewer had already muted).
     public private(set) var didInitiateMute: Bool = false
+    private var isUserManuallyMuted: Bool = false
     public private(set) var skippedSegmentUUIDs: Set<String> = []
     public private(set) var lastObservedTimeSec: Double?
+    public private(set) var expectedStartSeconds: Double = 0
+    public private(set) var durationSec: Double = 0
 
+    private var hasSettledInitialStart: Bool = true
+    private var initialStartSettleDeadline: TimeInterval = 0
+    private var preStartSuppressedUUIDs: Set<String> = []
     private var lastSkippedSegmentUUIDs: Set<String> = []
     private var graceLockExpiries: [String: TimeInterval] = [:]
     private var pendingSeekTarget: Double?
     private var pendingSeekExpiresAt: TimeInterval = 0
+    private var pendingSeekSegmentUUIDs: Set<String> = []
+    private var nextSeekToken: UInt64 = 0
+    public private(set) var activePendingSeekToken: UInt64 = 0
+    private var skipAttemptCounts: [String: Int] = [:]
+    private var hasUserScrubbedSinceReset: Bool = false
 
     public init(
         videoId: String = "",
@@ -105,7 +117,11 @@ public struct AVSponsorSkipEngine: Sendable, Equatable {
                 continue
             }
 
-            let cmTime = CMTime(seconds: segment.startSec, preferredTimescale: Self.boundaryTimescale)
+            // Round up to the next timescale-600 tick so CMTimeGetSeconds(cmTime) >= segment.startSec
+            // and the boundary callback never fires slightly before `isWithinSkipEntryWindow`.
+            let scaledTicks = ceil(segment.startSec * Double(Self.boundaryTimescale))
+            guard scaledTicks.isFinite, scaledTicks >= 0, scaledTicks < Double(CMTimeValue.max) else { continue }
+            let cmTime = CMTime(value: CMTimeValue(scaledTicks), timescale: Self.boundaryTimescale)
             if cmTime.isValid, cmTime.isNumeric, seenTicks.insert(cmTime.value).inserted {
                 times.append(cmTime)
             }
@@ -119,7 +135,13 @@ public struct AVSponsorSkipEngine: Sendable, Equatable {
         Self.boundaryTimes(for: segments, settings: settings)
     }
 
-    public mutating func reset(for videoId: String, segments: [SponsorSegment]) {
+    public mutating func reset(
+        for videoId: String,
+        segments: [SponsorSegment],
+        expectedStartSeconds: Double = 0,
+        durationSec: Double = 0
+    ) {
+        let safeStart = (expectedStartSeconds.isFinite && expectedStartSeconds > 0) ? expectedStartSeconds : 0
         self.videoId = videoId
         self.segments = Self.sortedSegments(segments)
         self.lastSkippedEvent = nil
@@ -128,14 +150,61 @@ public struct AVSponsorSkipEngine: Sendable, Equatable {
         self.activeMuteSegment = nil
         self.didInitiateMute = false
         self.skippedSegmentUUIDs.removeAll()
+        self.preStartSuppressedUUIDs.removeAll()
         self.graceLockExpiries.removeAll()
         self.pendingSeekTarget = nil
         self.pendingSeekExpiresAt = 0
+        self.pendingSeekSegmentUUIDs.removeAll()
+        self.activePendingSeekToken = 0
+        self.skipAttemptCounts.removeAll()
+        self.hasUserScrubbedSinceReset = false
         self.lastObservedTimeSec = nil
+        self.expectedStartSeconds = safeStart
+        self.durationSec = (durationSec.isFinite && durationSec > 0) ? durationSec : 0
+        if safeStart > 1.0 {
+            self.hasSettledInitialStart = false
+            self.initialStartSettleDeadline = 0
+            for segment in self.segments where segment.endSec <= safeStart - Self.skipTailGuardSec {
+                self.preStartSuppressedUUIDs.insert(segment.segmentUUID)
+            }
+        } else {
+            self.hasSettledInitialStart = true
+            self.initialStartSettleDeadline = 0
+        }
     }
 
     public mutating func updateSegments(_ segments: [SponsorSegment]) {
         self.segments = Self.sortedSegments(segments)
+        let shouldPreSuppressBeforeStart = expectedStartSeconds > 1.0
+            && (!hasSettledInitialStart
+                || (!hasUserScrubbedSinceReset
+                    && (lastObservedTimeSec ?? expectedStartSeconds) >= expectedStartSeconds - 5.0))
+        if shouldPreSuppressBeforeStart {
+            for segment in self.segments where segment.endSec <= expectedStartSeconds - Self.skipTailGuardSec {
+                self.preStartSuppressedUUIDs.insert(segment.segmentUUID)
+            }
+        }
+    }
+
+    public mutating func updateDuration(_ durationSec: Double) {
+        guard durationSec.isFinite, durationSec > 0 else { return }
+        self.durationSec = durationSec
+    }
+
+    /// Rolls back the active pending seek ONLY when `token` matches `activePendingSeekToken`,
+    /// eliminating self-cancelling retry storms when an older AVPlayer.seek completion fires late.
+    public mutating func handlePendingSeekFailed(token: UInt64) {
+        guard token != 0, activePendingSeekToken == token, pendingSeekTarget != nil else { return }
+        rollbackPendingSeekUUIDsForRetry()
+        pendingSeekTarget = nil
+        pendingSeekExpiresAt = 0
+        pendingSeekSegmentUUIDs.removeAll()
+        activePendingSeekToken = 0
+    }
+
+    public mutating func handlePendingSeekFailed(targetSeconds: Double) {
+        guard let target = pendingSeekTarget, abs(target - targetSeconds) <= 0.5 else { return }
+        handlePendingSeekFailed(token: activePendingSeekToken)
     }
 
     /// Evaluates current playback position at `now` and returns all resulting native player decisions.
@@ -150,14 +219,38 @@ public struct AVSponsorSkipEngine: Sendable, Equatable {
         if !self.videoId.isEmpty && !videoId.isEmpty && videoId != self.videoId { return [] }
         let effectiveVideoId = videoId.isEmpty ? self.videoId : videoId
 
-        graceLockExpiries = graceLockExpiries.filter { $0.value > now }
+        if !graceLockExpiries.isEmpty {
+            graceLockExpiries = graceLockExpiries.filter { $0.value > now }
+        }
+
+        // Wait for initial resume/live-clock seek to settle so early t=0 ticks never yank playback
+        // back to the end of a 0:00 intro/sponsor segment.
+        if !hasSettledInitialStart && expectedStartSeconds > 1.0 {
+            if initialStartSettleDeadline == 0 {
+                initialStartSettleDeadline = now + 6.0
+            }
+            if currentTimeSec >= expectedStartSeconds - 5.0 || now >= initialStartSettleDeadline {
+                hasSettledInitialStart = true
+            } else {
+                return []
+            }
+        }
+
         lastObservedTimeSec = currentTimeSec
 
-        if let target = pendingSeekTarget,
-           currentTimeSec >= (target - Self.skipTailGuardSec) || now >= pendingSeekExpiresAt
-        {
-            pendingSeekTarget = nil
-            pendingSeekExpiresAt = 0
+        if let target = pendingSeekTarget {
+            if currentTimeSec >= (target - Self.skipTailGuardSec) {
+                pendingSeekTarget = nil
+                pendingSeekExpiresAt = 0
+                pendingSeekSegmentUUIDs.removeAll()
+                activePendingSeekToken = 0
+            } else if now >= pendingSeekExpiresAt {
+                rollbackPendingSeekUUIDsForRetry()
+                pendingSeekTarget = nil
+                pendingSeekExpiresAt = 0
+                pendingSeekSegmentUUIDs.removeAll()
+                activePendingSeekToken = 0
+            }
         }
 
         var decisions: [AVSponsorDecision] = []
@@ -166,7 +259,15 @@ public struct AVSponsorSkipEngine: Sendable, Equatable {
             return decisions
         }
 
-        evaluateAutoSkip(at: currentTimeSec, videoId: effectiveVideoId, now: now, decisions: &decisions)
+        let didEmitAutoSkip = evaluateAutoSkip(
+            at: currentTimeSec,
+            videoId: effectiveVideoId,
+            now: now,
+            decisions: &decisions
+        )
+        guard !didEmitAutoSkip && pendingSeekTarget == nil else {
+            return decisions
+        }
         evaluateMute(at: currentTimeSec, isMuted: isMuted, now: now, decisions: &decisions)
         evaluatePrompt(at: currentTimeSec, now: now, decisions: &decisions)
         return decisions
@@ -175,8 +276,13 @@ public struct AVSponsorSkipEngine: Sendable, Equatable {
     /// Enforces the 10-second manual-scrub grace lock for every segment covering `timeSec`.
     public mutating func recordManualScrub(to timeSec: Double, now: TimeInterval) {
         guard timeSec.isFinite, timeSec >= 0.0 else { return }
+        hasUserScrubbedSinceReset = true
+        hasSettledInitialStart = true
+        preStartSuppressedUUIDs.removeAll()
         pendingSeekTarget = nil
         pendingSeekExpiresAt = 0
+        pendingSeekSegmentUUIDs.removeAll()
+        activePendingSeekToken = 0
         let expiry = now + manualSeekGraceSec
         for segment in segments where segment.startSec <= timeSec && timeSec < segment.endSec {
             graceLockExpiries[segment.segmentUUID] = max(graceLockExpiries[segment.segmentUUID] ?? 0.0, expiry)
@@ -185,7 +291,7 @@ public struct AVSponsorSkipEngine: Sendable, Equatable {
 
     /// Records explicit viewer mute/unmute so mute-segment exit will not override user choice.
     public mutating func recordManualMute(isMuted: Bool) {
-        _ = isMuted
+        isUserManuallyMuted = isMuted
         didInitiateMute = false
     }
 
@@ -194,23 +300,30 @@ public struct AVSponsorSkipEngine: Sendable, Equatable {
         guard let segment = activePromptSegment else { return nil }
         activePromptSegment = nil
         skippedSegmentUUIDs.insert(segment.segmentUUID)
+        skipAttemptCounts[segment.segmentUUID, default: 0] += 1
 
         let effectiveVideoId = videoId.isEmpty ? segment.videoId : videoId
         let referenceTime = max(lastObservedTimeSec ?? segment.startSec, segment.startSec)
+        let effectiveEnd = (durationSec > 0.0 && segment.endSec > durationSec)
+            ? durationSec
+            : segment.endSec
         let event = SponsorSkipEvent(
             videoId: effectiveVideoId,
             segmentUUID: segment.segmentUUID,
             category: segment.category,
             startSec: segment.startSec,
-            endSec: segment.endSec,
-            savedSec: max(0.0, segment.endSec - referenceTime),
+            endSec: effectiveEnd,
+            savedSec: max(0.0, effectiveEnd - referenceTime),
             skippedAt: Int(now)
         )
         lastSkippedEvent = event
         lastSkippedSegmentUUIDs = [segment.segmentUUID]
-        pendingSeekTarget = segment.endSec
+        pendingSeekTarget = effectiveEnd
         pendingSeekExpiresAt = now + Self.pendingSeekTimeoutSec
-        return .seekTo(seconds: segment.endSec, event: event)
+        pendingSeekSegmentUUIDs = [segment.segmentUUID]
+        nextSeekToken &+= 1
+        activePendingSeekToken = nextSeekToken
+        return .seekTo(seconds: effectiveEnd, event: event)
     }
 
     /// Undoes the most recent skip, returning `startSec` and locking the segment
@@ -219,10 +332,15 @@ public struct AVSponsorSkipEngine: Sendable, Equatable {
         guard let event = lastSkippedEvent else { return nil }
 
         let undoneUUIDs = lastSkippedSegmentUUIDs.union([event.segmentUUID])
+        hasUserScrubbedSinceReset = true
+        hasSettledInitialStart = true
+        preStartSuppressedUUIDs.removeAll()
         lastSkippedEvent = nil
         lastSkippedSegmentUUIDs.removeAll()
         pendingSeekTarget = nil
         pendingSeekExpiresAt = 0
+        pendingSeekSegmentUUIDs.removeAll()
+        activePendingSeekToken = 0
         skippedSegmentUUIDs.formUnion(undoneUUIDs)
 
         let segmentDuration = max(0.0, event.endSec - event.startSec)
@@ -244,11 +362,21 @@ private extension AVSponsorSkipEngine {
         let subsumedUUIDs: Set<String>
     }
 
+    mutating func rollbackPendingSeekUUIDsForRetry() {
+        for uuid in pendingSeekSegmentUUIDs {
+            if (skipAttemptCounts[uuid] ?? 0) < Self.maxSkipAttemptsPerSegment {
+                skippedSegmentUUIDs.remove(uuid)
+            }
+        }
+    }
+
     mutating func clearDisabledState(into decisions: inout [AVSponsorDecision]) {
         pendingSeekTarget = nil
         pendingSeekExpiresAt = 0
+        pendingSeekSegmentUUIDs.removeAll()
+        activePendingSeekToken = 0
         if activeMuteSegment != nil {
-            let shouldUnmute = didInitiateMute
+            let shouldUnmute = didInitiateMute && !isUserManuallyMuted
             activeMuteSegment = nil
             didInitiateMute = false
             if shouldUnmute { decisions.append(.setMuted(false, segment: nil)) }
@@ -259,24 +387,32 @@ private extension AVSponsorSkipEngine {
         }
     }
 
+    @discardableResult
     mutating func evaluateAutoSkip(
         at currentTimeSec: Double,
         videoId: String,
         now: TimeInterval,
         decisions: inout [AVSponsorDecision]
-    ) {
-        guard let coalesced = matchingCoalescedAutoSkip(at: currentTimeSec, now: now) else { return }
+    ) -> Bool {
+        guard let coalesced = matchingCoalescedAutoSkip(at: currentTimeSec, now: now) else { return false }
         let primary = coalesced.primary
-        let mergedEnd = coalesced.mergedEnd
+        let clampedMergedEnd = (durationSec > 0.0 && coalesced.mergedEnd > durationSec)
+            ? durationSec
+            : coalesced.mergedEnd
+        let mergedEnd = clampedMergedEnd
         let subsumedUUIDs = coalesced.subsumedUUIDs
 
         if let inFlightTarget = pendingSeekTarget, mergedEnd <= inFlightTarget {
             skippedSegmentUUIDs.formUnion(subsumedUUIDs)
-            return
+            pendingSeekSegmentUUIDs.formUnion(subsumedUUIDs)
+            return false
         }
-        guard mergedEnd > currentTimeSec else { return }
+        guard mergedEnd > currentTimeSec else { return false }
 
         skippedSegmentUUIDs.formUnion(subsumedUUIDs)
+        for uuid in subsumedUUIDs {
+            skipAttemptCounts[uuid, default: 0] += 1
+        }
         let savedSec = max(0.0, mergedEnd - max(currentTimeSec, primary.startSec))
         let event = SponsorSkipEvent(
             videoId: videoId.isEmpty ? primary.videoId : videoId,
@@ -291,12 +427,24 @@ private extension AVSponsorSkipEngine {
         lastSkippedSegmentUUIDs = subsumedUUIDs
         pendingSeekTarget = mergedEnd
         pendingSeekExpiresAt = now + Self.pendingSeekTimeoutSec
+        pendingSeekSegmentUUIDs.formUnion(subsumedUUIDs)
+        nextSeekToken &+= 1
+        activePendingSeekToken = nextSeekToken
 
-        if let activePrompt = activePromptSegment, subsumedUUIDs.contains(activePrompt.segmentUUID) {
+        if let activePrompt = activePromptSegment,
+           subsumedUUIDs.contains(activePrompt.segmentUUID) || activePrompt.endSec <= mergedEnd
+        {
             activePromptSegment = nil
             decisions.append(.clearPrompt)
         }
+        if activeMuteSegment != nil {
+            let shouldUnmute = didInitiateMute && !isUserManuallyMuted
+            activeMuteSegment = nil
+            didInitiateMute = false
+            if shouldUnmute { decisions.append(.setMuted(false, segment: nil)) }
+        }
         decisions.append(.seekTo(seconds: mergedEnd, event: event))
+        return true
     }
 
     mutating func evaluateMute(
@@ -308,7 +456,7 @@ private extension AVSponsorSkipEngine {
         if let muteSegment = matchingMuteSegment(at: currentTimeSec, now: now) {
             if activeMuteSegment == nil {
                 activeMuteSegment = muteSegment
-                if !isMuted {
+                if !(isMuted || isUserManuallyMuted) {
                     didInitiateMute = true
                     decisions.append(.setMuted(true, segment: muteSegment))
                 } else {
@@ -316,10 +464,13 @@ private extension AVSponsorSkipEngine {
                 }
             } else if activeMuteSegment?.segmentUUID != muteSegment.segmentUUID {
                 activeMuteSegment = muteSegment
-                if didInitiateMute { decisions.append(.setMuted(true, segment: muteSegment)) }
+                if didInitiateMute || !(isMuted || isUserManuallyMuted) {
+                    didInitiateMute = true
+                    decisions.append(.setMuted(true, segment: muteSegment))
+                }
             }
         } else if activeMuteSegment != nil {
-            let shouldUnmute = didInitiateMute
+            let shouldUnmute = didInitiateMute && !isUserManuallyMuted
             activeMuteSegment = nil
             didInitiateMute = false
             if shouldUnmute { decisions.append(.setMuted(false, segment: nil)) }
@@ -360,6 +511,7 @@ private extension AVSponsorSkipEngine {
         guard let primary = segments.first(where: { seg in
             seg.actionType == .skip && behavior(for: seg.category) == .autoSkip
                 && !skippedSegmentUUIDs.contains(seg.segmentUUID)
+                && !preStartSuppressedUUIDs.contains(seg.segmentUUID)
                 && !isGraceLocked(seg.segmentUUID, at: now)
                 && isWithinSkipEntryWindow(timeSec, segment: seg)
         }) else {
@@ -377,9 +529,10 @@ private extension AVSponsorSkipEngine {
                       seg.actionType == .skip,
                       behavior(for: seg.category) == .autoSkip,
                       !skippedSegmentUUIDs.contains(seg.segmentUUID),
+                      !preStartSuppressedUUIDs.contains(seg.segmentUUID),
                       !isGraceLocked(seg.segmentUUID, at: now),
                       seg.endSec > seg.startSec,
-                      seg.startSec <= mergedEnd,
+                      seg.startSec <= mergedEnd + Self.skipTailGuardSec,
                       (seg.endSec - Self.skipTailGuardSec) > seg.startSec,
                       seg.endSec > timeSec,
                       seg.startSec >= primary.startSec || seg.endSec > (timeSec + Self.skipTailGuardSec)
@@ -407,6 +560,7 @@ private extension AVSponsorSkipEngine {
         segments.first { seg in
             seg.actionType == .skip && behavior(for: seg.category) == .promptToSkip
                 && !skippedSegmentUUIDs.contains(seg.segmentUUID)
+                && !preStartSuppressedUUIDs.contains(seg.segmentUUID)
                 && !isGraceLocked(seg.segmentUUID, at: now)
                 && isWithinSkipEntryWindow(timeSec, segment: seg)
         }
@@ -495,6 +649,10 @@ public final class SponsorBlockAVCoordinator {
     public private(set) var activeMuteSegment: SponsorSegment?
     public private(set) var lastSkipEvent: SponsorSkipEvent?
 
+    public var currentSegments: [SponsorSegment] {
+        engine.segments
+    }
+
     @ObservationIgnored public var onSkipEvent: (@MainActor (SponsorSkipEvent) -> Void)?
     @ObservationIgnored public var onPeriodicTimeUpdate: (@MainActor (Double) -> Void)?
     @ObservationIgnored public var onPromptChanged: (@MainActor (SponsorSegment?) -> Void)?
@@ -525,11 +683,18 @@ public final class SponsorBlockAVCoordinator {
         to player: AVPlayer,
         videoId: String,
         segments: [SponsorSegment],
-        settings: CurationSettings
+        settings: CurationSettings,
+        expectedStartSeconds: Double = 0,
+        durationSec: Double = 0
     ) {
         detach()
         engine.settings = settings
-        engine.reset(for: videoId, segments: segments)
+        engine.reset(
+            for: videoId,
+            segments: segments,
+            expectedStartSeconds: expectedStartSeconds,
+            durationSec: durationSec
+        )
         attachedPlayer = player
 
         let boundaryTimes = engine.boundaryTimes()
@@ -557,16 +722,36 @@ public final class SponsorBlockAVCoordinator {
     public func updateSegments(_ segments: [SponsorSegment]) {
         engine.updateSegments(segments)
         refreshBoundaryObserver()
+        evaluateCurrentPositionIfReady()
+    }
+
+    public func updateDuration(_ durationSec: Double) {
+        engine.updateDuration(durationSec)
     }
 
     public func updateSettings(_ settings: CurationSettings) {
         engine.settings = settings
         refreshBoundaryObserver()
-        if !settings.sponsorBlockEnabled, let player = attachedPlayer {
-            let time = player.currentTime()
-            let sec = (time.isValid && time.isNumeric) ? max(0.0, CMTimeGetSeconds(time)) : 0.0
-            evaluatePosition(seconds: sec)
+        evaluateCurrentPositionIfReady()
+    }
+
+    /// Evaluates the player's current playhead immediately if ready (used when segments arrive mid-playback,
+    /// settings change, or `AVPlayerItem` transitions to `.readyToPlay`).
+    public func evaluateCurrentPositionIfReady() {
+        guard let player = attachedPlayer else { return }
+        if let item = player.currentItem, item.status != .readyToPlay {
+            return
         }
+        let time = player.currentTime()
+        let resolvedSec: Double?
+        if time.isValid, time.isNumeric {
+            let sec = CMTimeGetSeconds(time)
+            resolvedSec = (sec.isFinite && sec >= 0.0) ? sec : engine.lastObservedTimeSec
+        } else {
+            resolvedSec = engine.lastObservedTimeSec
+        }
+        guard let resolvedSec else { return }
+        evaluatePosition(seconds: resolvedSec)
     }
 
     /// Cleanly removes both boundary and periodic `AVPlayer` observers and restores SponsorBlock-initiated mute.
@@ -636,6 +821,9 @@ public final class SponsorBlockAVCoordinator {
 
     public func evaluatePosition(seconds: Double) {
         guard let player = attachedPlayer, seconds.isFinite, seconds >= 0.0 else { return }
+        if let item = player.currentItem, item.status != .readyToPlay {
+            return
+        }
         let now = clock()
         expireUndoToastIfNeeded(now: now)
         let decisions = engine.evaluate(
@@ -670,7 +858,16 @@ public final class SponsorBlockAVCoordinator {
             switch decision {
             case .seekTo(let targetSec, let event):
                 let target = CMTime(seconds: targetSec, preferredTimescale: AVSponsorSkipEngine.boundaryTimescale)
-                player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+                let hadItem = (player.currentItem != nil)
+                let expectedVideoId = engine.videoId
+                let seekToken = engine.activePendingSeekToken
+                player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
+                    guard !finished, hadItem else { return }
+                    Task { @MainActor [weak self] in
+                        guard let self, self.engine.videoId == expectedVideoId else { return }
+                        self.engine.handlePendingSeekFailed(token: seekToken)
+                    }
+                }
                 lastSkipEvent = event
                 showUndoToast(for: event, now: now)
                 onSkipEvent?(event)

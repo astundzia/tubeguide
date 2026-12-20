@@ -132,11 +132,24 @@ public struct MainWindowChromeView<
         )
         .overlay(alignment: .topTrailing) {
             if shouldShowSearchPopover {
-                searchResultsPopover
-                    .padding(.top, 50)
-                    .padding(.trailing, 152)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
-                    .zIndex(50)
+                ZStack(alignment: .topTrailing) {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            isSearchDropdownDismissed = true
+                            searchFocusedState.wrappedValue = false
+                        }
+
+                    searchResultsPopover
+                        .padding(.top, 50)
+                        .padding(.trailing, 152)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+                .onExitCommand {
+                    isSearchDropdownDismissed = true
+                    searchFocusedState.wrappedValue = false
+                }
+                .zIndex(50)
             }
         }
         .background(
@@ -402,12 +415,13 @@ public struct MainWindowChromeView<
     // MARK: - Search Results Popover
 
     private var searchResultsPopover: some View {
-        let results = Array(guideViewModel.searchResults.prefix(12))
+        let allResults = guideViewModel.searchResults
+        let results = Array(allResults.prefix(12))
         let themesLookup = themeById
 
         return VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text("MATCHING PROGRAMS (\(guideViewModel.searchResults.count))")
+                Text("MATCHING PROGRAMS (\(allResults.count))")
                     .font(.system(size: 10, weight: .bold))
                     .tracking(0.6)
                     .foregroundStyle(BroadcastTheme.textMuted)
@@ -909,10 +923,10 @@ public struct MainWindowChromeView<
         isSearchDropdownDismissed = true
         guideViewModel.searchQuery = ""
         searchFocusedState.wrappedValue = false
+        selectedDestination.wrappedValue = .liveGuide
         if let onSelectSearchSlot {
             onSelectSearchSlot(slot)
         } else {
-            selectedDestination.wrappedValue = .liveGuide
             Task {
                 await guideViewModel.selectSlot(slot, startFromBeginning: false)
             }

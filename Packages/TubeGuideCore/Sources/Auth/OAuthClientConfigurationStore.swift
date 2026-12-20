@@ -23,9 +23,23 @@ public struct OAuthClientConfigurationStore: Sendable {
         "accounts.google.com"
     ]
 
+    public static let allowedAuthorizationPaths: Set<String> = [
+        "/o/oauth2/v2/auth",
+        "/o/oauth2/auth"
+    ]
+
     public static let allowedTokenHosts: Set<String> = [
         "oauth2.googleapis.com",
         "www.googleapis.com"
+    ]
+
+    public static let allowedTokenPaths: Set<String> = [
+        "/token",
+        "/oauth2/v4/token"
+    ]
+
+    public static let allowedDeviceCodePaths: Set<String> = [
+        "/device/code"
     ]
 
     private let credentialStore: any CredentialStoring
@@ -36,23 +50,39 @@ public struct OAuthClientConfigurationStore: Sendable {
 
     // MARK: - Endpoint Validation
 
-    /// Validates an OAuth authorization endpoint URL (`auth_uri`) against HTTPS and the strict Google OAuth host allowlist.
+    /// Validates an OAuth authorization endpoint URL (`auth_uri`) against HTTPS, the strict Google
+    /// OAuth host allowlist, exact path allowlist, and zero query/fragment injection.
     @discardableResult
     public static func validateAuthorizationEndpoint(_ url: URL) throws -> URL {
         try validateOAuthEndpoint(
             url,
             allowedHosts: allowedAuthorizationHosts,
+            allowedPaths: allowedAuthorizationPaths,
             label: "OAuth authorization endpoint (auth_uri)"
         )
     }
 
-    /// Validates an OAuth token endpoint URL (`token_uri`) against HTTPS and the strict Google OAuth host allowlist.
+    /// Validates an OAuth token endpoint URL (`token_uri`) against HTTPS, the strict Google OAuth
+    /// host allowlist, exact path allowlist, and zero query/fragment injection.
     @discardableResult
     public static func validateTokenEndpoint(_ url: URL) throws -> URL {
         try validateOAuthEndpoint(
             url,
             allowedHosts: allowedTokenHosts,
+            allowedPaths: allowedTokenPaths,
             label: "OAuth token endpoint (token_uri)"
+        )
+    }
+
+    /// Validates an OAuth device-code endpoint URL against HTTPS, Google OAuth hosts, exact path
+    /// allowlist (`/device/code`), and zero query/fragment injection.
+    @discardableResult
+    public static func validateDeviceCodeEndpoint(_ url: URL) throws -> URL {
+        try validateOAuthEndpoint(
+            url,
+            allowedHosts: allowedTokenHosts,
+            allowedPaths: allowedDeviceCodePaths,
+            label: "OAuth device-code endpoint"
         )
     }
 
@@ -65,6 +95,7 @@ public struct OAuthClientConfigurationStore: Sendable {
     private static func validateOAuthEndpoint(
         _ url: URL,
         allowedHosts: Set<String>,
+        allowedPaths: Set<String>,
         label: String
     ) throws -> URL {
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
@@ -87,8 +118,20 @@ public struct OAuthClientConfigurationStore: Sendable {
                 "\(label) host '\(host)' is not an allowed Google OAuth host."
             )
         }
-        guard !components.path.isEmpty, components.path.hasPrefix("/") else {
-            throw DomainError.invalidInput("\(label) must specify a valid HTTPS path.")
+        guard components.query == nil, components.percentEncodedQuery == nil else {
+            throw DomainError.invalidInput("\(label) must not contain query parameters.")
+        }
+        guard components.fragment == nil, components.percentEncodedFragment == nil else {
+            throw DomainError.invalidInput("\(label) must not contain a URL fragment.")
+        }
+        let rawPath = components.percentEncodedPath
+        guard !rawPath.isEmpty,
+              rawPath.hasPrefix("/"),
+              !rawPath.split(separator: "/").contains(".."),
+              allowedPaths.contains(rawPath) else {
+            throw DomainError.invalidInput(
+                "\(label) path '\(rawPath)' is not an allowed Google OAuth endpoint path."
+            )
         }
         return url
     }
@@ -97,16 +140,27 @@ public struct OAuthClientConfigurationStore: Sendable {
         rawURI: String?,
         defaultURL: URL,
         allowedHosts: Set<String>,
+        allowedPaths: Set<String>,
         label: String
     ) throws -> URL {
         guard let rawURI else {
-            return try validateOAuthEndpoint(defaultURL, allowedHosts: allowedHosts, label: label)
+            return try validateOAuthEndpoint(
+                defaultURL,
+                allowedHosts: allowedHosts,
+                allowedPaths: allowedPaths,
+                label: label
+            )
         }
         let trimmed = rawURI.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let parsed = URL(string: trimmed) else {
             throw DomainError.invalidInput("\(label) is malformed or empty.")
         }
-        return try validateOAuthEndpoint(parsed, allowedHosts: allowedHosts, label: label)
+        return try validateOAuthEndpoint(
+            parsed,
+            allowedHosts: allowedHosts,
+            allowedPaths: allowedPaths,
+            label: label
+        )
     }
 
     // MARK: - Persistence
@@ -270,12 +324,14 @@ public struct OAuthClientConfigurationStore: Sendable {
             rawURI: block?.authUri ?? envelope.authUri,
             defaultURL: OAuthClientConfiguration.defaultAuthorizationEndpoint,
             allowedHosts: allowedAuthorizationHosts,
+            allowedPaths: allowedAuthorizationPaths,
             label: "OAuth authorization endpoint (auth_uri)"
         )
         let tokenURL = try parseAndValidateEndpoint(
             rawURI: block?.tokenUri ?? envelope.tokenUri,
             defaultURL: OAuthClientConfiguration.defaultTokenEndpoint,
             allowedHosts: allowedTokenHosts,
+            allowedPaths: allowedTokenPaths,
             label: "OAuth token endpoint (token_uri)"
         )
 
@@ -320,5 +376,22 @@ public struct OAuthClientConfigurationStore: Sendable {
         let config = try Self.parseGoogleClientJSON(data)
         try saveConfiguration(config)
         return config
+    }
+}
+
+/// Blocks all HTTP redirects (including 307/308) on OAuth token and device-code POST requests
+/// so form-body secrets (`client_secret`, `code`, `code_verifier`, `refresh_token`, `device_code`)
+/// can never be automatically re-POSTed to a redirect target.
+internal final class OAuthNoRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    internal static let shared = OAuthNoRedirectDelegate()
+
+    internal func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
     }
 }

@@ -77,8 +77,14 @@ public final class TVAppContainer {
     @ObservationIgnored private var didBootstrap: Bool = false
     @ObservationIgnored private var deviceSignInTask: Task<Void, Never>?
     @ObservationIgnored private var channelBannerTask: Task<Void, Never>?
-    @ObservationIgnored private var sponsorPrefetchTask: Task<Void, Never>?
+    @ObservationIgnored private var guideAutoRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var activeTuningTask: Task<Void, Never>?
+    @ObservationIgnored private var telemetryWorkerTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingTelemetryUpdate: (telemetry: PlayerTelemetry, loadGen: UInt64)?
     @ObservationIgnored private var pendingDeepLink: TubeGuideDeepLink?
+    @ObservationIgnored private var playbackLoadGeneration: UInt64 = 0
+    @ObservationIgnored private var tuningActionGeneration: UInt64 = 0
+    @ObservationIgnored private var lastIncrementalSyncAt: Date?
 
     public init() {
         let database: SQLiteDatabaseStore
@@ -118,9 +124,7 @@ public final class TVAppContainer {
         )
         self.authService = auth
 
-        let profiles = InnerTubeProfileStore(
-            remoteURL: InnerTubeProfileStore.defaultGitHubProfileURL
-        )
+        let profiles = InnerTubeProfileStore(remoteURL: nil)
         self.profileStore = profiles
 
         let innerTube = InnerTubeClient(
@@ -167,10 +171,21 @@ public final class TVAppContainer {
             syncSubscriptions: {
                 let subscribedChannels = try await innerTube.fetchSubscriptions(maxPages: 5)
                 if !subscribedChannels.isEmpty {
-                    try await database.upsertChannels(subscribedChannels)
-                    let pollResults = await poller.pollChannels(subscribedChannels)
+                    let existingChannels = try await database.fetchAllChannels()
+                    let existingChannelsById = Dictionary(
+                        uniqueKeysWithValues: existingChannels.map { ($0.channelId, $0) }
+                    )
+                    let mergedChannels = TVCacheRecoveryMergeHelper.mergeSubscribedChannels(
+                        incoming: subscribedChannels,
+                        existingById: existingChannelsById
+                    )
+                    try await database.upsertChannels(mergedChannels)
+
+                    // Only poll non-blocked subscribed channels, carrying preserved ETag/Last-Modified.
+                    let channelsToPoll = mergedChannels.filter { !$0.isBlocked }
+                    let pollResults = await poller.pollChannels(channelsToPoll)
                     let now = Int(Date().timeIntervalSince1970)
-                    var ingestedVideos: [Video] = []
+                    var rawStubVideos: [Video] = []
                     for result in pollResults {
                         if case .updated(let stubs, let etag, let lastModified) = result.status {
                             try? await database.updateChannelRSSMetadata(
@@ -180,7 +195,7 @@ public final class TVAppContainer {
                                 lastPolledAt: result.polledAt
                             )
                             for stub in stubs {
-                                ingestedVideos.append(
+                                rawStubVideos.append(
                                     Video(
                                         videoId: stub.videoId,
                                         channelId: stub.channelId,
@@ -196,24 +211,46 @@ public final class TVAppContainer {
                             }
                         }
                     }
-                    if !ingestedVideos.isEmpty {
-                        try await database.upsertVideos(ingestedVideos)
+                    var mergedVideos: [Video] = []
+                    if !rawStubVideos.isEmpty {
+                        let existingVideos = try await database.fetchVideos(
+                            ids: Array(Set(rawStubVideos.map(\.videoId)))
+                        )
+                        let existingVideosById = Dictionary(
+                            uniqueKeysWithValues: existingVideos.map { ($0.videoId, $0) }
+                        )
+                        mergedVideos = TVCacheRecoveryMergeHelper.mergeRSSStubVideos(
+                            incomingStubs: rawStubVideos,
+                            existingById: existingVideosById
+                        )
+                        try await database.upsertVideos(mergedVideos)
                     }
                     try await StarterThemesCatalog.assignSubscribedChannels(
-                        subscribedChannels,
-                        videos: ingestedVideos,
+                        mergedChannels,
+                        videos: mergedVideos,
                         in: database
                     )
-                    return ingestedVideos.count
+                    return mergedVideos.count
                 }
                 return 0
             },
             syncHistory: {
                 let entries = try await innerTube.fetchHistory(maxPages: 5)
-                if !entries.isEmpty {
-                    try await database.upsertWatchHistoryBatch(entries)
+                guard !entries.isEmpty else { return 0 }
+                let pausedIgnoredIds = await PausedWatchHistoryRegistry.loadSet(from: database)
+                let existingHistory = try await database.fetchAllWatchHistory()
+                let existingById = Dictionary(
+                    uniqueKeysWithValues: existingHistory.map { ($0.videoId, $0) }
+                )
+                let mergedEntries = TVCacheRecoveryMergeHelper.mergeWatchHistoryEntries(
+                    incoming: entries,
+                    existingById: existingById,
+                    pausedIgnoredVideoIds: pausedIgnoredIds
+                )
+                if !mergedEntries.isEmpty {
+                    try await database.upsertWatchHistoryBatch(mergedEntries)
                 }
-                return entries.count
+                return mergedEntries.count
             },
             seedStarterThemes: { store, now in
                 try await StarterThemesCatalog.seedIfEmpty(in: store, now: now)
@@ -229,6 +266,7 @@ public final class TVAppContainer {
         let guideVM = GuideViewModel(
             store: database,
             scheduler: epgScheduler,
+            segmentProvider: sponsorBlock,
             autoTuneOnLoad: true,
             freezeUntunedTimelines: false
         )
@@ -273,16 +311,66 @@ public final class TVAppContainer {
         do {
             let report = try await cacheRecoveryCoordinator.recoverIfNeeded()
             recoveryReport = report
+            if report.wasCacheEvicted {
+                lastIncrementalSyncAt = Date()
+            }
         } catch {
             guideViewModel.errorMessage = error.localizedDescription
         }
 
         await guideViewModel.loadGuide(ensureSchedule: false)
         await settingsViewModel.load(preserveFeedback: true)
+        startGuideAutoRefreshWorker()
 
         if let pending = pendingDeepLink {
             pendingDeepLink = nil
             await applyDeepLink(pending)
+        }
+
+        // On warm launches (non-evicted cache), perform an incremental background sync so new
+        // RSS uploads, FEhistory watch entries, and CloudKit changes arrive promptly.
+        if recoveryReport?.wasCacheEvicted != true {
+            Task { @MainActor [weak self] in
+                guard let self, self.isSignedIn else { return }
+                await self.runIncrementalBackgroundSync()
+            }
+        }
+    }
+
+    private func runIncrementalBackgroundSync() async {
+        do {
+            let report = try await cacheRecoveryCoordinator.syncIncremental()
+            guard isSignedIn else { return }
+            recoveryReport = report
+            lastIncrementalSyncAt = Date()
+            await guideViewModel.loadGuide(ensureSchedule: false)
+            await settingsViewModel.load(preserveFeedback: true)
+            playbackController.updateSponsorSettings(guideViewModel.settings)
+            await refreshTopShelfCache()
+        } catch {
+            // Keep cached guide usable if incremental background sync encounters transient network errors.
+        }
+    }
+
+    private func startGuideAutoRefreshWorker() {
+        guideAutoRefreshTask?.cancel()
+        guideAutoRefreshTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 60_000_000_000)
+                guard !Task.isCancelled else { break }
+                guard let self, self.isSignedIn else { break }
+                let now = Date()
+                let needsIncrementalSync = self.lastIncrementalSyncAt == nil
+                    || now.timeIntervalSince(self.lastIncrementalSyncAt ?? .distantPast) >= 1_800.0
+                if needsIncrementalSync {
+                    await self.runIncrementalBackgroundSync()
+                } else {
+                    let refreshed = await self.guideViewModel.refreshRollingScheduleIfNeeded(force: false)
+                    if refreshed {
+                        await self.refreshTopShelfCache()
+                    }
+                }
+            }
         }
     }
 
@@ -333,16 +421,32 @@ public final class TVAppContainer {
     }
 
     public func signOut() async {
+        playbackLoadGeneration &+= 1
+        tuningActionGeneration &+= 1
         deviceSignInTask?.cancel()
         deviceSignInTask = nil
+        guideAutoRefreshTask?.cancel()
+        guideAutoRefreshTask = nil
+        activeTuningTask?.cancel()
+        activeTuningTask = nil
+        telemetryWorkerTask?.cancel()
+        telemetryWorkerTask = nil
+        pendingTelemetryUpdate = nil
+        channelBannerTask?.cancel()
+        channelBannerTask = nil
+
         playbackController.stop()
         try? topShelfBridge.clearSnapshot()
         try? await authService.signOut()
+        guideViewModel.resetForSignOut()
+        try? await store.purgeAllAccountData()
 
         isSignedIn = false
         accountEmail = nil
         activeDeviceCode = nil
         devicePollStatus = nil
+        recoveryReport = nil
+        lastIncrementalSyncAt = nil
         guideViewModel.isFullScreen = false
         selectedTab = .liveGuide
         isQuickActionBarVisible = false
@@ -381,31 +485,60 @@ public final class TVAppContainer {
     // MARK: - Tuning & Playback Orchestration
 
     public func tuneSlotAndEnterFullScreen(_ slot: EnrichedEPGSlot, theme: Theme) async {
+        tuningActionGeneration &+= 1
+        let generation = tuningActionGeneration
+        activeTuningTask?.cancel()
+        activeTuningTask = nil
+        let wasAlreadyPlaying = (playbackController.activeVideoId == slot.video.videoId)
+            && playbackController.playbackError == nil
         await guideViewModel.swapAndPlaySlot(slot)
+        guard tuningActionGeneration == generation, isSignedIn else { return }
         guideViewModel.isFullScreen = true
         selectedTab = .fullScreen
         isQuickActionBarVisible = false
         isMiniGuideVisible = false
         flashChannelBanner(for: theme)
-        await loadActiveSlotIntoPlayer()
+        if !wasAlreadyPlaying || playbackController.activeVideoId != guideViewModel.activeSlot?.video.videoId {
+            await loadActiveSlotIntoPlayer()
+        }
+        guard tuningActionGeneration == generation, isSignedIn else { return }
         await refreshTopShelfCache()
     }
 
     public func tuneChannelAndEnterFullScreen(_ theme: Theme) async {
+        tuningActionGeneration &+= 1
+        let generation = tuningActionGeneration
+        activeTuningTask?.cancel()
+        activeTuningTask = nil
+        await performTuneChannelAndEnterFullScreen(theme, expectedGeneration: generation)
+    }
+
+    private func performTuneChannelAndEnterFullScreen(_ theme: Theme, expectedGeneration: UInt64) async {
         await guideViewModel.selectTheme(theme.themeId)
+        guard tuningActionGeneration == expectedGeneration, isSignedIn else { return }
         guideViewModel.isFullScreen = true
         selectedTab = .fullScreen
         isQuickActionBarVisible = false
         isMiniGuideVisible = false
         flashChannelBanner(for: theme)
         await loadActiveSlotIntoPlayer()
+        guard tuningActionGeneration == expectedGeneration, isSignedIn else { return }
         await refreshTopShelfCache()
     }
 
     public func enterFullScreenFromTab() async {
+        tuningActionGeneration &+= 1
+        let generation = tuningActionGeneration
+        activeTuningTask?.cancel()
+        activeTuningTask = nil
+        await performEnterFullScreenFromTab(expectedGeneration: generation)
+    }
+
+    private func performEnterFullScreenFromTab(expectedGeneration: UInt64) async {
         if guideViewModel.activeSlot == nil, let firstTheme = guideViewModel.themes.first {
             await guideViewModel.selectTheme(firstTheme.themeId)
         }
+        guard tuningActionGeneration == expectedGeneration, isSignedIn else { return }
         guideViewModel.isFullScreen = true
         selectedTab = .fullScreen
         if let activeTheme = guideViewModel.activeTheme {
@@ -417,6 +550,11 @@ public final class TVAppContainer {
     }
 
     public func exitFullScreen() {
+        playbackLoadGeneration &+= 1
+        tuningActionGeneration &+= 1
+        activeTuningTask?.cancel()
+        activeTuningTask = nil
+        playbackController.stop()
         guideViewModel.isFullScreen = false
         isQuickActionBarVisible = false
         isMiniGuideVisible = false
@@ -424,22 +562,42 @@ public final class TVAppContainer {
     }
 
     public func loadActiveSlotIntoPlayer() async {
+        playbackLoadGeneration &+= 1
+        let generation = playbackLoadGeneration
+
         guard let activeSlot = guideViewModel.activeSlot else {
             playbackController.stop()
             return
         }
+
+        // Kick off prioritized, cancellable SponsorBlock download immediately IN PARALLEL
+        // with InnerTube stream resolution & playback startup (never serialized after loadSlot/heartbeat).
+        guideViewModel.ensureSponsorSegmentsForActivePlayback()
 
         let startSec = max(0, guideViewModel.requestedStartSeconds)
         await playbackController.loadSlot(
             videoId: activeSlot.video.videoId,
             startSeconds: startSec,
             jumpToLiveEdgeIfLive: guideViewModel.preferLiveEdgeOnStart,
-            segments: activeSlot.segments,
+            segments: guideViewModel.activeSlot?.video.videoId == activeSlot.video.videoId
+                ? (guideViewModel.activeSlot?.segments ?? activeSlot.segments)
+                : activeSlot.segments,
             settings: guideViewModel.settings,
             audioMode: guideViewModel.activeAudioMode
         )
 
-        prefetchSponsorSegmentsIfNeeded(for: activeSlot)
+        // If segments finished downloading while `loadSlot` was resolving, ensure the freshly attached
+        // `SponsorBlockAVCoordinator` has the latest segments without touching any newer channel surf.
+        guard generation == playbackLoadGeneration,
+              let currentActive = guideViewModel.activeSlot,
+              currentActive.video.videoId == activeSlot.video.videoId,
+              playbackController.activeVideoId == activeSlot.video.videoId
+        else {
+            return
+        }
+        if !currentActive.segments.isEmpty {
+            playbackController.updateSponsorSegments(currentActive.segments)
+        }
     }
 
     // MARK: - Siri Remote Command Router Integration
@@ -459,13 +617,16 @@ public final class TVAppContainer {
         case .surfChannel(let delta):
             isQuickActionBarVisible = false
             isMiniGuideVisible = false
-            Task {
-                await guideViewModel.surfChannel(delta: delta)
-                if let theme = guideViewModel.activeTheme {
-                    flashChannelBanner(for: theme)
+            enqueueSerializedTuningAction { [weak self] generation in
+                guard let self else { return }
+                await self.guideViewModel.surfChannel(delta: delta)
+                guard self.tuningActionGeneration == generation, self.isSignedIn else { return }
+                if let theme = self.guideViewModel.activeTheme {
+                    self.flashChannelBanner(for: theme)
                 }
-                await loadActiveSlotIntoPlayer()
-                await refreshTopShelfCache()
+                await self.loadActiveSlotIntoPlayer()
+                guard self.tuningActionGeneration == generation else { return }
+                await self.refreshTopShelfCache()
             }
 
         case .toggleMiniGuide:
@@ -480,7 +641,10 @@ public final class TVAppContainer {
             playbackController.togglePlayPause()
 
         case .markWatchedAndSkip:
-            Task { await skipCurrentVideoAndAdvance() }
+            enqueueSerializedTuningAction { [weak self] generation in
+                guard let self else { return }
+                await self.skipCurrentVideoAndAdvance(expectedGeneration: generation)
+            }
 
         case .confirmSponsorSkip:
             _ = playbackController.confirmPromptedSponsorSkip()
@@ -492,40 +656,78 @@ public final class TVAppContainer {
             exitFullScreen()
 
         case .openFullScreen:
-            Task { await enterFullScreenFromTab() }
+            enqueueSerializedTuningAction { [weak self] generation in
+                guard let self else { return }
+                await self.performEnterFullScreenFromTab(expectedGeneration: generation)
+            }
 
         case .none:
             break
         }
     }
 
+    private func enqueueSerializedTuningAction(
+        _ operation: @escaping @MainActor (UInt64) async -> Void
+    ) {
+        tuningActionGeneration &+= 1
+        let generation = tuningActionGeneration
+        activeTuningTask?.cancel()
+        activeTuningTask = Task { @MainActor in
+            await operation(generation)
+        }
+    }
+
     // MARK: - Mid-Stream Curation, Audio & Sync Actions
 
     public func skipCurrentVideoAndAdvance() async {
+        tuningActionGeneration &+= 1
+        let generation = tuningActionGeneration
+        await skipCurrentVideoAndAdvance(expectedGeneration: generation)
+    }
+
+    private func skipCurrentVideoAndAdvance(expectedGeneration: UInt64) async {
         await guideViewModel.skipCurrentVideo()
+        guard tuningActionGeneration == expectedGeneration, isSignedIn else { return }
         await loadActiveSlotIntoPlayer()
+        guard tuningActionGeneration == expectedGeneration else { return }
         await refreshTopShelfCache()
     }
 
     public func hideCurrentCreatorFromThemeAndAdvance() async {
+        tuningActionGeneration &+= 1
+        let generation = tuningActionGeneration
         await guideViewModel.hideCurrentCreatorFromTheme()
+        guard tuningActionGeneration == generation, isSignedIn else { return }
         isQuickActionBarVisible = false
         await loadActiveSlotIntoPlayer()
+        guard tuningActionGeneration == generation else { return }
         await refreshTopShelfCache()
         Task { _ = try? await cloudSyncService.pushLocalChanges() }
     }
 
     public func blockCurrentChannelGloballyAndAdvance() async {
+        tuningActionGeneration &+= 1
+        let generation = tuningActionGeneration
         await guideViewModel.blockCurrentChannelGlobally()
+        guard tuningActionGeneration == generation, isSignedIn else { return }
         isQuickActionBarVisible = false
         await loadActiveSlotIntoPlayer()
+        guard tuningActionGeneration == generation else { return }
         await refreshTopShelfCache()
         Task { _ = try? await cloudSyncService.pushLocalChanges() }
     }
 
     public func undoLastCurationAndReload() async {
+        guideViewModel.clearExpiredUndoAction()
+        guard guideViewModel.activeUndoAction != nil else { return }
+        tuningActionGeneration &+= 1
+        let generation = tuningActionGeneration
+        let beforeVideoId = guideViewModel.activeSlot?.video.videoId
         await guideViewModel.undoLastCurationAction()
-        await loadActiveSlotIntoPlayer()
+        guard tuningActionGeneration == generation, isSignedIn else { return }
+        if guideViewModel.activeSlot?.video.videoId != beforeVideoId {
+            await loadActiveSlotIntoPlayer()
+        }
         await refreshTopShelfCache()
     }
 
@@ -542,22 +744,38 @@ public final class TVAppContainer {
     public func triggerManualCloudSync() async {
         await settingsViewModel.triggerCloudSync()
         await guideViewModel.loadGuide(ensureSchedule: true)
+        playbackController.updateSponsorSettings(guideViewModel.settings)
+        guideViewModel.ensureSponsorSegmentsForActivePlayback()
         await refreshTopShelfCache()
     }
 
     public func triggerManualCacheRecovery() async {
         do {
-            let report = try await cacheRecoveryCoordinator.recoverIfNeeded()
+            let report = try await cacheRecoveryCoordinator.recoverIfNeeded(forceFullSync: true)
             recoveryReport = report
+            lastIncrementalSyncAt = Date()
         } catch {
             settingsViewModel.errorMessage = error.localizedDescription
         }
         await guideViewModel.loadGuide(ensureSchedule: true)
         await settingsViewModel.load(preserveFeedback: true)
+        playbackController.updateSponsorSettings(guideViewModel.settings)
+        guideViewModel.ensureSponsorSegmentsForActivePlayback()
         await refreshTopShelfCache()
     }
 
     public func refreshGuideAndTopShelf() async {
+        if guideViewModel.themes.isEmpty || guideViewModel.slotsByTheme.isEmpty {
+            await triggerManualCacheRecovery()
+            return
+        }
+        do {
+            let report = try await cacheRecoveryCoordinator.syncIncremental()
+            recoveryReport = report
+            lastIncrementalSyncAt = Date()
+        } catch {
+            guideViewModel.errorMessage = error.localizedDescription
+        }
         await guideViewModel.rebuildGuide()
         await refreshTopShelfCache()
     }
@@ -574,9 +792,14 @@ public final class TVAppContainer {
     // MARK: - Private Wiring & Timers
 
     private func bindCallbacks() {
+        guideViewModel.onActiveSponsorSegmentsUpdated = { [weak self] videoId, segments in
+            guard let self, self.playbackController.activeVideoId == videoId else { return }
+            self.playbackController.updateSponsorSegments(segments)
+        }
+
         playbackController.onTelemetryUpdate = { [weak self] telemetry in
             guard let self else { return }
-            Task { await self.guideViewModel.handleTelemetry(telemetry) }
+            self.enqueueTelemetryUpdate(telemetry, loadGen: self.playbackLoadGeneration)
         }
 
         playbackController.onSponsorSkip = { [weak self] event in
@@ -586,8 +809,36 @@ public final class TVAppContainer {
 
         playbackController.onVideoEnded = { [weak self] in
             guard let self else { return }
-            Task {
-                await self.guideViewModel.handleVideoEnded()
+            let endedPlayerVideoId = self.playbackController.activeVideoId
+            let endedLoadGeneration = self.playbackLoadGeneration
+            let expectedRequestId = self.guideViewModel.playbackRequestId
+            Task { @MainActor [weak self] in
+                guard let self, self.playbackLoadGeneration == endedLoadGeneration else { return }
+                // Wait for any in-flight telemetry tick to finish so early end-screen skip and
+                // native AVPlayerItemDidPlayToEndTime never race into a double-advance.
+                await self.telemetryWorkerTask?.value
+                guard self.playbackLoadGeneration == endedLoadGeneration else { return }
+
+                // Guard against double-advance if early end-screen skip already advanced `activeSlot`.
+                if let currentActiveId = self.guideViewModel.activeSlot?.video.videoId,
+                   endedPlayerVideoId != nil,
+                   currentActiveId != endedPlayerVideoId {
+                    await self.loadActiveSlotIntoPlayer()
+                    await self.refreshTopShelfCache()
+                    return
+                }
+                let beforeVideoId = self.guideViewModel.activeSlot?.video.videoId
+                let beforeRequestId = self.guideViewModel.playbackRequestId
+                await self.guideViewModel.handleVideoEnded(
+                    expectedVideoId: endedPlayerVideoId,
+                    expectedPlaybackRequestId: expectedRequestId
+                )
+                guard self.playbackLoadGeneration == endedLoadGeneration else { return }
+                let afterVideoId = self.guideViewModel.activeSlot?.video.videoId
+                let afterRequestId = self.guideViewModel.playbackRequestId
+                guard afterVideoId != beforeVideoId || afterRequestId != beforeRequestId else {
+                    return
+                }
                 await self.loadActiveSlotIntoPlayer()
                 await self.refreshTopShelfCache()
             }
@@ -595,8 +846,14 @@ public final class TVAppContainer {
 
         playbackController.onUnplayableVideo = { [weak self] videoId in
             guard let self else { return }
-            Task {
+            let expectedLoadGen = self.playbackLoadGeneration
+            let previousVideoId = self.guideViewModel.activeSlot?.video.videoId
+            Task { @MainActor [weak self] in
+                guard let self, self.playbackLoadGeneration == expectedLoadGen else { return }
                 await self.guideViewModel.handleUnplayableVideo(videoId: videoId)
+                guard self.playbackLoadGeneration == expectedLoadGen else { return }
+                let nextVideoId = self.guideViewModel.activeSlot?.video.videoId
+                guard let nextVideoId, nextVideoId != previousVideoId else { return }
                 await self.loadActiveSlotIntoPlayer()
                 await self.refreshTopShelfCache()
             }
@@ -604,15 +861,39 @@ public final class TVAppContainer {
 
         settingsViewModel.onDidSaveSettings = { [weak self] in
             guard let self else { return }
+            self.guideViewModel.applyUpdatedSettings(self.settingsViewModel.settings)
             await self.guideViewModel.loadGuide(ensureSchedule: false)
             self.playbackController.updateSponsorSettings(self.guideViewModel.settings)
             self.playbackController.setAudioMode(self.guideViewModel.activeAudioMode)
+            self.guideViewModel.ensureSponsorSegmentsForActivePlayback()
         }
 
         settingsViewModel.onDidApplyToLiveGuide = { [weak self] in
             guard let self else { return }
             await self.guideViewModel.loadGuide(ensureSchedule: false)
+            self.playbackController.updateSponsorSettings(self.guideViewModel.settings)
+            self.guideViewModel.ensureSponsorSegmentsForActivePlayback()
             await self.refreshTopShelfCache()
+        }
+    }
+
+    private func enqueueTelemetryUpdate(_ telemetry: PlayerTelemetry, loadGen: UInt64) {
+        pendingTelemetryUpdate = (telemetry, loadGen)
+        guard telemetryWorkerTask == nil else { return }
+        telemetryWorkerTask = Task { @MainActor [weak self] in
+            defer { self?.telemetryWorkerTask = nil }
+            while let self, !Task.isCancelled, let item = self.pendingTelemetryUpdate {
+                self.pendingTelemetryUpdate = nil
+                guard self.playbackLoadGeneration == item.loadGen else { continue }
+                let didEarlyAdvance = await self.guideViewModel.handleTelemetry(item.telemetry)
+                if didEarlyAdvance,
+                   self.playbackLoadGeneration == item.loadGen,
+                   let nextActiveId = self.guideViewModel.activeSlot?.video.videoId,
+                   self.playbackController.activeVideoId != nextActiveId {
+                    await self.loadActiveSlotIntoPlayer()
+                    await self.refreshTopShelfCache()
+                }
+            }
         }
     }
 
@@ -623,28 +904,6 @@ public final class TVAppContainer {
             try? await Task.sleep(for: .seconds(3.5))
             guard !Task.isCancelled else { return }
             self?.channelBannerTheme = nil
-        }
-    }
-
-    private func prefetchSponsorSegmentsIfNeeded(for slot: EnrichedEPGSlot) {
-        sponsorPrefetchTask?.cancel()
-        let categories = guideViewModel.settings.activeSponsorBlockCategories
-        guard slot.segments.isEmpty, !categories.isEmpty else { return }
-
-        let videoId = slot.video.videoId
-        let client = sponsorBlockClient
-        let database = store
-
-        sponsorPrefetchTask = Task { @MainActor [weak self] in
-            do {
-                let fetched = try await client.fetchSegments(videoId: videoId, categories: categories)
-                guard !Task.isCancelled, !fetched.isEmpty else { return }
-                try? await database.replaceSegments(forVideo: videoId, segments: fetched)
-                guard let self, self.playbackController.activeVideoId == videoId else { return }
-                self.playbackController.updateSponsorSegments(fetched)
-            } catch {
-                // Non-blocking SponsorBlock lookup never interrupts native AVPlayer playback.
-            }
         }
     }
 }

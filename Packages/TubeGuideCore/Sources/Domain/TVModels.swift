@@ -72,12 +72,21 @@ public enum TubeGuideDeepLink: Sendable, Equatable, Hashable {
     public var url: URL? {
         switch self {
         case .tuneChannelNumber(let number):
-            return URL(string: String(format: "tubeguide://tune/ch/%02d", max(0, number)))
+            let clamped = max(0, number)
+            let formatted = clamped < 10 ? "0\(clamped)" : "\(clamped)"
+            return URL(string: "tubeguide://tune/ch/\(formatted)")
         case .tuneThemeId(let themeId):
+            guard !themeId.isEmpty else { return nil }
+            var allowed = CharacterSet.urlPathAllowed
+            allowed.remove(charactersIn: "/")
+            guard let encoded = themeId.addingPercentEncoding(withAllowedCharacters: allowed),
+                  !encoded.isEmpty else {
+                return nil
+            }
             var components = URLComponents()
             components.scheme = "tubeguide"
             components.host = "tune"
-            components.path = "/theme/\(themeId)"
+            components.percentEncodedPath = "/theme/\(encoded)"
             return components.url
         }
     }
@@ -88,15 +97,22 @@ public enum TubeGuideDeepLink: Sendable, Equatable, Hashable {
         else {
             return nil
         }
-        let segments = url.pathComponents.filter { $0 != "/" && !$0.isEmpty }
-        guard segments.count == 2 else { return nil }
-        switch segments[0].lowercased() {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        let rawSegments = components.percentEncodedPath
+            .split(separator: "/", omittingEmptySubsequences: true)
+            .map(String.init)
+        guard rawSegments.count == 2 else { return nil }
+        switch rawSegments[0].lowercased() {
         case "ch":
-            guard let num = Int(segments[1]), num >= 0 else { return nil }
+            guard let num = Int(rawSegments[1]), num >= 0 else { return nil }
             return .tuneChannelNumber(num)
         case "theme":
-            guard !segments[1].isEmpty else { return nil }
-            return .tuneThemeId(segments[1])
+            guard let decoded = rawSegments[1].removingPercentEncoding, !decoded.isEmpty else {
+                return nil
+            }
+            return .tuneThemeId(decoded)
         default:
             return nil
         }
@@ -143,7 +159,10 @@ public struct TopShelfChannelCard: Sendable, Codable, Equatable, Hashable, Ident
     }
 
     public var formattedChannelNumber: String {
-        String(format: "CH %02d", channelNumber)
+        if channelNumber >= 0 && channelNumber < 10 {
+            return "CH 0\(channelNumber)"
+        }
+        return "CH \(channelNumber)"
     }
 
     public var deepLinkURL: URL? {

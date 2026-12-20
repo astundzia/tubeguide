@@ -226,6 +226,8 @@ public actor InnerTubeProfileStore {
     private var cachedBundle: InnerTubeProfileBundle?
     private var lastSource: ProfileSource = .compiledDefault
     private var lastRemoteError: String?
+    private var overrideGeneration: UInt64 = 0
+    private var inFlightRemoteFetch: Task<InnerTubeProfileBundle?, Never>?
 
     public init(
         remoteURL: URL? = nil,
@@ -247,15 +249,48 @@ public actor InnerTubeProfileStore {
         lastRemoteError
     }
 
-    /// Resolves the active profile bundle using priority: remote HTTPS JSON -> KVS cache -> compiled defaults.
+    /// Resolves the active profile bundle using priority: newest of (remote HTTPS JSON vs KVS cache) -> compiled defaults.
+    /// Coalesces concurrent remote fetches and protects manual overrides saved mid-flight.
     public func loadProfiles(forceRefresh: Bool = false) async -> InnerTubeProfileBundle {
         if !forceRefresh, let cachedBundle {
             return cachedBundle
         }
 
-        // 1. Optional remote JSON URL (strict HTTPS + 10s timeout + validated non-empty fields).
+        let startGeneration = overrideGeneration
+
+        // 1. Optional remote JSON URL (single-flight coalesced, strict HTTPS + 10s timeout).
         if let remoteURL {
-            if let remoteBundle = await fetchRemoteBundle(from: remoteURL) {
+            let fetchTask: Task<InnerTubeProfileBundle?, Never>
+            if let existing = inFlightRemoteFetch {
+                fetchTask = existing
+            } else {
+                let created = Task<InnerTubeProfileBundle?, Never> {
+                    await self.fetchRemoteBundle(from: remoteURL)
+                }
+                inFlightRemoteFetch = created
+                fetchTask = created
+            }
+            let remoteBundle = await fetchTask.value
+            if inFlightRemoteFetch == fetchTask {
+                inFlightRemoteFetch = nil
+            }
+
+            // If an explicit override was saved/cleared while the remote fetch was suspended,
+            // never clobber it with the stale network result.
+            if overrideGeneration != startGeneration {
+                if let cachedBundle {
+                    return cachedBundle
+                }
+            } else if let remoteBundle {
+                // Respect newer manual/synced KVS overrides via `updatedAt` comparison.
+                if let kvsData = keyValueStore.data(forKey: Self.kvsStorageKey),
+                   let kvsBundle = decodeValidatedBundle(from: kvsData),
+                   kvsBundle.updatedAt > remoteBundle.updatedAt {
+                    cachedBundle = kvsBundle
+                    lastSource = .keyValueStore
+                    lastRemoteError = nil
+                    return kvsBundle
+                }
                 if let encoded = try? encoder.encode(remoteBundle) {
                     keyValueStore.set(encoded, forKey: Self.kvsStorageKey)
                     keyValueStore.synchronize()
@@ -294,6 +329,7 @@ public actor InnerTubeProfileStore {
         } catch {
             throw DomainError.decodingError("Failed to encode InnerTube profile bundle: \(error.localizedDescription)")
         }
+        overrideGeneration &+= 1
         keyValueStore.set(encoded, forKey: Self.kvsStorageKey)
         keyValueStore.synchronize()
         cachedBundle = bundle
@@ -307,6 +343,7 @@ public actor InnerTubeProfileStore {
 
     /// Removes any persisted KVS profile override and clears the in-memory cache.
     public func clearPersistedOverride() {
+        overrideGeneration &+= 1
         keyValueStore.removeObject(forKey: Self.kvsStorageKey)
         keyValueStore.synchronize()
         cachedBundle = nil

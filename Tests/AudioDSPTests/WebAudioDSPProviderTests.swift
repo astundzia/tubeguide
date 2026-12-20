@@ -560,4 +560,24 @@ struct WebAudioDSPProviderTests {
         #expect(context.exception == nil, "Mock setup error: \(String(describing: context.exception))")
         return context
     }
+
+    @Test("WebAudioDSPProvider teardown blocks post-teardown ticks and sanitizes NaN audio samples")
+    func teardownPreventsResurrectionAndSanitizesNaN() throws {
+        let provider = WebAudioDSPProvider()
+        let script = provider.makeInjectionJavaScript(mode: .standardBroadcast)
+        #expect(script.contains("Number.isFinite(s)"))
+        #expect(script.contains("isTornDown"))
+
+        let context = try makeMockBrowserContext()
+        context.evaluateScript(script)
+        #expect(context.exception == nil)
+
+        context.evaluateScript("window.__tubeguideAudio.teardown();")
+        let beforeAttach = context.evaluateScript("globalThis.__mockStats.mediaElementSourceCalls")!.toInt32()
+        context.evaluateScript("window.__tubeguideAudio.attach(); window.__tubeguideAudio._stepAGC(NaN, NaN, 0.1);")
+        let afterAttach = context.evaluateScript("globalThis.__mockStats.mediaElementSourceCalls")!.toInt32()
+        #expect(afterAttach == beforeAttach)
+        #expect(context.evaluateScript("globalThis.__mockStats.activeTimers.length")!.toInt32() == 0)
+        #expect(context.exception == nil)
+    }
 }

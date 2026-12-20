@@ -91,8 +91,9 @@ public struct CandidateFilter: Sendable {
                 continue
             }
 
-            // Rule 3: Duration Bounds & Shorts
-            guard video.rawDurationSec >= context.theme.minDurationSec,
+            // Rule 3: Duration Bounds & Shorts (unenriched 0-second stubs are never eligible)
+            guard video.rawDurationSec > 0,
+                  video.rawDurationSec >= context.theme.minDurationSec,
                   video.rawDurationSec <= context.theme.maxDurationSec else {
                 continue
             }
@@ -187,6 +188,8 @@ public struct CandidateFilter: Sendable {
 
 private enum CompiledKeywordRule {
     static let maxRegexPatternLength = 256
+    static let maxRegexProgressSteps = 10_000
+    static let maxRegexMatchDuration: Duration = .milliseconds(15)
 
     case substring(String)
     case regex(NSRegularExpression)
@@ -197,6 +200,7 @@ private enum CompiledKeywordRule {
             let inner = String(pattern.dropFirst().dropLast())
             guard !inner.isEmpty,
                   inner.count <= Self.maxRegexPatternLength,
+                  !Self.hasUnsafeRegexConstruct(inner),
                   let expression = try? NSRegularExpression(pattern: inner, options: [.caseInsensitive]) else {
                 return nil
             }
@@ -212,7 +216,29 @@ private enum CompiledKeywordRule {
             return text.range(of: needle, options: [.caseInsensitive]) != nil
         case .regex(let expression):
             let range = NSRange(text.startIndex..<text.endIndex, in: text)
-            return expression.firstMatch(in: text, options: [], range: range) != nil
+            let deadline = ContinuousClock.now.advanced(by: Self.maxRegexMatchDuration)
+            var didMatch = false
+            var progressChecks = 0
+            expression.enumerateMatches(
+                in: text,
+                options: [.reportProgress],
+                range: range
+            ) { result, flags, stop in
+                if result != nil {
+                    didMatch = true
+                    stop.pointee = true
+                    return
+                }
+                if flags.contains(.progress) {
+                    progressChecks += 1
+                    if progressChecks >= Self.maxRegexProgressSteps
+                        || Task.isCancelled
+                        || ContinuousClock.now >= deadline {
+                        stop.pointee = true
+                    }
+                }
+            }
+            return didMatch
         }
     }
 
@@ -223,6 +249,138 @@ private enum CompiledKeywordRule {
         for tag in video.tags where matches(tag) {
             return true
         }
+        return false
+    }
+
+    /// Rejects common catastrophic-backtracking (ReDoS) regex constructs at compile time:
+    /// backreferences (`\1`–`\9`, `\k<...>`) and quantified groups containing inner quantifiers
+    /// or alternations (e.g. `(.+)+`, `(a+)+`, `(a|aa)+`, `(?:[a-z]+){2,}`).
+    static func hasUnsafeRegexConstruct(_ pattern: String) -> Bool {
+        let chars = Array(pattern)
+        var inCharClass = false
+        var groupHasQuantifierOrAlternation: [Bool] = []
+        var i = 0
+
+        func isRepeatingQuantifier(at idx: Int) -> (repeats: Bool, endIndex: Int) {
+            guard idx < chars.count else { return (false, idx) }
+            let ch = chars[idx]
+            if ch == "+" || ch == "*" {
+                return (true, idx)
+            }
+            if ch == "{" {
+                var j = idx + 1
+                var digits = ""
+                var hasComma = false
+                var secondDigits = ""
+                while j < chars.count && chars[j] != "}" {
+                    let c = chars[j]
+                    if c == "," && !hasComma {
+                        hasComma = true
+                    } else if c.isASCII && c.isNumber {
+                        if hasComma {
+                            secondDigits.append(c)
+                        } else {
+                            digits.append(c)
+                        }
+                    } else {
+                        return (false, idx)
+                    }
+                    j += 1
+                }
+                guard j < chars.count, chars[j] == "}", !digits.isEmpty else {
+                    return (false, idx)
+                }
+                let minCount = Int(digits) ?? 0
+                if !hasComma {
+                    return (minCount > 1, j)
+                }
+                if secondDigits.isEmpty {
+                    return (true, j)
+                }
+                let maxCount = Int(secondDigits) ?? 0
+                return (maxCount > 1, j)
+            }
+            return (false, idx)
+        }
+
+        while i < chars.count {
+            let ch = chars[i]
+            if ch == "\\" {
+                let nextIdx = i + 1
+                if nextIdx < chars.count {
+                    let escaped = chars[nextIdx]
+                    if !inCharClass {
+                        if (escaped >= "1" && escaped <= "9") || escaped == "k" {
+                            return true
+                        }
+                    }
+                    i += 2
+                    continue
+                }
+                i += 1
+                continue
+            }
+
+            if inCharClass {
+                if ch == "]" {
+                    inCharClass = false
+                }
+                i += 1
+                continue
+            }
+
+            if ch == "[" {
+                inCharClass = true
+                i += 1
+                continue
+            }
+
+            if ch == "(" {
+                groupHasQuantifierOrAlternation.append(false)
+                i += 1
+                continue
+            }
+
+            if ch == ")" {
+                let hadInnerRisk = groupHasQuantifierOrAlternation.popLast() ?? false
+                let q = isRepeatingQuantifier(at: i + 1)
+                if q.repeats {
+                    if hadInnerRisk {
+                        return true
+                    }
+                    if !groupHasQuantifierOrAlternation.isEmpty {
+                        groupHasQuantifierOrAlternation[groupHasQuantifierOrAlternation.count - 1] = true
+                    }
+                    i = q.endIndex + 1
+                    continue
+                }
+                if hadInnerRisk && !groupHasQuantifierOrAlternation.isEmpty {
+                    groupHasQuantifierOrAlternation[groupHasQuantifierOrAlternation.count - 1] = true
+                }
+                i += 1
+                continue
+            }
+
+            if ch == "|" {
+                if !groupHasQuantifierOrAlternation.isEmpty {
+                    groupHasQuantifierOrAlternation[groupHasQuantifierOrAlternation.count - 1] = true
+                }
+                i += 1
+                continue
+            }
+
+            let q = isRepeatingQuantifier(at: i)
+            if q.repeats {
+                if !groupHasQuantifierOrAlternation.isEmpty {
+                    groupHasQuantifierOrAlternation[groupHasQuantifierOrAlternation.count - 1] = true
+                }
+                i = q.endIndex + 1
+                continue
+            }
+
+            i += 1
+        }
+
         return false
     }
 }

@@ -634,4 +634,69 @@ struct RemoteAPITests {
         #expect(markWatched.statusCode == 200)
         #expect(await handler.lastMarkedWatchedVideoId == "vid_q1")
     }
+
+    @Test("RemoteAPIServer restricts LAN peers strictly to private RFC 1918 / RFC 4193 / link-local ranges, router blocks bad Host/Origin, and store enforces 0600 on load")
+    func remoteAPIPhase4SecurityHardening() async throws {
+        // 1. Peer IP allowlist
+        #expect(RemoteAPIServer.isAllowedPeerIP("127.0.0.1", allowLAN: false) == true)
+        #expect(RemoteAPIServer.isAllowedPeerIP("::1", allowLAN: false) == true)
+        #expect(RemoteAPIServer.isAllowedPeerIP("192.168.1.50", allowLAN: false) == false)
+        #expect(RemoteAPIServer.isAllowedPeerIP("10.0.0.5", allowLAN: true) == true)
+        #expect(RemoteAPIServer.isAllowedPeerIP("172.16.4.2", allowLAN: true) == true)
+        #expect(RemoteAPIServer.isAllowedPeerIP("192.168.1.50", allowLAN: true) == true)
+        #expect(RemoteAPIServer.isAllowedPeerIP("169.254.10.2", allowLAN: true) == true)
+        #expect(RemoteAPIServer.isAllowedPeerIP("fd12:3456:789a::1", allowLAN: true) == true)
+        #expect(RemoteAPIServer.isAllowedPeerIP("fe80::1%en0", allowLAN: true) == true)
+        #expect(RemoteAPIServer.isAllowedPeerIP("::ffff:192.168.1.9", allowLAN: true) == true)
+        // Public IPv4 & IPv6 MUST be rejected even when allowLAN == true
+        #expect(RemoteAPIServer.isAllowedPeerIP("8.8.8.8", allowLAN: true) == false)
+        #expect(RemoteAPIServer.isAllowedPeerIP("172.32.0.1", allowLAN: true) == false)
+        #expect(RemoteAPIServer.isAllowedPeerIP("2606:4700:4700::1111", allowLAN: true) == false)
+        #expect(RemoteAPIServer.isAllowedPeerIP("::ffff:8.8.8.8", allowLAN: true) == false)
+
+        // 2. HTTP/1.1 requires Host header
+        let noHostReq = "GET /api/v1/status HTTP/1.1\r\nAuthorization: Bearer tok\r\n\r\n"
+        if case .invalid(let code, _) = RemoteHTTPParser.parse(Data(noHostReq.utf8)) {
+            #expect(code == 400)
+        } else {
+            Issue.record("Expected 400 when HTTP/1.1 request lacks Host header")
+        }
+
+        // 3. Router rejects DNS-rebinding Host and browser Origin with 403 and no WWW-Authenticate leak
+        let handler = MockControlHandler()
+        let badHost = await RemoteAPIRouter.handle(
+            RemoteHTTPRequest(method: "GET", path: "/api/v1/status", headers: ["Host": "evil.example:17842"]),
+            expectedToken: "tok",
+            handler: handler,
+            allowLAN: false,
+            listeningPort: 17842
+        )
+        #expect(badHost.statusCode == 403)
+        #expect(badHost.headers["WWW-Authenticate"] == nil)
+
+        let badOrigin = await RemoteAPIRouter.handle(
+            RemoteHTTPRequest(
+                method: "GET",
+                path: "/api/v1/status",
+                headers: ["Host": "127.0.0.1:17842", "Origin": "https://evil.example"]
+            ),
+            expectedToken: "tok",
+            handler: handler,
+            allowLAN: false,
+            listeningPort: 17842
+        )
+        #expect(badOrigin.statusCode == 403)
+        #expect(badOrigin.headers["WWW-Authenticate"] == nil)
+
+        // 4. RemoteAPIConfigurationStore rejects world/group-readable 0644 config file on load
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tubeguide-remote-perms-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let fileURL = tempDir.appendingPathComponent("remote-api-config.json")
+        let store = RemoteAPIConfigurationStore(fileURL: fileURL)
+        try store.save(RemoteAPIConfiguration(isEnabled: true, port: 17842, allowLAN: false, bearerToken: "secret-tok"))
+        #expect(store.load()?.bearerToken == "secret-tok")
+        #expect(Darwin.chmod(fileURL.path, mode_t(0o644)) == 0)
+        #expect(store.load() == nil)
+    }
 }

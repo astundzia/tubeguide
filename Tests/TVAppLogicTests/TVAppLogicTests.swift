@@ -513,4 +513,158 @@ struct TVCacheRecoveryCoordinatorTests {
         let themes = try await tvStore.fetchAllThemes()
         #expect(themes.count == report.restoredThemesCount)
     }
+
+    @Test("TVCacheRecoveryMergeHelper preserves blocked channels, RSS metadata, enriched videos, allowReplay, and PausedWatchHistoryRegistry")
+    func nonDestructiveMergePreservesRestoredState() {
+        let existingBlocked = Channel(
+            channelId: "UC_BLOCKED",
+            title: "Blocked Creator",
+            handle: "@blocked",
+            thumbnailURL: "https://yt3.ggpht.com/old.jpg",
+            isSubscribed: true,
+            isBlocked: true,
+            medianViews: 42_000,
+            rssETag: "etag-1",
+            rssLastModified: "Mon, 01 Jan 2026 00:00:00 GMT",
+            lastPolledAt: 1_765_800_000
+        )
+        let incomingSub = Channel(
+            channelId: "UC_BLOCKED",
+            title: "Blocked Creator Updated",
+            isSubscribed: true,
+            isBlocked: false,
+            medianViews: 0
+        )
+        let mergedChannels = TVCacheRecoveryMergeHelper.mergeSubscribedChannels(
+            incoming: [incomingSub],
+            existingById: [existingBlocked.channelId: existingBlocked]
+        )
+        #expect(mergedChannels.count == 1)
+        #expect(mergedChannels[0].isBlocked == true)
+        #expect(mergedChannels[0].medianViews == 42_000)
+        #expect(mergedChannels[0].rssETag == "etag-1")
+        #expect(mergedChannels[0].rssLastModified == "Mon, 01 Jan 2026 00:00:00 GMT")
+        #expect(mergedChannels[0].lastPolledAt == 1_765_800_000)
+        #expect(mergedChannels[0].title == "Blocked Creator Updated")
+
+        let existingEnriched = Video(
+            videoId: "vid_enriched",
+            channelId: "UC_OK",
+            title: "Old Title",
+            publishedAt: 1_765_700_000,
+            rawDurationSec: 1842,
+            effectiveDurationSec: 1700,
+            viewCount: 95_000,
+            categoryId: "28",
+            isShort: false,
+            isDismissed: true,
+            fetchedAt: 1_765_700_100
+        )
+        let rssStub = Video(
+            videoId: "vid_enriched",
+            channelId: "UC_OK",
+            title: "New Title",
+            publishedAt: 1_765_700_000,
+            rawDurationSec: 900,
+            effectiveDurationSec: 900,
+            fetchedAt: 1_765_900_000
+        )
+        let shortStub = Video(
+            videoId: "vid_short_new",
+            channelId: "UC_OK",
+            title: "Quick Tip #Shorts",
+            publishedAt: 1_765_850_000,
+            rawDurationSec: 900,
+            effectiveDurationSec: 900,
+            fetchedAt: 1_765_900_000
+        )
+        let mergedVideos = TVCacheRecoveryMergeHelper.mergeRSSStubVideos(
+            incomingStubs: [rssStub, shortStub],
+            existingById: [existingEnriched.videoId: existingEnriched]
+        )
+        #expect(mergedVideos[0].rawDurationSec == 1842)
+        #expect(mergedVideos[0].effectiveDurationSec == 1700)
+        #expect(mergedVideos[0].categoryId == "28")
+        #expect(mergedVideos[0].isDismissed == true)
+        #expect(mergedVideos[0].title == "New Title")
+        #expect(mergedVideos[1].isShort == true)
+
+        let existingHistory = WatchHistoryEntry(
+            videoId: "vid_replay",
+            watchedAt: 1_765_800_000,
+            progressSec: 600,
+            percentWatched: 85,
+            allowReplay: true,
+            source: .manual
+        )
+        let incomingHistory = [
+            WatchHistoryEntry(videoId: "vid_replay", watchedAt: 1_765_900_000, progressSec: 100, percentWatched: 15, allowReplay: false, source: .ytHistorySync),
+            WatchHistoryEntry(videoId: "vid_paused_ignored", watchedAt: 1_765_900_000, progressSec: 300, percentWatched: 100, allowReplay: false, source: .ytHistorySync)
+        ]
+        let mergedHistory = TVCacheRecoveryMergeHelper.mergeWatchHistoryEntries(
+            incoming: incomingHistory,
+            existingById: [existingHistory.videoId: existingHistory],
+            pausedIgnoredVideoIds: ["vid_paused_ignored"]
+        )
+        #expect(mergedHistory.count == 1)
+        #expect(mergedHistory[0].allowReplay == true)
+        #expect(mergedHistory[0].progressSec == 600)
+        #expect(mergedHistory[0].percentWatched == 85)
+        #expect(mergedHistory[0].source == .manual)
+    }
+
+    @Test("TVCacheRecoveryCoordinator syncIncremental runs on warm cache and TopShelfCacheBridge filters expired cards")
+    func incrementalSyncAndTopShelfExpiryFilter() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let now = 1_765_900_000
+        let clock = FixedClock(nowUnix: now)
+        let tvStore = try SQLiteDatabaseStore(inMemory: true)
+        let theme = TestFixtures.theme(id: "t1", channelNumber: 2, name: "Tech")
+        let channel = TestFixtures.channel(id: "UC1", title: "Tech Ch")
+        let video = TestFixtures.video(id: "v1", channelId: "UC1", title: "Show 1", rawDurationSec: 1200)
+        try await tvStore.upsertTheme(theme)
+        try await tvStore.upsertChannel(channel)
+        try await tvStore.assignChannel("UC1", toTheme: "t1")
+        try await tvStore.upsertVideo(video)
+
+        let subSyncCounter = InvocationCounter()
+        let historySyncCounter = InvocationCounter()
+        let coordinator = TVCacheRecoveryCoordinator(
+            store: tvStore,
+            scheduler: EPGScheduler(store: tvStore, segmentProvider: EmptySegmentProvider(), prefetchSponsorBlockOnSchedule: false),
+            topShelfBridge: TopShelfCacheBridge(directoryURL: tempDir),
+            clock: clock,
+            syncSubscriptions: {
+                await subSyncCounter.increment()
+                return 1
+            },
+            syncHistory: {
+                await historySyncCounter.increment()
+                return 2
+            }
+        )
+
+        let report = try await coordinator.syncIncremental(now: now)
+        #expect(report.wasCacheEvicted == false)
+        #expect(report.syncedHistoryCount == 2)
+        #expect(await subSyncCounter.count == 1)
+        #expect(await historySyncCounter.count == 1)
+
+        // Verify TopShelfCacheBridge.activeCards filters ended cards & stale >24h snapshots
+        let expiredCard = TopShelfChannelCard(
+            themeId: "t1", channelNumber: 2, themeName: "Tech", themeColorHex: "#FFFFFF",
+            videoId: "v_old", videoTitle: "Ended", creatorTitle: "Ch", thumbnailURL: nil,
+            startTime: now - 3600, endTime: now - 10
+        )
+        let liveCard = TopShelfChannelCard(
+            themeId: "t2", channelNumber: 4, themeName: "Sci", themeColorHex: "#FFFFFF",
+            videoId: "v_live", videoTitle: "Airing", creatorTitle: "Ch", thumbnailURL: nil,
+            startTime: now - 300, endTime: now + 600
+        )
+        let snapshot = TopShelfSnapshot(generatedAt: now, cards: [expiredCard, liveCard])
+        #expect(TopShelfCacheBridge.activeCards(in: snapshot, at: now).map(\.videoId) == ["v_live"])
+        #expect(TopShelfCacheBridge.activeCards(in: snapshot, at: now + 90_000).isEmpty)
+    }
 }

@@ -1,5 +1,8 @@
 import Foundation
 import TubeGuideDomain
+#if os(tvOS) && canImport(TVServices)
+import TVServices
+#endif
 
 /// Atomic JSON cache bridge between `TubeGuideTV` and the `TubeGuideTVTopShelf` extension
 /// via the shared App Group (`group.com.astundzia.tubeguide`), avoiding SQLite cross-process
@@ -55,6 +58,7 @@ public struct TopShelfCacheBridge: Sendable {
             let data = try encoder.encode(snapshot)
             let targetURL = directoryURL.appendingPathComponent(fileName, isDirectory: false)
             try data.write(to: targetURL, options: [.atomic])
+            notifyTopShelfContentDidChange()
         } catch let domainError as DomainError {
             throw domainError
         } catch {
@@ -88,11 +92,31 @@ public struct TopShelfCacheBridge: Sendable {
         }
         do {
             try FileManager.default.removeItem(at: fileURL)
+            notifyTopShelfContentDidChange()
         } catch {
             throw DomainError.persistenceError(
                 "Failed to clear Top Shelf snapshot: \(error.localizedDescription)"
             )
         }
+    }
+
+    /// Returns only currently airing (`endTime > now`) cards from `snapshot` when the snapshot
+    /// itself is not stale (> 24h old), filtering out ended shows from the Home Screen shelf.
+    public static func activeCards(
+        in snapshot: TopShelfSnapshot,
+        at now: Int,
+        maxAgeSec: Int = 24 * 3600
+    ) -> [TopShelfChannelCard] {
+        guard now - snapshot.generatedAt <= maxAgeSec else {
+            return []
+        }
+        return snapshot.cards.filter { $0.endTime > now }
+    }
+
+    private func notifyTopShelfContentDidChange() {
+        #if os(tvOS) && canImport(TVServices)
+        TVTopShelfContentProvider.topShelfContentDidChange()
+        #endif
     }
 
     /// Builds a deterministic `TopShelfSnapshot` containing the live `ON NOW` slot per active

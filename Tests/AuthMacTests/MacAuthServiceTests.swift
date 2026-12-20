@@ -516,4 +516,75 @@ struct MacAuthServiceTests {
         #expect(try await service.currentTokens() == nil)
         #expect(try store.loadData(forKey: "google_oauth_tokens") == nil)
     }
+
+    @Test("Sign-out during exchangeAuthorizationCode prevents resurrection and cancelled refresh waiter wakes immediately without aborting peer")
+    func signOutDuringCodeExchangeAndCancellationAwareRefreshWaiter() async throws {
+        // 1. Sign-out during exchangeAuthorizationCode must NOT persist late tokens
+        let store1 = InMemoryCredentialStore()
+        let clock = FixedClock(nowUnix: 1_765_950_000)
+        let config = OAuthClientConfiguration(clientId: "exchange-race-client")
+        let (exStartedStream, exStartedCont) = AsyncStream<Void>.makeStream()
+        let allowExResp = DispatchSemaphore(value: 0)
+
+        let (session1, id1) = MockURLProtocol.makeSession { request in
+            exStartedCont.yield()
+            exStartedCont.finish()
+            _ = allowExResp.wait(timeout: .now() + 2.0)
+            let payload = #"{"access_token":"ya29.zombie","expires_in":3600,"token_type":"Bearer"}"#
+            return (makeHTTPResponse(url: request.url!, statusCode: 200), Data(payload.utf8))
+        }
+        defer { MockURLProtocol.unregister(sessionId: id1) }
+
+        let service1 = MacAuthService(configuration: config, credentialStore: store1, session: session1, clock: clock)
+        let exchangeTask = Task {
+            try await service1.exchangeAuthorizationCode(
+                code: "code-1",
+                codeVerifier: "ver-1",
+                redirectURI: "http://127.0.0.1:44444/oauth2callback"
+            )
+        }
+        for await _ in exStartedStream { break }
+        try await service1.signOut()
+        allowExResp.signal()
+
+        await #expect(throws: DomainError.self) {
+            _ = try await exchangeTask.value
+        }
+        #expect(await service1.isSignedIn() == false)
+
+        // 2. Cancelling one single-flight refresh waiter wakes it immediately while peer waiter still receives fresh token
+        let store2 = InMemoryCredentialStore()
+        let (refStartedStream, refStartedCont) = AsyncStream<Void>.makeStream()
+        let allowRefResp = DispatchSemaphore(value: 0)
+
+        let (session2, id2) = MockURLProtocol.makeSession { request in
+            refStartedCont.yield()
+            refStartedCont.finish()
+            _ = allowRefResp.wait(timeout: .now() + 3.0)
+            let payload = #"{"access_token":"ya29.fresh-peer","expires_in":3600,"token_type":"Bearer"}"#
+            return (makeHTTPResponse(url: request.url!, statusCode: 200), Data(payload.utf8))
+        }
+        defer { MockURLProtocol.unregister(sessionId: id2) }
+
+        let service2 = MacAuthService(configuration: config, credentialStore: store2, session: session2, clock: clock)
+        try await service2.saveManualTokens(
+            OAuthTokenSet(accessToken: "ya29.old", refreshToken: "1//ref", expiresAt: clock.nowUnix - 10)
+        )
+
+        let peerWaiter = Task { try await service2.validAccessToken() }
+        for await _ in refStartedStream { break }
+
+        let cancelledWaiter = Task { try await service2.validAccessToken() }
+        try await Task.sleep(for: .milliseconds(30))
+        let cancelStart = ProcessInfo.processInfo.systemUptime
+        cancelledWaiter.cancel()
+
+        await #expect(throws: CancellationError.self) {
+            _ = try await cancelledWaiter.value
+        }
+        #expect(ProcessInfo.processInfo.systemUptime - cancelStart < 1.0)
+
+        allowRefResp.signal()
+        #expect(try await peerWaiter.value == "ya29.fresh-peer")
+    }
 }

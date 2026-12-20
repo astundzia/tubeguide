@@ -388,4 +388,36 @@ struct CandidateFilterTests {
         #expect(CandidateFilter.matchesKeywordPattern(valid256, in: matchingTitle, tags: []) == true)
         #expect(CandidateFilter.matchesKeywordPattern(oversized257, in: matchingTitle, tags: []) == false)
     }
+
+    @Test("Rule 3 excludes unenriched zero-duration video stubs even when minDurationSec is 0")
+    func rule3ExcludesZeroDurationStubsWhenMinDurationIsZero() {
+        let ch = TestFixtures.channel(id: "c1")
+        let theme = TestFixtures.theme(id: "t_zero_min", minDurationSec: 0, maxDurationSec: 3600, allowShorts: true)
+        let videos = [
+            TestFixtures.video(id: "stub_zero", channelId: "c1", publishedAt: now - 100, rawDurationSec: 0),
+            TestFixtures.video(id: "real_short", channelId: "c1", publishedAt: now - 100, rawDurationSec: 45, isShort: true)
+        ]
+
+        let result = filter.filter(
+            CandidateFilterContext(
+                theme: theme,
+                videos: videos,
+                channelsById: [ch.channelId: ch],
+                themeChannelIds: ["c1"],
+                now: now
+            )
+        )
+        #expect(result.candidates.map(\.videoId) == ["real_short"])
+    }
+
+    @Test("ReDoS regex patterns with nested quantifiers or backreferences are rejected quickly")
+    func redosKeywordRegexPatternsAreRejectedWithoutHanging() {
+        let adversarialTitle = String(repeating: "a", count: 40) + "!"
+        let start = ContinuousClock.now
+        #expect(CandidateFilter.matchesKeywordPattern("/(.+)+podcast/", in: adversarialTitle, tags: []) == false)
+        #expect(CandidateFilter.matchesKeywordPattern("/(a+)+$/", in: adversarialTitle, tags: []) == false)
+        #expect(CandidateFilter.matchesKeywordPattern("/(a+)\\1/", in: "aaaa", tags: []) == false)
+        let elapsed = ContinuousClock.now - start
+        #expect(elapsed < .milliseconds(100))
+    }
 }

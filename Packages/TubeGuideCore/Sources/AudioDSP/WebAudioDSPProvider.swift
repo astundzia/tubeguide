@@ -162,12 +162,15 @@ public struct WebAudioDSPProvider: AudioDSPProviding, Sendable {
             '        const channelData = input[ch];',
             '        if (!channelData) continue;',
             '        for (let i = 0; i < channelData.length; i++) {',
-            '          const s = channelData[i];',
+            '          const raw = channelData[i];',
+            '          if (!Number.isFinite(raw)) continue;',
+            '          const s = raw > 16 ? 16 : (raw < -16 ? -16 : raw);',
             '          totalSq += s * s;',
+            '          totalSamples++;',
             '        }',
-            '        totalSamples += channelData.length;',
             '      }',
             '      blockMeanSq = totalSamples > 0 ? (totalSq / totalSamples) : 0;',
+            '      if (!Number.isFinite(blockMeanSq)) blockMeanSq = 0;',
             '    }',
             '    if (this.momentaryCount >= this.momentaryCapacity) {',
             '      this.momentarySum -= this.momentaryRing[this.momentaryIndex];',
@@ -242,6 +245,7 @@ public struct WebAudioDSPProvider: AudioDSPProviding, Sendable {
           let preGainDb = 0.0;
           let agcGainDb = 0.0;
           let outputVolume = 1.0;
+          let isTornDown = false;
           let lastContentLoudnessDb = null;
           let lastEstimatedLUFS = profile.targetLUFS;
           let hasMeasuredLoudness = false;
@@ -419,8 +423,8 @@ public struct WebAudioDSPProvider: AudioDSPProviding, Sendable {
               return preGainDb + agcGainDb;
             }
 
-            const momentary = Number.isNaN(momentaryRmsDbfs) ? SILENCE_FLOOR_DBFS : momentaryRmsDbfs;
-            const shortTerm = Number.isNaN(shortTermRmsDbfs) ? SILENCE_FLOOR_DBFS : shortTermRmsDbfs;
+            const momentary = Number.isFinite(momentaryRmsDbfs) ? momentaryRmsDbfs : SILENCE_FLOOR_DBFS;
+            const shortTerm = Number.isFinite(shortTermRmsDbfs) ? shortTermRmsDbfs : SILENCE_FLOOR_DBFS;
 
             // Noise gate: freeze upward gain when input falls below -50 dBFS so silence never boosts hiss.
             if (momentary < profile.noiseGateDbfs) {
@@ -519,9 +523,9 @@ public struct WebAudioDSPProvider: AudioDSPProviding, Sendable {
           }
 
           function startAnalyserFallback() {
-            if (analyserTimerId !== null || typeof setInterval !== 'function') return;
+            if (isTornDown || analyserTimerId !== null || typeof setInterval !== 'function') return;
             analyserTimerId = setInterval(function() {
-              if (workletActive) {
+              if (isTornDown || workletActive) {
                 stopAnalyserFallback();
                 return;
               }
@@ -569,6 +573,7 @@ public struct WebAudioDSPProvider: AudioDSPProviding, Sendable {
               }
               modulePromise.then(function() {
                 if (blobUrl && typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(blobUrl);
+                if (isTornDown || !audioCtx) return;
                 try {
                   workletNode = new AudioWorkletNode(audioCtx, WORKLET_PROCESSOR_NAME, {
                     processorOptions: {
@@ -577,6 +582,7 @@ public struct WebAudioDSPProvider: AudioDSPProviding, Sendable {
                     }
                   });
                   workletNode.port.onmessage = function(event) {
+                    if (isTornDown) return;
                     const data = event && event.data;
                     if (!data) return;
                     if (activeVideo && activeVideo.paused) return;
@@ -587,17 +593,17 @@ public struct WebAudioDSPProvider: AudioDSPProviding, Sendable {
                   wireGraph();
                 } catch (_) {
                   workletActive = false;
-                  if (profile.enabled) startAnalyserFallback();
+                  if (!isTornDown && profile.enabled) startAnalyserFallback();
                 }
               }).catch(function() {
                 if (blobUrl && typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(blobUrl);
                 workletActive = false;
-                if (profile.enabled) startAnalyserFallback();
+                if (!isTornDown && profile.enabled) startAnalyserFallback();
               });
             } catch (_) {
               if (blobUrl && typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(blobUrl);
               workletActive = false;
-              if (profile.enabled) startAnalyserFallback();
+              if (!isTornDown && profile.enabled) startAnalyserFallback();
             }
           }
 
@@ -683,7 +689,7 @@ public struct WebAudioDSPProvider: AudioDSPProviding, Sendable {
                 if (pctMatch) {
                   const userPct = parseFloat(pctMatch[1]);
                   const normalizedPct = parseFloat(pctMatch[2]);
-                  if (Number.isFinite(userPct) && Number.isFinite(normalizedPct) && userPct > 0 && normalizedPct > 0 && normalizedPct < userPct) {
+                  if (Number.isFinite(userPct) && Number.isFinite(normalizedPct) && userPct >= 5 && normalizedPct > 0 && normalizedPct < userPct) {
                     estimatedLUFS += 20 * Math.log10(normalizedPct / userPct);
                   }
                 }
@@ -869,6 +875,7 @@ public struct WebAudioDSPProvider: AudioDSPProviding, Sendable {
           }
 
           function attach() {
+            if (isTornDown) return false;
             const video = findMainVideo();
             if (video) {
               return attachToVideo(video);
@@ -877,13 +884,13 @@ public struct WebAudioDSPProvider: AudioDSPProviding, Sendable {
           }
 
           function startMutationObserverIfNeeded() {
-            if (!profile.enabled || mutationObserver || typeof MutationObserver !== 'function' || typeof document === 'undefined') {
+            if (isTornDown || !profile.enabled || mutationObserver || typeof MutationObserver !== 'function' || typeof document === 'undefined') {
               return;
             }
             const target = document.documentElement || document.body || document;
             if (!target) return;
             mutationObserver = new MutationObserver(function() {
-              if (!profile.enabled) return;
+              if (isTornDown || !profile.enabled) return;
               const candidate = findMainVideo();
               if (candidate && candidate !== activeVideo) {
                 attachToVideo(candidate);
@@ -908,6 +915,7 @@ public struct WebAudioDSPProvider: AudioDSPProviding, Sendable {
 
             if (typeof window.addEventListener === 'function') {
               window.addEventListener('yt-navigate-finish', function() {
+                if (isTornDown) return;
                 if (profile.enabled) {
                   attach();
                 }
@@ -930,6 +938,7 @@ public struct WebAudioDSPProvider: AudioDSPProviding, Sendable {
 
             if (statsTimerId === null && typeof setInterval === 'function') {
               statsTimerId = setInterval(function() {
+                if (isTornDown) return;
                 if (profile.enabled && (!activeVideo || (activeVideo && activeVideo.isConnected === false))) {
                   attach();
                 }
@@ -942,15 +951,20 @@ public struct WebAudioDSPProvider: AudioDSPProviding, Sendable {
           }
 
           function teardown() {
+            isTornDown = true;
             stopMutationObserver();
             stopAnalyserFallback();
             if (statsTimerId !== null && typeof clearInterval === 'function') {
               clearInterval(statsTimerId);
               statsTimerId = null;
             }
+            if (workletNode && workletNode.port) {
+              try { workletNode.port.onmessage = null; } catch (_) {}
+            }
             if (audioCtx && typeof audioCtx.close === 'function') {
               try { audioCtx.close(); } catch (_) {}
             }
+            audioCtx = null;
           }
 
           function getTelemetry() {
@@ -967,6 +981,7 @@ public struct WebAudioDSPProvider: AudioDSPProviding, Sendable {
           }
 
           function setMode(modeConfig) {
+            if (isTornDown) return getTelemetry();
             profile = normalizeProfile(modeConfig);
             if (!profile.enabled) {
               preGainDb = 0.0;

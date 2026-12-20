@@ -24,6 +24,7 @@ public actor CloudSyncService: CloudSyncing {
     private let jsonDecoder = JSONDecoder()
 
     private var lastErrorMessage: String?
+    private var pendingOperationTail: Task<Void, Never>?
 
     public init(
         store: any DatabaseStore,
@@ -36,6 +37,21 @@ public actor CloudSyncService: CloudSyncing {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         self.sortedJSONEncoder = encoder
+    }
+
+    private func runSerialized<T: Sendable>(
+        _ operation: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
+        let previous = pendingOperationTail
+        let task = Task<T, Error> {
+            _ = await previous?.value
+            try Task.checkCancellation()
+            return try await operation()
+        }
+        pendingOperationTail = Task {
+            _ = try? await task.value
+        }
+        return try await task.value
     }
 
     // MARK: - CloudSyncing
@@ -67,6 +83,12 @@ public actor CloudSyncService: CloudSyncing {
     }
 
     public func pushLocalChanges() async throws -> CloudSyncStatus {
+        try await runSerialized {
+            try await self.performPushLocalChanges()
+        }
+    }
+
+    private func performPushLocalChanges() async throws -> CloudSyncStatus {
         let isEnabled = try await isCloudKitSyncEnabled()
         let lastSyncedAt = try await loadLastSyncedAt()
 
@@ -114,6 +136,12 @@ public actor CloudSyncService: CloudSyncing {
     }
 
     public func pullRemoteChanges() async throws -> CloudSyncStatus {
+        try await runSerialized {
+            try await self.performPullRemoteChanges()
+        }
+    }
+
+    private func performPullRemoteChanges() async throws -> CloudSyncStatus {
         let isEnabled = try await isCloudKitSyncEnabled()
         let lastSyncedAt = try await loadLastSyncedAt()
 
@@ -168,6 +196,12 @@ public actor CloudSyncService: CloudSyncing {
     }
 
     public func syncNow() async throws -> CloudSyncStatus {
+        try await runSerialized {
+            try await self.performSyncNow()
+        }
+    }
+
+    private func performSyncNow() async throws -> CloudSyncStatus {
         let currentSettings = try await store.fetchCurationSettings()
         let lastSyncedAt = try await loadLastSyncedAt()
 
@@ -241,6 +275,12 @@ public actor CloudSyncService: CloudSyncing {
     /// over freshly seeded local defaults) so a new Mac can restore themes, settings, blocked channels,
     /// and watch history cleanly during initial setup.
     public func restoreFromRemote() async throws -> CloudSyncStatus {
+        try await runSerialized {
+            try await self.performRestoreFromRemote()
+        }
+    }
+
+    private func performRestoreFromRemote() async throws -> CloudSyncStatus {
         let lastSyncedAt = try await loadLastSyncedAt()
         let accountAvailable = await transport.checkAccountAvailability()
         guard accountAvailable else {
@@ -316,6 +356,7 @@ public actor CloudSyncService: CloudSyncing {
         }
 
         try await persistRecordMetadata(timestamps: timestamps, snapshots: snapshots)
+        try? await store.clearSyncDirtyTimestamps(recordNames: pendingEnvelopes.map(\.recordName))
         return (timestamps, snapshots)
     }
 
@@ -344,25 +385,28 @@ public actor CloudSyncService: CloudSyncing {
         var timestamps = initialTimestamps
         var snapshots = initialSnapshots
         var didMutateMetadata = false
+        var hadUnresolvedOrphanChildren = false
+        var appliedRecordNames: [String] = []
 
         if !remoteRecords.isEmpty {
-            // Compute local effective timestamps for any uncommitted local mutations so stale
-            // remote records never overwrite newer local changes.
+            // Compute local effective envelopes for any uncommitted local mutations so stale
+            // remote records never overwrite newer local changes and equal-timestamp conflicts
+            // resolve identically with transports via unified total-order `winsLWW`.
             let pendingLocal = try await computePendingLocalEnvelopes(
                 timestamps: timestamps,
                 snapshots: snapshots
             )
-            var localPendingTimestamps: [String: Int] = [:]
-            localPendingTimestamps.reserveCapacity(pendingLocal.count)
+            var localPendingByName: [String: CloudSyncRecordEnvelope] = [:]
+            localPendingByName.reserveCapacity(pendingLocal.count)
             for envelope in pendingLocal {
-                localPendingTimestamps[envelope.recordName] = envelope.updatedAt
+                localPendingByName[envelope.recordName] = envelope
             }
 
-            // Collapse duplicate recordNames in the incoming batch by keeping the newest remote version.
+            // Collapse duplicate recordNames in the incoming batch using unified total-order LWW.
             var latestRemoteByName: [String: CloudSyncRecordEnvelope] = [:]
             for remote in remoteRecords {
                 if let existing = latestRemoteByName[remote.recordName],
-                   existing.updatedAt >= remote.updatedAt {
+                   !remote.winsLWW(over: existing) {
                     continue
                 }
                 latestRemoteByName[remote.recordName] = remote
@@ -382,6 +426,7 @@ public actor CloudSyncService: CloudSyncing {
                     let localThemes = try await store.fetchAllThemes()
                     for localTheme in localThemes where localTheme.themeId.hasPrefix("starter-") && !remoteThemeIds.contains(localTheme.themeId) {
                         try await store.deleteTheme(themeId: localTheme.themeId)
+                        appliedRecordNames.append(SyncRecordKeyFormatter.themeRecordName(themeId: localTheme.themeId))
                     }
                 }
             }
@@ -418,6 +463,8 @@ public actor CloudSyncService: CloudSyncing {
                     switch remote.payload {
                     case .theme(let remoteTheme):
                         bypassLocalPendingForStarterDefault = remoteTheme.themeId.hasPrefix("starter-")
+                    case .themeChannel(let mapping):
+                        bypassLocalPendingForStarterDefault = mapping.themeId.hasPrefix("starter-")
                     case .settings:
                         bypassLocalPendingForStarterDefault = localSettingsAreStarterDefault
                     default:
@@ -428,14 +475,15 @@ public actor CloudSyncService: CloudSyncing {
                 }
 
                 if !preferRemote && !bypassLocalPendingForStarterDefault {
-                    let effectiveLocalTimestamp = effectiveLocalUpdatedAt(
-                        for: remote.recordName,
-                        syncedTimestamps: timestamps,
-                        pendingTimestamps: localPendingTimestamps
-                    )
-
-                    // LWW rule: strictly newer remote timestamp wins; stale/equal remote is ignored.
-                    if let localTs = effectiveLocalTimestamp, remote.updatedAt <= localTs {
+                    if let localPending = localPendingByName[remote.recordName] {
+                        if !remote.winsLWW(over: localPending) {
+                            continue
+                        }
+                    } else if let syncedSnapshot = snapshots[remote.recordName] {
+                        if !remote.winsLWW(over: syncedSnapshot) {
+                            continue
+                        }
+                    } else if let localTs = timestamps[remote.recordName], remote.updatedAt <= localTs {
                         continue
                     }
                 }
@@ -471,13 +519,17 @@ public actor CloudSyncService: CloudSyncing {
                     title: title,
                     isBlocked: effectiveBlocked
                 )
+                appliedRecordNames.append(envelope.recordName)
                 recordApplied(envelope, timestamps: &timestamps, snapshots: &snapshots, didMutate: &didMutateMetadata)
             }
 
             // Pass 2a: Theme deletions first (frees channel numbers before upserting updated themes).
+            var knownDeletedThemeIds: Set<String> = []
             for envelope in themeDeletions {
                 guard case .theme(let theme) = envelope.payload else { continue }
+                knownDeletedThemeIds.insert(theme.themeId)
                 try await store.deleteTheme(themeId: theme.themeId)
+                appliedRecordNames.append(envelope.recordName)
                 recordApplied(envelope, timestamps: &timestamps, snapshots: &snapshots, didMutate: &didMutateMetadata)
                 markCascadedThemeChildrenTombstoned(
                     themeId: theme.themeId,
@@ -488,7 +540,7 @@ public actor CloudSyncService: CloudSyncing {
                 )
             }
 
-            // Pass 2b: Theme upserts (safely handling channel_number swaps/collisions).
+            // Pass 2b: Theme upserts (atomically handling channel_number swaps/collisions).
             if !themeUpserts.isEmpty {
                 try await applyThemeUpserts(
                     themeUpserts,
@@ -496,6 +548,7 @@ public actor CloudSyncService: CloudSyncing {
                     snapshots: &snapshots,
                     didMutate: &didMutateMetadata
                 )
+                appliedRecordNames.append(contentsOf: themeUpserts.map(\.recordName))
             }
 
             // Pass 3: Theme-channel memberships (FK requires both theme and channel rows).
@@ -503,14 +556,21 @@ public actor CloudSyncService: CloudSyncing {
                 guard case .themeChannel(let mapping) = envelope.payload else { continue }
                 if envelope.isDeleted {
                     try await store.removeChannel(mapping.channelId, fromTheme: mapping.themeId)
+                    appliedRecordNames.append(envelope.recordName)
                     recordApplied(envelope, timestamps: &timestamps, snapshots: &snapshots, didMutate: &didMutateMetadata)
                 } else {
                     guard try await store.fetchTheme(id: mapping.themeId) != nil else {
-                        // Parent theme does not exist (deleted or not yet received); skip cleanly.
+                        let parentRecordName = SyncRecordKeyFormatter.themeRecordName(themeId: mapping.themeId)
+                        let parentKnownDeleted = knownDeletedThemeIds.contains(mapping.themeId)
+                            || (snapshots[parentRecordName]?.isDeleted == true)
+                        if !parentKnownDeleted {
+                            hadUnresolvedOrphanChildren = true
+                        }
                         continue
                     }
                     try await ensureChannelExists(channelId: mapping.channelId)
                     try await store.assignChannel(mapping.channelId, toTheme: mapping.themeId)
+                    appliedRecordNames.append(envelope.recordName)
                     recordApplied(envelope, timestamps: &timestamps, snapshots: &snapshots, didMutate: &didMutateMetadata)
                 }
             }
@@ -520,9 +580,16 @@ public actor CloudSyncService: CloudSyncing {
                 guard case .themeExclusion(let exclusion) = envelope.payload else { continue }
                 if envelope.isDeleted {
                     try await store.removeExcludedChannel(exclusion.channelId, fromTheme: exclusion.themeId)
+                    appliedRecordNames.append(envelope.recordName)
                     recordApplied(envelope, timestamps: &timestamps, snapshots: &snapshots, didMutate: &didMutateMetadata)
                 } else {
                     guard try await store.fetchTheme(id: exclusion.themeId) != nil else {
+                        let parentRecordName = SyncRecordKeyFormatter.themeRecordName(themeId: exclusion.themeId)
+                        let parentKnownDeleted = knownDeletedThemeIds.contains(exclusion.themeId)
+                            || (snapshots[parentRecordName]?.isDeleted == true)
+                        if !parentKnownDeleted {
+                            hadUnresolvedOrphanChildren = true
+                        }
                         continue
                     }
                     try await ensureChannelExists(channelId: exclusion.channelId)
@@ -531,6 +598,7 @@ public actor CloudSyncService: CloudSyncing {
                         fromTheme: exclusion.themeId,
                         excludedAt: exclusion.excludedAt
                     )
+                    appliedRecordNames.append(envelope.recordName)
                     recordApplied(envelope, timestamps: &timestamps, snapshots: &snapshots, didMutate: &didMutateMetadata)
                 }
             }
@@ -541,6 +609,7 @@ public actor CloudSyncService: CloudSyncing {
                 if !envelope.isDeleted {
                     try await store.saveCurationSettings(settings, updatedAt: envelope.updatedAt)
                 }
+                appliedRecordNames.append(envelope.recordName)
                 recordApplied(envelope, timestamps: &timestamps, snapshots: &snapshots, didMutate: &didMutateMetadata)
             }
 
@@ -566,7 +635,12 @@ public actor CloudSyncService: CloudSyncing {
             }
             for envelope in watchLedgerRecords {
                 guard case .watchLedger = envelope.payload else { continue }
+                appliedRecordNames.append(envelope.recordName)
                 recordApplied(envelope, timestamps: &timestamps, snapshots: &snapshots, didMutate: &didMutateMetadata)
+            }
+
+            if !appliedRecordNames.isEmpty {
+                try? await store.clearSyncDirtyTimestamps(recordNames: appliedRecordNames)
             }
 
             if didMutateMetadata {
@@ -574,7 +648,7 @@ public actor CloudSyncService: CloudSyncing {
             }
         }
 
-        if let nextToken, nextToken != savedToken {
+        if !hadUnresolvedOrphanChildren, let nextToken, nextToken != savedToken {
             try await saveChangeToken(nextToken)
         }
         return (timestamps, snapshots)
@@ -626,18 +700,19 @@ public actor CloudSyncService: CloudSyncing {
             }
         }
 
-        // First move any theme in this batch that currently occupies a channel_number
-        // targeted by another incoming theme to a temporary unique negative slot.
+        // Park ALL existing themes in this batch whose current channelNumber appears in
+        // `desiredNumbers` (even when target.channelNumber == existing.channelNumber), so
+        // an incoming batch with duplicate target numbers or swaps can never hit UNIQUE
+        // collisions mid-loop. Execute parked + final writes inside one atomic SQLite transaction.
         let desiredNumbers = Set(incomingById.values.map(\.channelNumber))
         var tempChannelNumber = -1_000_000
+        var parkedThemes: [Theme] = []
         for existing in existingThemes where incomingById[existing.themeId] != nil {
-            if let target = incomingById[existing.themeId],
-               target.channelNumber != existing.channelNumber,
-               desiredNumbers.contains(existing.channelNumber) {
+            if desiredNumbers.contains(existing.channelNumber) {
                 var parked = existing
                 parked.channelNumber = tempChannelNumber
                 tempChannelNumber -= 1
-                try await store.upsertTheme(parked)
+                parkedThemes.append(parked)
                 existingById[parked.themeId] = parked
             }
         }
@@ -661,6 +736,11 @@ public actor CloudSyncService: CloudSyncing {
             return lhs.recordName < rhs.recordName
         }
 
+        var finalThemes: [Theme] = []
+        var appliedEnvelopes: [CloudSyncRecordEnvelope] = []
+        finalThemes.reserveCapacity(sortedEnvelopes.count)
+        appliedEnvelopes.reserveCapacity(sortedEnvelopes.count)
+
         for envelope in sortedEnvelopes {
             guard case .theme(var theme) = envelope.payload else { continue }
             var appliedEnvelope = envelope
@@ -674,8 +754,16 @@ public actor CloudSyncService: CloudSyncing {
                     schemaVersion: envelope.schemaVersion
                 )
             }
-            try await store.upsertTheme(theme)
             occupiedByOtherThemes.insert(theme.channelNumber)
+            finalThemes.append(theme)
+            appliedEnvelopes.append(appliedEnvelope)
+        }
+
+        try await store.applyThemeUpsertsAtomically(
+            parkedThemes: parkedThemes,
+            finalThemes: finalThemes
+        )
+        for appliedEnvelope in appliedEnvelopes {
             recordApplied(appliedEnvelope, timestamps: &timestamps, snapshots: &snapshots, didMutate: &didMutate)
         }
     }
@@ -761,8 +849,16 @@ public actor CloudSyncService: CloudSyncing {
         snapshots: [String: CloudSyncRecordEnvelope]
     ) async throws -> [CloudSyncRecordEnvelope] {
         let currentLocal = try await collectLocalDurableRecords()
+        let dirtyTimestamps = (try? await store.fetchSyncDirtyTimestamps()) ?? [:]
         let now = clock.nowUnix
         var pending: [CloudSyncRecordEnvelope] = []
+
+        func validDirtyTimestamp(for recordName: String) -> Int? {
+            guard let ts = dirtyTimestamps[recordName], ts > 0, ts <= now + 60 else {
+                return nil
+            }
+            return ts
+        }
 
         // 1. New or modified local records (including re-created previously tombstoned records).
         for (recordName, localRecord) in currentLocal {
@@ -786,12 +882,25 @@ public actor CloudSyncService: CloudSyncing {
                 continue
             }
 
+            let dirtyTs = validDirtyTimestamp(for: recordName)
+            let observedMutationTs: Int?
+            switch (localRecord.explicitUpdatedAt, dirtyTs) {
+            case let (explicit?, dirty?):
+                observedMutationTs = max(explicit, dirty)
+            case let (explicit?, nil):
+                observedMutationTs = explicit
+            case let (nil, dirty?):
+                observedMutationTs = dirty
+            case (nil, nil):
+                observedMutationTs = nil
+            }
+
             let updatedAt: Int
-            if let explicitTs = localRecord.explicitUpdatedAt {
-                if hasPrevious && explicitTs <= previousTimestamp {
-                    updatedAt = max(now, previousTimestamp + 1)
+            if let observedMutationTs {
+                if hasPrevious && observedMutationTs <= previousTimestamp {
+                    updatedAt = dirtyTs != nil ? (previousTimestamp + 1) : max(now, previousTimestamp + 1)
                 } else {
-                    updatedAt = explicitTs
+                    updatedAt = observedMutationTs
                 }
             } else if hasPrevious {
                 updatedAt = max(now, previousTimestamp + 1)
@@ -817,7 +926,12 @@ public actor CloudSyncService: CloudSyncing {
                 timestamps[recordName] ?? previousSnapshot.updatedAt,
                 previousSnapshot.updatedAt
             )
-            let tombstoneUpdatedAt = max(now, previousTimestamp + 1)
+            let tombstoneUpdatedAt: Int
+            if let dirtyTs = validDirtyTimestamp(for: recordName) {
+                tombstoneUpdatedAt = max(dirtyTs, previousTimestamp + 1)
+            } else {
+                tombstoneUpdatedAt = max(now, previousTimestamp + 1)
+            }
             let tombstonePayload = try await makeTombstonePayload(from: previousSnapshot.payload)
 
             pending.append(

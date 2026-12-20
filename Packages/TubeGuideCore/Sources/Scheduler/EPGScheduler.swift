@@ -14,10 +14,28 @@ public actor EPGScheduler: EPGScheduling {
     /// through distinct videos instead of ping-ponging between the top two candidates.
     public static let onceSkipCooldownSec: Int = 6 * 3600
     private static let maxUndoRecords: Int = 64
+    private static let maxDisplacedCreatorsPerTheme: Int = 16
+    /// Retain aired `epg_schedule` rows for at least 72h so Rule 6 cross-theme deduplication
+    /// sees the full dedup window while UI/cooldown queries stay bounded to `epgPastHorizonSec`.
+    private static let slotRetentionHorizonSec: Int = max(
+        ConfigConstants.epgPastHorizonSec,
+        ConfigConstants.scheduleDedupHours * 3600
+    )
+
+    private struct DisplacedCreatorEntry: Sendable {
+        let channelId: String
+        let displacedAt: Int
+    }
+
+    private struct RecentChannelEntry: Sendable {
+        let channelId: String
+        let isPositionalTimelineSlot: Bool
+    }
 
     private struct UndoRecord: Sendable {
         let expiresAt: Int
         let didMutateSlots: Bool
+        let mutatedThemeIds: [String]
         let didDismissVideo: Bool
         let previousDismissedState: Bool
         let didWriteWatchHistory: Bool
@@ -28,10 +46,12 @@ public actor EPGScheduler: EPGScheduling {
         let previousSessionSkipUntil: Int?
         let didAddThemeExclusion: Bool
         let wasChannelPreviouslyBlocked: Bool
+        let previousDisplacedCreatorsByTheme: [String: [DisplacedCreatorEntry]]
 
         init(
             expiresAt: Int,
             didMutateSlots: Bool,
+            mutatedThemeIds: [String] = [],
             didDismissVideo: Bool = false,
             previousDismissedState: Bool = false,
             didWriteWatchHistory: Bool = false,
@@ -41,10 +61,12 @@ public actor EPGScheduler: EPGScheduling {
             didWriteSessionSkip: Bool = false,
             previousSessionSkipUntil: Int? = nil,
             didAddThemeExclusion: Bool = false,
-            wasChannelPreviouslyBlocked: Bool = false
+            wasChannelPreviouslyBlocked: Bool = false,
+            previousDisplacedCreatorsByTheme: [String: [DisplacedCreatorEntry]] = [:]
         ) {
             self.expiresAt = expiresAt
             self.didMutateSlots = didMutateSlots
+            self.mutatedThemeIds = mutatedThemeIds
             self.didDismissVideo = didDismissVideo
             self.previousDismissedState = previousDismissedState
             self.didWriteWatchHistory = didWriteWatchHistory
@@ -55,6 +77,7 @@ public actor EPGScheduler: EPGScheduling {
             self.previousSessionSkipUntil = previousSessionSkipUntil
             self.didAddThemeExclusion = didAddThemeExclusion
             self.wasChannelPreviouslyBlocked = wasChannelPreviouslyBlocked
+            self.previousDisplacedCreatorsByTheme = previousDisplacedCreatorsByTheme
         }
     }
 
@@ -64,6 +87,7 @@ public actor EPGScheduler: EPGScheduling {
         var videosById: [String: Video]
         let channelsById: [String: Channel]
         let watchHistoryByVideoId: [String: WatchHistoryEntry]
+        let recentLocalWatchEvents: [(watchedAt: Int, videoId: String)]
         let activeSnoozedVideoIds: Set<String>
     }
 
@@ -105,7 +129,7 @@ public actor EPGScheduler: EPGScheduling {
 
     // FIFO async serialization gate preventing Swift 6 actor reentrancy across await points.
     private var isOperationActive: Bool = false
-    private var pendingOperationWaiters: [CheckedContinuation<Void, Never>] = []
+    private var pendingOperationWaiters: [(id: UUID, continuation: CheckedContinuation<Void, any Error>)] = []
 
     // Bounded, expiry-pruned undo state & deduplication.
     private var undoRecords: [UUID: UndoRecord] = [:]
@@ -116,6 +140,10 @@ public actor EPGScheduler: EPGScheduling {
     // Short-term in-memory cooldown for `.once` skips (cleared/restored on Undo).
     private var sessionSkippedUntilByVideoId: [String: Int] = [:]
 
+    // Bounded per-theme ring buffer of recently skipped/dismissed/replaced airing creators
+    // so consecutive skips never ping-pong between two creators (restored cleanly on Undo).
+    private var recentlyDisplacedCreatorsByTheme: [String: [DisplacedCreatorEntry]] = [:]
+
     internal var storedUndoRecordCountForTesting: Int {
         undoRecords.count
     }
@@ -123,7 +151,7 @@ public actor EPGScheduler: EPGScheduling {
     public init(
         store: any DatabaseStore,
         segmentProvider: any SegmentProviding,
-        prefetchSponsorBlockOnSchedule: Bool = true
+        prefetchSponsorBlockOnSchedule: Bool = false
     ) {
         self.store = store
         self.segmentProvider = segmentProvider
@@ -134,19 +162,42 @@ public actor EPGScheduler: EPGScheduling {
 
     // MARK: - Actor Reentrancy Serialization Gate
 
-    private func acquireMutationGate() async {
-        if isOperationActive {
-            await withCheckedContinuation { continuation in
-                pendingOperationWaiters.append(continuation)
-            }
+    private func acquireMutationGate() async throws {
+        try Task.checkCancellation()
+        if !isOperationActive {
+            isOperationActive = true
+            return
         }
-        isOperationActive = true
+        let waiterId = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                if !isOperationActive {
+                    isOperationActive = true
+                    continuation.resume()
+                    return
+                }
+                pendingOperationWaiters.append((id: waiterId, continuation: continuation))
+            }
+        } onCancel: {
+            Task { await self.cancelMutationWaiter(id: waiterId) }
+        }
+    }
+
+    private func cancelMutationWaiter(id: UUID) {
+        if let idx = pendingOperationWaiters.firstIndex(where: { $0.id == id }) {
+            let waiter = pendingOperationWaiters.remove(at: idx)
+            waiter.continuation.resume(throwing: CancellationError())
+        }
     }
 
     private func releaseMutationGate() {
         if !pendingOperationWaiters.isEmpty {
             let next = pendingOperationWaiters.removeFirst()
-            next.resume()
+            next.continuation.resume()
         } else {
             isOperationActive = false
         }
@@ -165,13 +216,13 @@ public actor EPGScheduler: EPGScheduling {
         now: Int,
         preservingActiveVideo: (themeId: String, videoId: String)?
     ) async throws {
-        try Task.checkCancellation()
-        await acquireMutationGate()
+        try await prefetchMissingSponsorSegmentsOutsideGate(now: now)
+        try await acquireMutationGate()
         defer { releaseMutationGate() }
         try Task.checkCancellation()
 
-        let pastCutoff = now - ConfigConstants.epgPastHorizonSec
-        try await store.deleteSlotsBefore(timestamp: pastCutoff)
+        let retentionCutoff = now - Self.slotRetentionHorizonSec
+        try await store.deleteSlotsBefore(timestamp: retentionCutoff)
 
         let activeThemes = try await store.fetchActiveThemes()
         guard !activeThemes.isEmpty else { return }
@@ -208,12 +259,13 @@ public actor EPGScheduler: EPGScheduling {
             let excludedChannelIds = try await store.fetchExcludedChannelIds(forTheme: theme.themeId)
             let upcomingSlots = existingSlots.filter { $0.endTime > now }
 
+            let activePreservedVideoId: String? = (preservingActiveVideo?.themeId == theme.themeId)
+                ? preservingActiveVideo?.videoId
+                : nil
+
             let preservedActiveSlot: EPGSlot? = {
-                guard let preserving = preservingActiveVideo,
-                      preserving.themeId == theme.themeId else {
-                    return nil
-                }
-                return upcomingSlots.first { $0.videoId == preserving.videoId }
+                guard let videoId = activePreservedVideoId else { return nil }
+                return upcomingSlots.first { $0.videoId == videoId }
             }()
 
             let firstIneligible = upcomingSlots.first { slot in
@@ -231,43 +283,44 @@ public actor EPGScheduler: EPGScheduling {
 
             if let firstIneligible {
                 let deleteFrom = firstIneligible.startTime
+                let preservedBeforeDelete = existingSlots.filter { $0.startTime < deleteFrom }
+                let maxPreservedBeforeEnd = preservedBeforeDelete.map(\.endTime).max() ?? deleteFrom
                 let packStart: Int
                 let keptPreservedActiveSlot: Bool
                 let reinsertPreservedActiveSlot: Bool
 
                 if let preservedActiveSlot {
                     if firstIneligible.startTime >= preservedActiveSlot.endTime {
-                        packStart = max(deleteFrom, now)
+                        packStart = max(now, max(deleteFrom, maxPreservedBeforeEnd))
                         keptPreservedActiveSlot = true
                         reinsertPreservedActiveSlot = false
                     } else if firstIneligible.startTime > preservedActiveSlot.startTime {
                         // Overlapping ineligible tail starting during preservedActiveSlot:
                         // delete from firstIneligible.startTime (leaving preservedActiveSlot intact)
                         // and repack after preservedActiveSlot.endTime.
-                        packStart = max(preservedActiveSlot.endTime, now)
+                        packStart = max(now, max(preservedActiveSlot.endTime, maxPreservedBeforeEnd))
                         keptPreservedActiveSlot = true
                         reinsertPreservedActiveSlot = false
                     } else if preservedActiveSlot.isAiring(at: now) {
                         // Ineligible slot started before a genuinely airing preservedActiveSlot:
                         // evict from firstIneligible.startTime, reinsert preservedActiveSlot,
                         // and repack contiguously after preservedActiveSlot.endTime.
-                        packStart = max(preservedActiveSlot.endTime, now)
+                        packStart = max(now, max(preservedActiveSlot.endTime, maxPreservedBeforeEnd))
                         keptPreservedActiveSlot = true
                         reinsertPreservedActiveSlot = true
                     } else {
                         // Ineligible slot precedes a non-airing future preservedActiveSlot:
-                        // evict firstIneligible (and rebuild cleanly from max(deleteFrom, now)).
-                        packStart = max(deleteFrom, now)
+                        // evict firstIneligible (and rebuild cleanly without overlapping preserved slots).
+                        packStart = max(now, max(deleteFrom, maxPreservedBeforeEnd))
                         keptPreservedActiveSlot = false
                         reinsertPreservedActiveSlot = false
                     }
                 } else {
-                    packStart = max(deleteFrom, now)
+                    packStart = max(now, max(deleteFrom, maxPreservedBeforeEnd))
                     keptPreservedActiveSlot = false
                     reinsertPreservedActiveSlot = false
                 }
 
-                let preservedBeforeDelete = existingSlots.filter { $0.startTime < deleteFrom }
                 let preservedForCooldown: [EPGSlot]
                 if reinsertPreservedActiveSlot, let preservedActiveSlot {
                     preservedForCooldown = preservedBeforeDelete + [preservedActiveSlot]
@@ -275,17 +328,23 @@ public actor EPGScheduler: EPGScheduling {
                     preservedForCooldown = preservedBeforeDelete
                 }
 
-                var recentChannelIds = trailingChannelIds(
-                    from: preservedForCooldown,
-                    videosById: shared.videosById
-                )
-                // When evicting an airing ineligible slot at `now`, also seed its channelId so the
-                // replacement avoids repeating BOTH the preceding slot AND the evicted airing creator.
+                // When evicting an airing ineligible slot at `now`, record its channelId in the
+                // per-theme displaced buffer so consecutive evictions/skips never ping-pong.
                 if !keptPreservedActiveSlot,
                    firstIneligible.isAiring(at: now),
                    let evictedChannelId = shared.videosById[firstIneligible.videoId]?.channelId {
-                    recentChannelIds.append(evictedChannelId)
+                    recordDisplacedCreator(evictedChannelId, themeId: theme.themeId, now: now)
                 }
+                let extraRecent = packStart <= now + 60
+                    ? recentDisplacedCreatorIds(forTheme: theme.themeId, now: now)
+                    : []
+                let recentChannelEntries = recentChannelEntriesForPacking(
+                    preservedSlots: preservedForCooldown,
+                    extraRecentChannelIds: extraRecent,
+                    shared: shared,
+                    packStart: packStart,
+                    now: now
+                )
 
                 // Reference-counted dedup: release only the exact slots being replaced on this theme.
                 for removedSlot in (dedupSlotsByTheme[theme.themeId] ?? []) where removedSlot.startTime >= deleteFrom {
@@ -301,13 +360,17 @@ public actor EPGScheduler: EPGScheduling {
                     dedupCountsByVideoId[preservedActiveSlot.videoId, default: 0] += 1
                 }
 
-                let extraExcluded: Set<String> = (keptPreservedActiveSlot ? preservedActiveSlot.map { [$0.videoId] } : nil) ?? []
+                // Always exclude the actively playing video on this theme even when not retained on the timeline.
+                var extraExcluded: Set<String> = []
+                if let activePreservedVideoId {
+                    extraExcluded.insert(activePreservedVideoId)
+                }
                 let rebuiltSlots = try await packSlots(
                     for: theme,
                     shared: shared,
                     scheduledVideoIds: Set(dedupCountsByVideoId.keys),
                     extraExcludedVideoIds: extraExcluded,
-                    recentChannelIds: recentChannelIds,
+                    recentChannelEntries: recentChannelEntries,
                     packStart: packStart,
                     horizonEnd: horizonEnd,
                     now: now,
@@ -330,22 +393,34 @@ public actor EPGScheduler: EPGScheduling {
                 continue
             }
 
-            if let lastEnd = existingSlots.last?.endTime, lastEnd >= horizonEnd {
+            let maxExistingEnd = existingSlots.map(\.endTime).max()
+            if let lastEnd = maxExistingEnd, lastEnd >= horizonEnd {
                 continue
             }
 
-            let packStart = max(existingSlots.last?.endTime ?? now, now)
-            let recentChannelIds = trailingChannelIds(
-                from: existingSlots,
-                videosById: shared.videosById
+            let packStart = max(maxExistingEnd ?? now, now)
+            let extraRecent = packStart <= now + 60
+                ? recentDisplacedCreatorIds(forTheme: theme.themeId, now: now)
+                : []
+            let recentChannelEntries = recentChannelEntriesForPacking(
+                preservedSlots: existingSlots,
+                extraRecentChannelIds: extraRecent,
+                shared: shared,
+                packStart: packStart,
+                now: now
             )
 
+            // Exclude actively playing video if it has expired off `upcomingSlots` (e.g., paused playback).
+            var topUpExtraExcluded: Set<String> = []
+            if let activePreservedVideoId, preservedActiveSlot == nil {
+                topUpExtraExcluded.insert(activePreservedVideoId)
+            }
             let newSlots = try await packSlots(
                 for: theme,
                 shared: shared,
                 scheduledVideoIds: Set(dedupCountsByVideoId.keys),
-                extraExcludedVideoIds: [],
-                recentChannelIds: recentChannelIds,
+                extraExcludedVideoIds: topUpExtraExcluded,
+                recentChannelEntries: recentChannelEntries,
                 packStart: packStart,
                 horizonEnd: horizonEnd,
                 now: now,
@@ -366,13 +441,13 @@ public actor EPGScheduler: EPGScheduling {
     }
 
     public func rebuildSchedule(now: Int) async throws {
-        try Task.checkCancellation()
-        await acquireMutationGate()
+        try await prefetchMissingSponsorSegmentsOutsideGate(now: now)
+        try await acquireMutationGate()
         defer { releaseMutationGate() }
         try Task.checkCancellation()
 
-        let pastCutoff = now - ConfigConstants.epgPastHorizonSec
-        try await store.deleteSlotsBefore(timestamp: pastCutoff)
+        let retentionCutoff = now - Self.slotRetentionHorizonSec
+        try await store.deleteSlotsBefore(timestamp: retentionCutoff)
 
         let activeThemes = try await store.fetchActiveThemes()
         guard !activeThemes.isEmpty else { return }
@@ -414,8 +489,8 @@ public actor EPGScheduler: EPGScheduling {
     }
 
     public func rebuildSchedule(forTheme themeId: String, now: Int) async throws {
-        try Task.checkCancellation()
-        await acquireMutationGate()
+        try await prefetchMissingSponsorSegmentsOutsideGate(now: now)
+        try await acquireMutationGate()
         defer { releaseMutationGate() }
         try Task.checkCancellation()
 
@@ -423,8 +498,8 @@ public actor EPGScheduler: EPGScheduling {
             throw DomainError.notFound("Theme '\(themeId)' not found.")
         }
 
-        let pastCutoff = now - ConfigConstants.epgPastHorizonSec
-        try await store.deleteSlotsBefore(timestamp: pastCutoff)
+        let retentionCutoff = now - Self.slotRetentionHorizonSec
+        try await store.deleteSlotsBefore(timestamp: retentionCutoff)
 
         let existingSlots = try await store.fetchSlots(
             forTheme: themeId,
@@ -466,8 +541,7 @@ public actor EPGScheduler: EPGScheduling {
         watchedSec: Int,
         now: Int
     ) async throws -> CurationUndoAction {
-        try Task.checkCancellation()
-        await acquireMutationGate()
+        try await acquireMutationGate()
         defer { releaseMutationGate() }
         try Task.checkCancellation()
 
@@ -482,6 +556,7 @@ public actor EPGScheduler: EPGScheduling {
         )
         let priorVideo = try await store.fetchVideo(id: videoId)
         let priorWatchHistory = try await store.fetchWatchHistory(videoId: videoId)
+        let previousDisplaced = [themeId: recentlyDisplacedCreatorsByTheme[themeId] ?? []]
         let expiresAt = now + ConfigConstants.curationActionUndoWindowSec
 
         let undoRecord: UndoRecord
@@ -490,10 +565,12 @@ public actor EPGScheduler: EPGScheduling {
             undoRecord = UndoRecord(
                 expiresAt: expiresAt,
                 didMutateSlots: true,
+                mutatedThemeIds: [themeId],
                 didDismissVideo: true,
                 previousDismissedState: priorVideo?.isDismissed ?? false,
                 didWriteWatchHistory: false,
-                previousWatchHistory: priorWatchHistory
+                previousWatchHistory: priorWatchHistory,
+                previousDisplacedCreatorsByTheme: previousDisplaced
             )
         } else {
             let entry = WatchHistoryEntry(
@@ -508,19 +585,36 @@ public actor EPGScheduler: EPGScheduling {
             undoRecord = UndoRecord(
                 expiresAt: expiresAt,
                 didMutateSlots: true,
+                mutatedThemeIds: [themeId],
                 didDismissVideo: false,
                 previousDismissedState: priorVideo?.isDismissed ?? false,
                 didWriteWatchHistory: true,
-                previousWatchHistory: priorWatchHistory
+                previousWatchHistory: priorWatchHistory,
+                previousDisplacedCreatorsByTheme: previousDisplaced
             )
         }
 
-        try await repairThemeForSkippedVideo(
-            theme: theme,
-            existingSlots: snapshot,
-            videoId: videoId,
-            now: now
-        )
+        do {
+            try await repairThemeForSkippedVideo(
+                theme: theme,
+                existingSlots: snapshot,
+                videoId: videoId,
+                now: now
+            )
+        } catch {
+            restoreDisplacedCreators(previousDisplaced)
+            if undoRecord.didDismissVideo {
+                try? await store.setVideoDismissed(videoId: videoId, isDismissed: undoRecord.previousDismissedState)
+            }
+            if undoRecord.didWriteWatchHistory {
+                if let prior = undoRecord.previousWatchHistory {
+                    try? await store.upsertWatchHistory(prior)
+                } else {
+                    try? await store.deleteWatchHistory(videoId: videoId)
+                }
+            }
+            throw error
+        }
 
         let label = priorVideo.map { "Skipped \"\($0.title)\"" } ?? "Skipped video"
         let action = CurationUndoAction(
@@ -545,8 +639,7 @@ public actor EPGScheduler: EPGScheduling {
         scope: VideoSkipScope,
         now: Int
     ) async throws -> CurationUndoAction {
-        try Task.checkCancellation()
-        await acquireMutationGate()
+        try await acquireMutationGate()
         defer { releaseMutationGate() }
         try Task.checkCancellation()
 
@@ -560,6 +653,7 @@ public actor EPGScheduler: EPGScheduling {
             to: Int.max
         )
         let priorVideo = try await store.fetchVideo(id: videoId)
+        let previousDisplaced = [themeId: recentlyDisplacedCreatorsByTheme[themeId] ?? []]
         let titleSuffix = priorVideo.map { "\"\($0.title)\"" } ?? "video"
         let expiresAt = now + ConfigConstants.curationActionUndoWindowSec
 
@@ -575,9 +669,11 @@ public actor EPGScheduler: EPGScheduling {
             undoRecord = UndoRecord(
                 expiresAt: expiresAt,
                 didMutateSlots: true,
+                mutatedThemeIds: [themeId],
                 previousDismissedState: priorVideo?.isDismissed ?? false,
                 didWriteSessionSkip: true,
-                previousSessionSkipUntil: previousSessionSkipUntil
+                previousSessionSkipUntil: previousSessionSkipUntil,
+                previousDisplacedCreatorsByTheme: previousDisplaced
             )
             message = "Skipped \(titleSuffix) for now"
 
@@ -589,9 +685,11 @@ public actor EPGScheduler: EPGScheduling {
             undoRecord = UndoRecord(
                 expiresAt: expiresAt,
                 didMutateSlots: true,
+                mutatedThemeIds: [themeId],
                 previousDismissedState: priorVideo?.isDismissed ?? false,
                 didWriteSnooze: true,
-                previousSnoozeUntil: previousExpiry
+                previousSnoozeUntil: previousExpiry,
+                previousDisplacedCreatorsByTheme: previousDisplaced
             )
             message = "Skipped \(titleSuffix) for 30 days in TubeGuide"
 
@@ -600,18 +698,45 @@ public actor EPGScheduler: EPGScheduling {
             undoRecord = UndoRecord(
                 expiresAt: expiresAt,
                 didMutateSlots: true,
+                mutatedThemeIds: [themeId],
                 didDismissVideo: true,
-                previousDismissedState: priorVideo?.isDismissed ?? false
+                previousDismissedState: priorVideo?.isDismissed ?? false,
+                previousDisplacedCreatorsByTheme: previousDisplaced
             )
             message = "Skipped \(titleSuffix) forever in TubeGuide"
         }
 
-        try await repairThemeForSkippedVideo(
-            theme: theme,
-            existingSlots: snapshot,
-            videoId: videoId,
-            now: now
-        )
+        do {
+            try await repairThemeForSkippedVideo(
+                theme: theme,
+                existingSlots: snapshot,
+                videoId: videoId,
+                now: now
+            )
+        } catch {
+            restoreDisplacedCreators(previousDisplaced)
+            if undoRecord.didWriteSessionSkip {
+                if let prior = undoRecord.previousSessionSkipUntil {
+                    sessionSkippedUntilByVideoId[videoId] = prior
+                } else {
+                    sessionSkippedUntilByVideoId.removeValue(forKey: videoId)
+                }
+            }
+            if undoRecord.didWriteSnooze {
+                if var snoozes = try? await loadSnoozedVideosMap() {
+                    if let prior = undoRecord.previousSnoozeUntil {
+                        snoozes[videoId] = prior
+                    } else {
+                        snoozes.removeValue(forKey: videoId)
+                    }
+                    try? await saveSnoozedVideosMap(snoozes, now: now)
+                }
+            }
+            if undoRecord.didDismissVideo {
+                try? await store.setVideoDismissed(videoId: videoId, isDismissed: undoRecord.previousDismissedState)
+            }
+            throw error
+        }
 
         let action = CurationUndoAction(
             kind: .skipVideo,
@@ -632,8 +757,7 @@ public actor EPGScheduler: EPGScheduling {
         videoId: String,
         now: Int
     ) async throws -> CurationUndoAction {
-        try Task.checkCancellation()
-        await acquireMutationGate()
+        try await acquireMutationGate()
         defer { releaseMutationGate() }
         try Task.checkCancellation()
 
@@ -647,16 +771,24 @@ public actor EPGScheduler: EPGScheduling {
             to: Int.max
         )
         let priorVideo = try await store.fetchVideo(id: videoId)
+        let previousDismissed = priorVideo?.isDismissed ?? false
+        let previousDisplaced = [themeId: recentlyDisplacedCreatorsByTheme[themeId] ?? []]
         let expiresAt = now + ConfigConstants.curationActionUndoWindowSec
 
         try await store.setVideoDismissed(videoId: videoId, isDismissed: true)
 
-        try await repairThemeForSkippedVideo(
-            theme: theme,
-            existingSlots: snapshot,
-            videoId: videoId,
-            now: now
-        )
+        do {
+            try await repairThemeForSkippedVideo(
+                theme: theme,
+                existingSlots: snapshot,
+                videoId: videoId,
+                now: now
+            )
+        } catch {
+            restoreDisplacedCreators(previousDisplaced)
+            try? await store.setVideoDismissed(videoId: videoId, isDismissed: previousDismissed)
+            throw error
+        }
 
         let label = priorVideo.map { "Dismissed \"\($0.title)\"" } ?? "Dismissed video"
         let action = CurationUndoAction(
@@ -673,8 +805,10 @@ public actor EPGScheduler: EPGScheduling {
             UndoRecord(
                 expiresAt: expiresAt,
                 didMutateSlots: true,
+                mutatedThemeIds: [themeId],
                 didDismissVideo: true,
-                previousDismissedState: priorVideo?.isDismissed ?? false
+                previousDismissedState: previousDismissed,
+                previousDisplacedCreatorsByTheme: previousDisplaced
             ),
             for: action.id,
             now: now
@@ -688,8 +822,7 @@ public actor EPGScheduler: EPGScheduling {
         currentVideoId: String?,
         now: Int
     ) async throws -> CurationUndoAction {
-        try Task.checkCancellation()
-        await acquireMutationGate()
+        try await acquireMutationGate()
         defer { releaseMutationGate() }
         try Task.checkCancellation()
 
@@ -705,69 +838,76 @@ public actor EPGScheduler: EPGScheduling {
         let channel = try await store.fetchChannel(id: channelId)
         let previouslyExcluded = try await store.fetchExcludedChannelIds(forTheme: themeId)
         let didAddExclusion = !previouslyExcluded.contains(channelId)
+        let previousDisplaced = [themeId: recentlyDisplacedCreatorsByTheme[themeId] ?? []]
 
         try await store.excludeChannel(channelId, fromTheme: themeId, excludedAt: now)
 
-        var shared = try await loadSharedSnapshot(now: now)
-        var videoIdsToLoad = snapshot.map(\.videoId)
-        if let currentVideoId {
-            videoIdsToLoad.append(currentVideoId)
-        }
-        try await ensureVideosLoaded(videoIdsToLoad, into: &shared)
-        let affectedCurrentVideoId = resolveAffectedCurrentVideoId(
-            currentVideoId,
-            channelId: channelId,
-            videosById: shared.videosById
-        )
-
-        let orderedSnapshot = snapshot.sorted { $0.startTime < $1.startTime }
-        let firstAffected = orderedSnapshot.first { slot in
-            guard slot.endTime > now else { return false }
-            if shared.videosById[slot.videoId]?.channelId == channelId {
-                return true
-            }
-            if let affectedCurrentVideoId, slot.videoId == affectedCurrentVideoId {
-                return true
-            }
-            return false
-        }
-
+        let affectedCurrentVideoId: String?
         let didMutateSlots: Bool
-        if let firstAffected {
-            let deleteFrom = firstAffected.startTime
-            let preserved = orderedSnapshot.filter { $0.startTime < deleteFrom }
-            let packStart = deleteFrom > now
-                ? max(now, max(deleteFrom, preserved.last?.endTime ?? deleteFrom))
-                : now
-            let target = ThemeRepairTarget(
-                theme: theme,
-                deleteFrom: deleteFrom,
-                packStart: packStart,
-                preservedSlots: preserved,
-                startingSlotIndex: packStart > now ? preserved.filter { $0.endTime > now }.count : 0
+        do {
+            var shared = try await loadSharedSnapshot(now: now)
+            var videoIdsToLoad = snapshot.map(\.videoId)
+            if let currentVideoId {
+                videoIdsToLoad.append(currentVideoId)
+            }
+            try await ensureVideosLoaded(videoIdsToLoad, into: &shared)
+            affectedCurrentVideoId = resolveAffectedCurrentVideoId(
+                currentVideoId,
+                channelId: channelId,
+                videosById: shared.videosById
             )
-            let extraExcluded: Set<String> = affectedCurrentVideoId.map { [$0] } ?? []
-            try await executeRepairTargets(
-                [target],
-                shared: shared,
-                extraExcludedVideoIds: extraExcluded,
-                extraExcludedChannelIds: [channelId],
-                now: now
-            )
-            didMutateSlots = true
-        } else if let affectedCurrentVideoId {
-            // If no matching slot was found in the snapshot (e.g., empty/stale schedule),
-            // repair immediately from `now` when the active video belongs to this channel.
-            try await repairThemeImmediatelyFromNow(
-                theme: theme,
-                existingSlots: orderedSnapshot,
-                extraExcludedVideoIds: [affectedCurrentVideoId],
-                extraExcludedChannelIds: [channelId],
-                now: now
-            )
-            didMutateSlots = true
-        } else {
-            didMutateSlots = false
+
+            let orderedSnapshot = snapshot.sorted { $0.startTime < $1.startTime }
+            let firstAffected = orderedSnapshot.first { slot in
+                guard slot.endTime > now else { return false }
+                if shared.videosById[slot.videoId]?.channelId == channelId {
+                    return true
+                }
+                if let affectedCurrentVideoId, slot.videoId == affectedCurrentVideoId {
+                    return true
+                }
+                return false
+            }
+
+            if let firstAffected {
+                let deleteFrom = firstAffected.startTime
+                let preserved = orderedSnapshot.filter { $0.startTime < deleteFrom }
+                let maxPreservedEnd = preserved.map(\.endTime).max() ?? deleteFrom
+                let packStart = max(now, max(deleteFrom, maxPreservedEnd))
+                let target = ThemeRepairTarget(
+                    theme: theme,
+                    deleteFrom: deleteFrom,
+                    packStart: packStart,
+                    preservedSlots: preserved,
+                    startingSlotIndex: packStart > now ? preserved.filter { $0.endTime > now }.count : 0
+                )
+                let extraExcluded: Set<String> = affectedCurrentVideoId.map { [$0] } ?? []
+                try await executeRepairTargets(
+                    [target],
+                    shared: shared,
+                    extraExcludedVideoIds: extraExcluded,
+                    extraExcludedChannelIds: [channelId],
+                    now: now
+                )
+                didMutateSlots = true
+            } else if let affectedCurrentVideoId {
+                try await repairThemeImmediatelyFromNow(
+                    theme: theme,
+                    existingSlots: orderedSnapshot,
+                    extraExcludedVideoIds: [affectedCurrentVideoId],
+                    extraExcludedChannelIds: [channelId],
+                    now: now
+                )
+                didMutateSlots = true
+            } else {
+                didMutateSlots = false
+            }
+        } catch {
+            restoreDisplacedCreators(previousDisplaced)
+            if didAddExclusion {
+                try? await store.removeExcludedChannel(channelId, fromTheme: themeId)
+            }
+            throw error
         }
 
         let creatorName = channel?.title ?? channelId
@@ -786,7 +926,9 @@ public actor EPGScheduler: EPGScheduling {
             UndoRecord(
                 expiresAt: expiresAt,
                 didMutateSlots: didMutateSlots,
-                didAddThemeExclusion: didAddExclusion
+                mutatedThemeIds: didMutateSlots ? [themeId] : [],
+                didAddThemeExclusion: didAddExclusion,
+                previousDisplacedCreatorsByTheme: previousDisplaced
             ),
             for: action.id,
             now: now
@@ -800,8 +942,7 @@ public actor EPGScheduler: EPGScheduling {
         currentVideoId: String?,
         now: Int
     ) async throws -> CurationUndoAction {
-        try Task.checkCancellation()
-        await acquireMutationGate()
+        try await acquireMutationGate()
         defer { releaseMutationGate() }
         try Task.checkCancellation()
 
@@ -811,90 +952,117 @@ public actor EPGScheduler: EPGScheduling {
 
         try await store.setChannelBlocked(channelId: channelId, isBlocked: true)
 
-        var shared = try await loadSharedSnapshot(now: now)
-        if let currentVideoId {
-            try await ensureVideosLoaded([currentVideoId], into: &shared)
-        }
-        let affectedCurrentVideoId = resolveAffectedCurrentVideoId(
-            currentVideoId,
-            channelId: channelId,
-            videosById: shared.videosById
-        )
-
         var previousSlotsSnapshot: [EPGSlot] = []
-        var targets: [ThemeRepairTarget] = []
+        var mutatedThemeIds: [String] = []
+        let affectedCurrentVideoId: String?
+        let didMutateSlots: Bool
 
-        for theme in allThemes {
-            try Task.checkCancellation()
-
-            let existingSlots = try await store.fetchSlots(
-                forTheme: theme.themeId,
-                from: Int.min,
-                to: Int.max
-            ).sorted { $0.startTime < $1.startTime }
-
-            try await ensureVideosLoaded(existingSlots.map(\.videoId), into: &shared)
-
-            let firstAffected = existingSlots.first { slot in
-                guard slot.endTime > now else { return false }
-                if shared.videosById[slot.videoId]?.channelId == channelId {
-                    return true
-                }
-                if theme.themeId == activeThemeId,
-                   let affectedCurrentVideoId,
-                   slot.videoId == affectedCurrentVideoId {
-                    return true
-                }
-                return false
+        do {
+            var shared = try await loadSharedSnapshot(now: now)
+            if let currentVideoId {
+                try await ensureVideosLoaded([currentVideoId], into: &shared)
             }
-
-            let mustRepairActiveFromNow = theme.themeId == activeThemeId && affectedCurrentVideoId != nil
-
-            if mustRepairActiveFromNow {
-                let replaced = existingSlots.filter { $0.endTime > now }
-                let earliestStart = [firstAffected?.startTime, replaced.map { $0.startTime }.min()]
-                    .compactMap { $0 }
-                    .min() ?? now
-                let preserved = existingSlots.filter { $0.startTime < earliestStart }
-                previousSlotsSnapshot.append(contentsOf: existingSlots)
-                targets.append(
-                    ThemeRepairTarget(
-                        theme: theme,
-                        deleteFrom: earliestStart,
-                        packStart: now,
-                        preservedSlots: preserved,
-                        startingSlotIndex: 0
-                    )
-                )
-            } else if let firstAffected {
-                previousSlotsSnapshot.append(contentsOf: existingSlots)
-                let deleteFrom = firstAffected.startTime
-                let preserved = existingSlots.filter { $0.startTime < deleteFrom }
-                let packStart = deleteFrom > now
-                    ? max(now, max(deleteFrom, preserved.last?.endTime ?? deleteFrom))
-                    : now
-                targets.append(
-                    ThemeRepairTarget(
-                        theme: theme,
-                        deleteFrom: deleteFrom,
-                        packStart: packStart,
-                        preservedSlots: preserved,
-                        startingSlotIndex: packStart > now ? preserved.filter { $0.endTime > now }.count : 0
-                    )
-                )
-            }
-        }
-
-        let didMutateSlots = !targets.isEmpty
-        if didMutateSlots {
-            let extraExcluded: Set<String> = affectedCurrentVideoId.map { [$0] } ?? []
-            try await executeRepairTargets(
-                targets,
-                shared: shared,
-                extraExcludedVideoIds: extraExcluded,
-                extraExcludedChannelIds: [channelId],
-                now: now
+            affectedCurrentVideoId = resolveAffectedCurrentVideoId(
+                currentVideoId,
+                channelId: channelId,
+                videosById: shared.videosById
             )
+
+            var targets: [ThemeRepairTarget] = []
+
+            for theme in allThemes {
+                try Task.checkCancellation()
+
+                let existingSlots = try await store.fetchSlots(
+                    forTheme: theme.themeId,
+                    from: Int.min,
+                    to: Int.max
+                ).sorted { $0.startTime < $1.startTime }
+
+                try await ensureVideosLoaded(existingSlots.map(\.videoId), into: &shared)
+
+                let firstAffected = existingSlots.first { slot in
+                    guard slot.endTime > now else { return false }
+                    if shared.videosById[slot.videoId]?.channelId == channelId {
+                        return true
+                    }
+                    if theme.themeId == activeThemeId,
+                       let affectedCurrentVideoId,
+                       slot.videoId == affectedCurrentVideoId {
+                        return true
+                    }
+                    return false
+                }
+
+                let mustRepairActiveFromNow = theme.themeId == activeThemeId && affectedCurrentVideoId != nil
+
+                if mustRepairActiveFromNow {
+                    let replaced = existingSlots.filter { $0.endTime > now }
+                    let earliestStart = [firstAffected?.startTime, replaced.map { $0.startTime }.min()]
+                        .compactMap { $0 }
+                        .min() ?? now
+                    let preserved = existingSlots.filter { $0.startTime < earliestStart }
+                    let displacedPrecedingChannelIds: [String] = {
+                        guard let affectedStart = firstAffected?.startTime else { return [] }
+                        return replaced
+                            .filter { $0.startTime < affectedStart }
+                            .sorted { $0.startTime < $1.startTime }
+                            .compactMap { shared.videosById[$0.videoId]?.channelId }
+                    }()
+                    previousSlotsSnapshot.append(contentsOf: existingSlots)
+                    mutatedThemeIds.append(theme.themeId)
+                    targets.append(
+                        ThemeRepairTarget(
+                            theme: theme,
+                            deleteFrom: earliestStart,
+                            packStart: now,
+                            preservedSlots: preserved,
+                            startingSlotIndex: 0,
+                            extraRecentChannelIds: displacedPrecedingChannelIds
+                        )
+                    )
+                } else if let firstAffected {
+                    previousSlotsSnapshot.append(contentsOf: existingSlots)
+                    mutatedThemeIds.append(theme.themeId)
+                    let deleteFrom = firstAffected.startTime
+                    let preserved = existingSlots.filter { $0.startTime < deleteFrom }
+                    let maxPreservedEnd = preserved.map(\.endTime).max() ?? deleteFrom
+                    let packStart = max(now, max(deleteFrom, maxPreservedEnd))
+                    targets.append(
+                        ThemeRepairTarget(
+                            theme: theme,
+                            deleteFrom: deleteFrom,
+                            packStart: packStart,
+                            preservedSlots: preserved,
+                            startingSlotIndex: packStart > now ? preserved.filter { $0.endTime > now }.count : 0
+                        )
+                    )
+                }
+            }
+
+            didMutateSlots = !targets.isEmpty
+            if didMutateSlots {
+                let extraExcluded: Set<String> = affectedCurrentVideoId.map { [$0] } ?? []
+                try await executeRepairTargets(
+                    targets,
+                    shared: shared,
+                    extraExcludedVideoIds: extraExcluded,
+                    extraExcludedChannelIds: [channelId],
+                    now: now
+                )
+            }
+        } catch {
+            if !wasPreviouslyBlocked {
+                try? await store.setChannelBlocked(channelId: channelId, isBlocked: false)
+            }
+            if !mutatedThemeIds.isEmpty {
+                let grouped = Dictionary(grouping: previousSlotsSnapshot, by: \.themeId)
+                for themeId in mutatedThemeIds {
+                    let priorSlots = (grouped[themeId] ?? []).sorted { $0.startTime < $1.startTime }
+                    try? await store.replaceAllSlots(forTheme: themeId, with: priorSlots)
+                }
+            }
+            throw error
         }
 
         let creatorName = channel?.title ?? channelId
@@ -913,6 +1081,7 @@ public actor EPGScheduler: EPGScheduling {
             UndoRecord(
                 expiresAt: expiresAt,
                 didMutateSlots: didMutateSlots,
+                mutatedThemeIds: mutatedThemeIds,
                 wasChannelPreviouslyBlocked: wasPreviouslyBlocked
             ),
             for: action.id,
@@ -922,8 +1091,7 @@ public actor EPGScheduler: EPGScheduling {
     }
 
     public func undoCurationAction(_ action: CurationUndoAction, now: Int) async throws {
-        try Task.checkCancellation()
-        await acquireMutationGate()
+        try await acquireMutationGate()
         defer { releaseMutationGate() }
         try Task.checkCancellation()
 
@@ -938,7 +1106,9 @@ public actor EPGScheduler: EPGScheduling {
             return
         }
 
-        let record = removeUndoRecord(for: action.id)
+        // Retain the UndoRecord until all store writes succeed so retries after a transient error
+        // or cancellation still have the exact metadata delta.
+        let record = undoRecords[action.id]
 
         switch action.kind {
         case .skipVideo:
@@ -1004,20 +1174,28 @@ public actor EPGScheduler: EPGScheduling {
         let shouldRestoreSlots = record?.didMutateSlots ?? !action.previousSlotsSnapshot.isEmpty
         if shouldRestoreSlots {
             let groupedByTheme = Dictionary(grouping: action.previousSlotsSnapshot, by: \.themeId)
-            if !groupedByTheme.isEmpty {
-                for themeId in groupedByTheme.keys.sorted() {
-                    let sortedSlots = (groupedByTheme[themeId] ?? []).sorted { lhs, rhs in
-                        lhs.startTime < rhs.startTime
-                    }
-                    try await store.replaceAllSlots(forTheme: themeId, with: sortedSlots)
+            let themeIdsToRestore: [String]
+            if let record, !record.mutatedThemeIds.isEmpty {
+                themeIdsToRestore = Array(Set(record.mutatedThemeIds).union(groupedByTheme.keys)).sorted()
+            } else if !groupedByTheme.isEmpty {
+                themeIdsToRestore = groupedByTheme.keys.sorted()
+            } else if let record, record.didMutateSlots, let themeId = action.themeId {
+                themeIdsToRestore = [themeId]
+            } else {
+                themeIdsToRestore = []
+            }
+            for themeId in themeIdsToRestore {
+                let sortedSlots = (groupedByTheme[themeId] ?? []).sorted { lhs, rhs in
+                    lhs.startTime < rhs.startTime
                 }
-            } else if let record, record.didMutateSlots,
-                      let themeId = action.themeId,
-                      action.kind != .blockChannelGlobally {
-                try await store.replaceAllSlots(forTheme: themeId, with: [])
+                try await store.replaceAllSlots(forTheme: themeId, with: sortedSlots)
             }
         }
 
+        if let record, !record.previousDisplacedCreatorsByTheme.isEmpty {
+            restoreDisplacedCreators(record.previousDisplacedCreatorsByTheme)
+        }
+        removeUndoRecord(for: action.id)
         markUndoActionApplied(action.id)
     }
 
@@ -1026,8 +1204,7 @@ public actor EPGScheduler: EPGScheduling {
         videoId: String,
         now: Int
     ) async throws -> EPGSlot? {
-        try Task.checkCancellation()
-        await acquireMutationGate()
+        try await acquireMutationGate()
         defer { releaseMutationGate() }
         try Task.checkCancellation()
 
@@ -1040,15 +1217,24 @@ public actor EPGScheduler: EPGScheduling {
             from: Int.min,
             to: Int.max
         )
+        let priorVideo = try await store.fetchVideo(id: videoId)
+        let previousUnavailable = priorVideo?.isUnavailable ?? false
+        let previousDisplaced = [themeId: recentlyDisplacedCreatorsByTheme[themeId] ?? []]
 
         try await store.setVideoUnavailable(videoId: videoId, isUnavailable: true)
 
-        try await repairThemeImmediatelyFromNow(
-            theme: theme,
-            existingSlots: existingSlots,
-            extraExcludedVideoIds: [videoId],
-            now: now
-        )
+        do {
+            try await repairThemeImmediatelyFromNow(
+                theme: theme,
+                existingSlots: existingSlots,
+                extraExcludedVideoIds: [videoId],
+                now: now
+            )
+        } catch {
+            restoreDisplacedCreators(previousDisplaced)
+            try? await store.setVideoUnavailable(videoId: videoId, isUnavailable: previousUnavailable)
+            throw error
+        }
 
         let airingCandidates = try await store.fetchSlots(
             forTheme: themeId,
@@ -1105,7 +1291,8 @@ public actor EPGScheduler: EPGScheduling {
         let preserved = existingSlots
             .filter { $0.startTime < slotStartTime }
             .sorted { $0.startTime < $1.startTime }
-        let packStart = max(now, max(slotStartTime, preserved.last?.endTime ?? slotStartTime))
+        let maxPreservedEnd = preserved.map(\.endTime).max() ?? slotStartTime
+        let packStart = max(now, max(slotStartTime, maxPreservedEnd))
         let startingSlotIndex = preserved.filter { $0.endTime > now }.count
         var shared = try await loadSharedSnapshot(now: now)
         try await ensureVideosLoaded(existingSlots.map(\.videoId), into: &shared)
@@ -1147,9 +1334,8 @@ public actor EPGScheduler: EPGScheduling {
         try await ensureVideosLoaded(ordered.map(\.videoId), into: &shared)
         try await ensureVideosLoaded(extraExcludedVideoIds, into: &shared)
 
-        // Seed the replaced airing slot's channelId (falling back to a single explicitly skipped
-        // video when no slot covered `now`) so the immediate replacement avoids repeating BOTH
-        // the preceding slot AND the just-skipped/replaced creator.
+        // Record the replaced airing slot's channelId in the per-theme ring buffer so consecutive
+        // skips, dismissals, or unplayable replacements never ping-pong between two creators.
         let replacedAiringChannelId: String? = {
             if let airingSlot = replaced.first(where: { $0.isAiring(at: now) }),
                let channelId = shared.videosById[airingSlot.videoId]?.channelId {
@@ -1162,6 +1348,10 @@ public actor EPGScheduler: EPGScheduling {
             }
             return nil
         }()
+        if let replacedAiringChannelId {
+            recordDisplacedCreator(replacedAiringChannelId, themeId: theme.themeId, now: now)
+        }
+        let displacedRecent = recentDisplacedCreatorIds(forTheme: theme.themeId, now: now)
 
         let target = ThemeRepairTarget(
             theme: theme,
@@ -1169,7 +1359,7 @@ public actor EPGScheduler: EPGScheduling {
             packStart: now,
             preservedSlots: preserved,
             startingSlotIndex: 0,
-            extraRecentChannelIds: replacedAiringChannelId.map { [$0] } ?? []
+            extraRecentChannelIds: displacedRecent
         )
 
         try await executeRepairTargets(
@@ -1214,27 +1404,26 @@ public actor EPGScheduler: EPGScheduling {
         }
 
         let horizonEnd = now + ConfigConstants.epgFutureHorizonSec
+        var plannedWrites: [(themeId: String, deleteFrom: Int, slots: [EPGSlot])] = []
+        plannedWrites.reserveCapacity(targets.count)
 
+        // Compute all theme schedules before mutating SQLite so mid-computation cancellation
+        // never leaves partially rewritten themes persisted on disk.
         for target in targets {
             try Task.checkCancellation()
 
-            // Inactive themes only clear their affected future slots without packing 24h schedules.
             guard target.theme.isActive else {
-                try await store.replaceSlots(
-                    forTheme: target.theme.themeId,
-                    fromStartTime: target.deleteFrom,
-                    with: []
-                )
+                plannedWrites.append((themeId: target.theme.themeId, deleteFrom: target.deleteFrom, slots: []))
                 continue
             }
 
-            var recentChannelIds = trailingChannelIds(
-                from: target.preservedSlots,
-                videosById: shared.videosById
+            let recentChannelEntries = recentChannelEntriesForPacking(
+                preservedSlots: target.preservedSlots,
+                extraRecentChannelIds: target.extraRecentChannelIds,
+                shared: shared,
+                packStart: target.packStart,
+                now: now
             )
-            if !target.extraRecentChannelIds.isEmpty {
-                recentChannelIds.append(contentsOf: target.extraRecentChannelIds)
-            }
 
             let newSlots = try await packSlots(
                 for: target.theme,
@@ -1242,22 +1431,26 @@ public actor EPGScheduler: EPGScheduling {
                 scheduledVideoIds: dedupVideoIds,
                 extraExcludedVideoIds: extraExcludedVideoIds,
                 extraExcludedChannelIds: extraExcludedChannelIds,
-                recentChannelIds: recentChannelIds,
+                recentChannelEntries: recentChannelEntries,
                 packStart: target.packStart,
                 horizonEnd: horizonEnd,
                 now: now,
                 startingSlotIndex: target.startingSlotIndex
             )
 
-            try await store.replaceSlots(
-                forTheme: target.theme.themeId,
-                fromStartTime: target.deleteFrom,
-                with: newSlots
-            )
-
+            plannedWrites.append((themeId: target.theme.themeId, deleteFrom: target.deleteFrom, slots: newSlots))
             for slot in newSlots {
                 dedupVideoIds.insert(slot.videoId)
             }
+        }
+
+        for write in plannedWrites {
+            try Task.checkCancellation()
+            try await store.replaceSlots(
+                forTheme: write.themeId,
+                fromStartTime: write.deleteFrom,
+                with: write.slots
+            )
         }
     }
 
@@ -1275,12 +1468,39 @@ public actor EPGScheduler: EPGScheduling {
             activeSnoozed.insert(videoId)
         }
 
+        var videosById = Dictionary(uniqueKeysWithValues: candidateVideos.map { ($0.videoId, $0) })
+        let recentWatchCutoff = now - ConfigConstants.epgPastHorizonSec
+        var recentLocalWatchEvents: [(watchedAt: Int, videoId: String)] = []
+        var missingRecentWatchedIds: [String] = []
+        for entry in allWatchHistory {
+            guard (entry.source == .local || entry.source == .tvos),
+                  entry.watchedAt >= recentWatchCutoff,
+                  entry.watchedAt <= now + 60 else {
+                continue
+            }
+            recentLocalWatchEvents.append((watchedAt: entry.watchedAt, videoId: entry.videoId))
+            if videosById[entry.videoId] == nil {
+                missingRecentWatchedIds.append(entry.videoId)
+            }
+        }
+        recentLocalWatchEvents.sort { lhs, rhs in
+            if lhs.watchedAt != rhs.watchedAt { return lhs.watchedAt < rhs.watchedAt }
+            return lhs.videoId < rhs.videoId
+        }
+        if !missingRecentWatchedIds.isEmpty {
+            let fetchedWatched = try await store.fetchVideos(ids: missingRecentWatchedIds)
+            for video in fetchedWatched {
+                videosById[video.videoId] = video
+            }
+        }
+
         return SharedScheduleSnapshot(
             settings: settings,
             candidateVideos: candidateVideos,
-            videosById: Dictionary(uniqueKeysWithValues: candidateVideos.map { ($0.videoId, $0) }),
+            videosById: videosById,
             channelsById: Dictionary(uniqueKeysWithValues: allChannels.map { ($0.channelId, $0) }),
             watchHistoryByVideoId: Dictionary(uniqueKeysWithValues: allWatchHistory.map { ($0.videoId, $0) }),
+            recentLocalWatchEvents: recentLocalWatchEvents,
             activeSnoozedVideoIds: activeSnoozed
         )
     }
@@ -1316,6 +1536,41 @@ public actor EPGScheduler: EPGScheduling {
     private func pruneExpiredSessionSkips(now: Int) {
         if !sessionSkippedUntilByVideoId.isEmpty {
             sessionSkippedUntilByVideoId = sessionSkippedUntilByVideoId.filter { $0.value > now }
+        }
+    }
+
+    private func recordDisplacedCreator(_ channelId: String, themeId: String, now: Int) {
+        let cutoff = now - ConfigConstants.epgPastHorizonSec
+        var entries = (recentlyDisplacedCreatorsByTheme[themeId] ?? []).filter { $0.displacedAt >= cutoff }
+        if entries.last?.channelId != channelId {
+            entries.append(DisplacedCreatorEntry(channelId: channelId, displacedAt: now))
+        } else if !entries.isEmpty {
+            entries[entries.count - 1] = DisplacedCreatorEntry(channelId: channelId, displacedAt: now)
+        }
+        if entries.count > Self.maxDisplacedCreatorsPerTheme {
+            entries.removeFirst(entries.count - Self.maxDisplacedCreatorsPerTheme)
+        }
+        recentlyDisplacedCreatorsByTheme[themeId] = entries
+    }
+
+    private func recentDisplacedCreatorIds(forTheme themeId: String, now: Int) -> [String] {
+        let cutoff = now - ConfigConstants.epgPastHorizonSec
+        let pruned = (recentlyDisplacedCreatorsByTheme[themeId] ?? []).filter { $0.displacedAt >= cutoff }
+        if pruned.isEmpty {
+            recentlyDisplacedCreatorsByTheme.removeValue(forKey: themeId)
+            return []
+        }
+        recentlyDisplacedCreatorsByTheme[themeId] = pruned
+        return pruned.map(\.channelId)
+    }
+
+    private func restoreDisplacedCreators(_ snapshot: [String: [DisplacedCreatorEntry]]) {
+        for (themeId, entries) in snapshot {
+            if entries.isEmpty {
+                recentlyDisplacedCreatorsByTheme.removeValue(forKey: themeId)
+            } else {
+                recentlyDisplacedCreatorsByTheme[themeId] = entries
+            }
         }
     }
 
@@ -1412,26 +1667,52 @@ public actor EPGScheduler: EPGScheduling {
         return false
     }
 
-    private func trailingChannelIds(
-        from slots: [EPGSlot],
-        videosById: [String: Video]
-    ) -> [String] {
-        guard !slots.isEmpty else { return [] }
-        let limit = max(1, ConfigConstants.creatorCooldownSlots)
-        let ordered = slots.sorted { $0.startTime < $1.startTime }
-        var distinctTrailingReversed: [String] = []
-        distinctTrailingReversed.reserveCapacity(limit)
+    /// Builds chronological trailing channel entries immediately preceding `packStart`, merging:
+    /// 1. Preceding preserved EPG slots on this theme within `epgPastHorizonSec` (kept positionally so
+    ///    exhausted creators remain true slot-distance spacers),
+    /// 2. Pre-sorted recent local watch history (`source == .local || .tvos`) within `epgPastHorizonSec`
+    ///    when packing near live `now` (`packStart <= now + 60`), and
+    /// 3. Explicit `extraRecentChannelIds` (e.g., recently skipped/dismissed/replaced airing creators).
+    private func recentChannelEntriesForPacking(
+        preservedSlots: [EPGSlot],
+        extraRecentChannelIds: [String],
+        shared: SharedScheduleSnapshot,
+        packStart: Int,
+        now: Int
+    ) -> [RecentChannelEntry] {
+        var entries: [(timestamp: Int, order: Int, channelId: String, isPositional: Bool)] = []
+        var nextOrder = 0
 
-        for slot in ordered.reversed() {
-            guard let channelId = videosById[slot.videoId]?.channelId else { continue }
-            if !distinctTrailingReversed.contains(channelId) {
-                distinctTrailingReversed.append(channelId)
-                if distinctTrailingReversed.count == limit {
-                    break
-                }
+        let cooldownCutoff = now - ConfigConstants.epgPastHorizonSec
+        let orderedPreserved = preservedSlots
+            .filter { $0.endTime > cooldownCutoff }
+            .sorted { $0.startTime < $1.startTime }
+        for slot in orderedPreserved {
+            guard let channelId = shared.videosById[slot.videoId]?.channelId else { continue }
+            entries.append((timestamp: slot.endTime, order: nextOrder, channelId: channelId, isPositional: true))
+            nextOrder += 1
+        }
+
+        if packStart <= now + 60 {
+            for event in shared.recentLocalWatchEvents {
+                guard let channelId = shared.videosById[event.videoId]?.channelId else { continue }
+                entries.append((timestamp: event.watchedAt, order: nextOrder, channelId: channelId, isPositional: false))
+                nextOrder += 1
             }
         }
-        return Array(distinctTrailingReversed.reversed())
+
+        let extraTimestamp = max(now, packStart) + 1
+        for channelId in extraRecentChannelIds {
+            entries.append((timestamp: extraTimestamp, order: nextOrder, channelId: channelId, isPositional: false))
+            nextOrder += 1
+        }
+
+        entries.sort { lhs, rhs in
+            if lhs.timestamp != rhs.timestamp { return lhs.timestamp < rhs.timestamp }
+            return lhs.order < rhs.order
+        }
+
+        return entries.map { RecentChannelEntry(channelId: $0.channelId, isPositionalTimelineSlot: $0.isPositional) }
     }
 
     private func packSlots(
@@ -1440,7 +1721,7 @@ public actor EPGScheduler: EPGScheduling {
         scheduledVideoIds: Set<String>,
         extraExcludedVideoIds: Set<String>,
         extraExcludedChannelIds: Set<String> = [],
-        recentChannelIds initialRecentChannelIds: [String],
+        recentChannelEntries: [RecentChannelEntry],
         packStart: Int,
         horizonEnd: Int,
         now: Int,
@@ -1531,11 +1812,54 @@ public actor EPGScheduler: EPGScheduling {
         var discConsumed = Array(repeating: false, count: discPool.count)
         var remainingSubCount = subPool.count
         var remainingDiscCount = discPool.count
+        var remainingSubByChannel: [String: Int] = [:]
+        remainingSubByChannel.reserveCapacity(subPool.count)
+        for entry in subPool {
+            remainingSubByChannel[entry.video.channelId, default: 0] += 1
+        }
+        var remainingDiscByChannel: [String: Int] = [:]
+        remainingDiscByChannel.reserveCapacity(discPool.count)
+        for entry in discPool {
+            remainingDiscByChannel[entry.video.channelId, default: 0] += 1
+        }
         var firstUnconsumedSub = 0
         var firstUnconsumedDisc = 0
 
+        // Batch-fetch SponsorBlock segments for top candidates once per theme from local SQLite
+        // instead of issuing N+1 per-slot queries or network I/O under the mutation gate.
+        var cachedSegmentsByVideo: [String: [SponsorSegment]] = [:]
+        var fetchedSegmentVideoIds: Set<String> = []
+        if shared.settings.sponsorBlockEnabled {
+            let batchLimit = 128
+            var initialIds: [String] = []
+            initialIds.reserveCapacity(min(subPool.count, batchLimit) + min(discPool.count, batchLimit))
+            for entry in subPool.prefix(batchLimit) {
+                initialIds.append(entry.video.videoId)
+            }
+            for entry in discPool.prefix(batchLimit) {
+                initialIds.append(entry.video.videoId)
+            }
+            if !initialIds.isEmpty {
+                cachedSegmentsByVideo = try await store.fetchSegments(forVideos: initialIds)
+                fetchedSegmentVideoIds = Set(initialIds)
+            }
+        }
+
         let utcDateString = DeterministicPRNG.utcDateString(from: now)
-        var recentChannelIds = initialRecentChannelIds
+        // Preserve positional timeline slots from `preservedSlots` even if a creator is exhausted
+        // (so real intervening slot distance is never collapsed), while filtering displaced/evicted
+        // extras to eligible creators so blocked/exhausted extras cannot steal cooldown slots.
+        let eligibleChannelIds = Set(eligiblePool.map(\.channelId))
+        var recentChannelIds: [String] = []
+        recentChannelIds.reserveCapacity(recentChannelEntries.count)
+        for entry in recentChannelEntries {
+            if entry.isPositionalTimelineSlot {
+                recentChannelIds.append(entry.channelId)
+            } else if eligibleChannelIds.contains(entry.channelId),
+                      recentChannelIds.last != entry.channelId {
+                recentChannelIds.append(entry.channelId)
+            }
+        }
         var cursorTime = packStart
         var slotIndex = startingSlotIndex
         var packedSlots: [EPGSlot] = []
@@ -1567,10 +1891,14 @@ public actor EPGScheduler: EPGScheduling {
                     primaryPool: subPool,
                     primaryConsumed: subConsumed,
                     primaryStartIndex: firstUnconsumedSub,
+                    primaryRemainingTotal: remainingSubCount,
+                    primaryRemainingByChannel: remainingSubByChannel,
                     primaryIsSub: true,
                     fallbackPool: discPool,
                     fallbackConsumed: discConsumed,
                     fallbackStartIndex: firstUnconsumedDisc,
+                    fallbackRemainingTotal: remainingDiscCount,
+                    fallbackRemainingByChannel: remainingDiscByChannel,
                     recentChannelIds: recentChannelIds,
                     dynamicCreatorVariety: shared.settings.dynamicCreatorVariety,
                     jitterPrefix: jitterPrefix
@@ -1580,10 +1908,14 @@ public actor EPGScheduler: EPGScheduling {
                     primaryPool: discPool,
                     primaryConsumed: discConsumed,
                     primaryStartIndex: firstUnconsumedDisc,
+                    primaryRemainingTotal: remainingDiscCount,
+                    primaryRemainingByChannel: remainingDiscByChannel,
                     primaryIsSub: false,
                     fallbackPool: subPool,
                     fallbackConsumed: subConsumed,
                     fallbackStartIndex: firstUnconsumedSub,
+                    fallbackRemainingTotal: remainingSubCount,
+                    fallbackRemainingByChannel: remainingSubByChannel,
                     recentChannelIds: recentChannelIds,
                     dynamicCreatorVariety: shared.settings.dynamicCreatorVariety,
                     jitterPrefix: jitterPrefix
@@ -1598,21 +1930,35 @@ public actor EPGScheduler: EPGScheduling {
             if chosen.isSub {
                 subConsumed[chosen.index] = true
                 remainingSubCount -= 1
+                let chId = chosen.video.channelId
+                if let count = remainingSubByChannel[chId], count > 1 {
+                    remainingSubByChannel[chId] = count - 1
+                } else {
+                    remainingSubByChannel.removeValue(forKey: chId)
+                }
                 while firstUnconsumedSub < subPool.count && subConsumed[firstUnconsumedSub] {
                     firstUnconsumedSub += 1
                 }
             } else {
                 discConsumed[chosen.index] = true
                 remainingDiscCount -= 1
+                let chId = chosen.video.channelId
+                if let count = remainingDiscByChannel[chId], count > 1 {
+                    remainingDiscByChannel[chId] = count - 1
+                } else {
+                    remainingDiscByChannel.removeValue(forKey: chId)
+                }
                 while firstUnconsumedDisc < discPool.count && discConsumed[firstUnconsumedDisc] {
                     firstUnconsumedDisc += 1
                 }
             }
 
-            // Step 4b: SponsorBlock-adjusted effective slot duration.
+            // Step 4b: SponsorBlock-adjusted effective slot duration (strictly local cache inside gate).
             let effectiveDuration = try await resolveEffectiveDuration(
                 for: chosen.video,
-                settings: shared.settings
+                settings: shared.settings,
+                cachedSegmentsByVideo: &cachedSegmentsByVideo,
+                fetchedSegmentVideoIds: &fetchedSegmentVideoIds
             )
             let safeDuration = max(1, effectiveDuration)
             let slotEnd = cursorTime + safeDuration
@@ -1639,24 +1985,51 @@ public actor EPGScheduler: EPGScheduling {
         primaryPool: [PreSortedCandidate],
         primaryConsumed: [Bool],
         primaryStartIndex: Int,
+        primaryRemainingTotal: Int,
+        primaryRemainingByChannel: [String: Int],
         primaryIsSub: Bool,
         fallbackPool: [PreSortedCandidate],
         fallbackConsumed: [Bool],
         fallbackStartIndex: Int,
+        fallbackRemainingTotal: Int,
+        fallbackRemainingByChannel: [String: Int],
         recentChannelIds: [String],
         dynamicCreatorVariety: Bool,
         jitterPrefix: UInt64
     ) -> (isSub: Bool, index: Int, video: Video, score: Double)? {
         let amplitude = DeterministicPRNG.defaultJitterAmplitude
 
+        func hasEligibleCandidate(
+            remainingTotal: Int,
+            remainingByChannel: [String: Int],
+            excludedUniqueChannels: [String]
+        ) -> Bool {
+            guard remainingTotal > 0 else { return false }
+            if excludedUniqueChannels.isEmpty { return true }
+            var excludedCount = 0
+            for ch in excludedUniqueChannels {
+                excludedCount += remainingByChannel[ch] ?? 0
+            }
+            return excludedCount < remainingTotal
+        }
+
         func scanBest(
             in pool: [PreSortedCandidate],
             consumed: [Bool],
             startIndex: Int,
+            remainingTotal: Int,
+            remainingByChannel: [String: Int],
             isSub: Bool,
-            isExcluded: (String) -> Bool
+            excludedUniqueChannels: [String]
         ) -> (isSub: Bool, index: Int, video: Video, score: Double)? {
-            guard startIndex < pool.count else { return nil }
+            guard startIndex < pool.count,
+                  hasEligibleCandidate(
+                    remainingTotal: remainingTotal,
+                    remainingByChannel: remainingByChannel,
+                    excludedUniqueChannels: excludedUniqueChannels
+                  ) else {
+                return nil
+            }
             var bestIndex = -1
             var bestScore = -Double.infinity
             var bestPublishedAt = Int.min
@@ -1670,7 +2043,7 @@ public actor EPGScheduler: EPGScheduling {
                 if bestIndex >= 0 && candidate.baseScore + amplitude < bestScore {
                     break
                 }
-                if isExcluded(candidate.video.channelId) {
+                if !excludedUniqueChannels.isEmpty && excludedUniqueChannels.contains(candidate.video.channelId) {
                     continue
                 }
 
@@ -1704,18 +2077,15 @@ public actor EPGScheduler: EPGScheduling {
         }
 
         if dynamicCreatorVariety && !recentChannelIds.isEmpty {
-            // Tier 1: Exclude last `ConfigConstants.creatorCooldownSlots` (2) trailing distinct channels
-            // (primaryPool, then fallbackPool).
+            // Tier 1: Exclude creators present in the trailing `ConfigConstants.creatorCooldownSlots` (2)
+            // positional slots (primaryPool, then fallbackPool).
             let cooldownLimit = ConfigConstants.creatorCooldownSlots
             if cooldownLimit > 0 {
                 var tier1Excluded: [String] = []
                 tier1Excluded.reserveCapacity(cooldownLimit)
-                for channelId in recentChannelIds.reversed() {
+                for channelId in recentChannelIds.suffix(cooldownLimit) {
                     if !tier1Excluded.contains(channelId) {
                         tier1Excluded.append(channelId)
-                        if tier1Excluded.count == cooldownLimit {
-                            break
-                        }
                     }
                 }
 
@@ -1724,8 +2094,10 @@ public actor EPGScheduler: EPGScheduling {
                         in: primaryPool,
                         consumed: primaryConsumed,
                         startIndex: primaryStartIndex,
+                        remainingTotal: primaryRemainingTotal,
+                        remainingByChannel: primaryRemainingByChannel,
                         isSub: primaryIsSub,
-                        isExcluded: { tier1Excluded.contains($0) }
+                        excludedUniqueChannels: tier1Excluded
                     ) {
                         return hit
                     }
@@ -1733,8 +2105,10 @@ public actor EPGScheduler: EPGScheduling {
                         in: fallbackPool,
                         consumed: fallbackConsumed,
                         startIndex: fallbackStartIndex,
+                        remainingTotal: fallbackRemainingTotal,
+                        remainingByChannel: fallbackRemainingByChannel,
                         isSub: !primaryIsSub,
-                        isExcluded: { tier1Excluded.contains($0) }
+                        excludedUniqueChannels: tier1Excluded
                     ) {
                         return hit
                     }
@@ -1743,12 +2117,15 @@ public actor EPGScheduler: EPGScheduling {
                 // Tier 2: Strict 1-slot non-adjacency guard — exclude immediately preceding channel
                 // `recentChannelIds.last` (primaryPool, then fallbackPool).
                 if tier1Excluded.count > 1, let lastChannel = recentChannelIds.last {
+                    let tier2Excluded = [lastChannel]
                     if let hit = scanBest(
                         in: primaryPool,
                         consumed: primaryConsumed,
                         startIndex: primaryStartIndex,
+                        remainingTotal: primaryRemainingTotal,
+                        remainingByChannel: primaryRemainingByChannel,
                         isSub: primaryIsSub,
-                        isExcluded: { $0 == lastChannel }
+                        excludedUniqueChannels: tier2Excluded
                     ) {
                         return hit
                     }
@@ -1756,19 +2133,24 @@ public actor EPGScheduler: EPGScheduling {
                         in: fallbackPool,
                         consumed: fallbackConsumed,
                         startIndex: fallbackStartIndex,
+                        remainingTotal: fallbackRemainingTotal,
+                        remainingByChannel: fallbackRemainingByChannel,
                         isSub: !primaryIsSub,
-                        isExcluded: { $0 == lastChannel }
+                        excludedUniqueChannels: tier2Excluded
                     ) {
                         return hit
                     }
                 }
             } else if let lastChannel = recentChannelIds.last {
+                let tier2Excluded = [lastChannel]
                 if let hit = scanBest(
                     in: primaryPool,
                     consumed: primaryConsumed,
                     startIndex: primaryStartIndex,
+                    remainingTotal: primaryRemainingTotal,
+                    remainingByChannel: primaryRemainingByChannel,
                     isSub: primaryIsSub,
-                    isExcluded: { $0 == lastChannel }
+                    excludedUniqueChannels: tier2Excluded
                 ) {
                     return hit
                 }
@@ -1776,8 +2158,10 @@ public actor EPGScheduler: EPGScheduling {
                     in: fallbackPool,
                     consumed: fallbackConsumed,
                     startIndex: fallbackStartIndex,
+                    remainingTotal: fallbackRemainingTotal,
+                    remainingByChannel: fallbackRemainingByChannel,
                     isSub: !primaryIsSub,
-                    isExcluded: { $0 == lastChannel }
+                    excludedUniqueChannels: tier2Excluded
                 ) {
                     return hit
                 }
@@ -1790,8 +2174,10 @@ public actor EPGScheduler: EPGScheduling {
             in: primaryPool,
             consumed: primaryConsumed,
             startIndex: primaryStartIndex,
+            remainingTotal: primaryRemainingTotal,
+            remainingByChannel: primaryRemainingByChannel,
             isSub: primaryIsSub,
-            isExcluded: { _ in false }
+            excludedUniqueChannels: []
         ) {
             return hit
         }
@@ -1799,14 +2185,67 @@ public actor EPGScheduler: EPGScheduling {
             in: fallbackPool,
             consumed: fallbackConsumed,
             startIndex: fallbackStartIndex,
+            remainingTotal: fallbackRemainingTotal,
+            remainingByChannel: fallbackRemainingByChannel,
             isSub: !primaryIsSub,
-            isExcluded: { _ in false }
+            excludedUniqueChannels: []
         )
+    }
+
+    /// Pre-fetches missing or TTL-stale SponsorBlock segments BEFORE acquiring the mutation gate
+    /// so network I/O never blocks concurrent skips, curations, or undo operations.
+    private func prefetchMissingSponsorSegmentsOutsideGate(now: Int) async throws {
+        guard prefetchSponsorBlockOnSchedule else { return }
+        try Task.checkCancellation()
+        let settings = try await store.fetchCurationSettings()
+        guard settings.sponsorBlockEnabled, !settings.activeSponsorBlockCategories.isEmpty else {
+            return
+        }
+        let candidates = try await store.fetchCandidateVideos()
+        guard !candidates.isEmpty else { return }
+        let ids = candidates.map(\.videoId)
+        let cachedSegments = try await store.fetchSegments(forVideos: ids)
+        let cachedMetadata = try await store.fetchSponsorFetchMetadata(forVideos: ids)
+
+        for video in candidates {
+            try Task.checkCancellation()
+            let segments = cachedSegments[video.videoId] ?? []
+            let shouldFetch: Bool
+            if let metadata = cachedMetadata[video.videoId] {
+                shouldFetch = SponsorBlockCachePolicy.shouldFetch(
+                    videoPublishedAt: video.publishedAt,
+                    cachedSegments: segments,
+                    metadata: metadata,
+                    now: now
+                )
+            } else {
+                shouldFetch = segments.isEmpty
+            }
+            guard shouldFetch else { continue }
+            do {
+                let fetched = try await segmentProvider.fetchSegments(
+                    videoId: video.videoId,
+                    categories: SponsorCategory.allCases
+                )
+                try await store.replaceSegments(
+                    forVideo: video.videoId,
+                    segments: fetched,
+                    fetchedAt: now,
+                    queriedAllCategories: true
+                )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // Gracefully swallow SponsorBlock errors so offline scheduling never fails.
+            }
+        }
     }
 
     private func resolveEffectiveDuration(
         for video: Video,
-        settings: CurationSettings
+        settings: CurationSettings,
+        cachedSegmentsByVideo: inout [String: [SponsorSegment]],
+        fetchedSegmentVideoIds: inout Set<String>
     ) async throws -> Int {
         guard settings.sponsorBlockEnabled else {
             let duration = segmentProvider.effectiveDuration(
@@ -1823,26 +2262,13 @@ public actor EPGScheduler: EPGScheduling {
             return duration
         }
 
-        var segments = try await store.fetchSegments(forVideo: video.videoId)
-
-        if segments.isEmpty && prefetchSponsorBlockOnSchedule {
-            let activeCategories = settings.activeSponsorBlockCategories
-            if !activeCategories.isEmpty {
-                do {
-                    let fetched = try await segmentProvider.fetchSegments(
-                        videoId: video.videoId,
-                        categories: activeCategories
-                    )
-                    if !fetched.isEmpty {
-                        try await store.replaceSegments(forVideo: video.videoId, segments: fetched)
-                        segments = fetched
-                    }
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch {
-                    // Gracefully swallow SponsorBlock errors so offline scheduling never fails.
-                }
-            }
+        let segments: [SponsorSegment]
+        if fetchedSegmentVideoIds.contains(video.videoId) {
+            segments = cachedSegmentsByVideo[video.videoId] ?? []
+        } else {
+            segments = try await store.fetchSegments(forVideo: video.videoId)
+            cachedSegmentsByVideo[video.videoId] = segments
+            fetchedSegmentVideoIds.insert(video.videoId)
         }
 
         let effectiveDuration = segmentProvider.effectiveDuration(

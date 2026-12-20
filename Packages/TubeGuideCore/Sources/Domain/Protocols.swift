@@ -18,6 +18,7 @@ public struct SystemClock: ClockProviding {
 public protocol ChannelRepository: Sendable {
     func upsertChannel(_ channel: Channel) async throws
     func upsertChannels(_ channels: [Channel]) async throws
+    func insertChannelsIfAbsent(_ channels: [Channel]) async throws
     func fetchChannel(id: String) async throws -> Channel?
     func fetchAllChannels() async throws -> [Channel]
     func fetchSubscribedChannels() async throws -> [Channel]
@@ -27,8 +28,20 @@ public protocol ChannelRepository: Sendable {
     func updateChannelMedianViews(channelId: String, medianViews: Int) async throws
 }
 
+public extension ChannelRepository {
+    func insertChannelsIfAbsent(_ channels: [Channel]) async throws {
+        guard !channels.isEmpty else { return }
+        let existingIds = Set((try await fetchAllChannels()).map(\.channelId))
+        let absent = channels.filter { !existingIds.contains($0.channelId) }
+        if !absent.isEmpty {
+            try await upsertChannels(absent)
+        }
+    }
+}
+
 public protocol ThemeRepository: Sendable {
     func upsertTheme(_ theme: Theme) async throws
+    func applyThemeUpsertsAtomically(parkedThemes: [Theme], finalThemes: [Theme]) async throws
     func deleteTheme(themeId: String) async throws
     func fetchTheme(id: String) async throws -> Theme?
     func fetchAllThemes() async throws -> [Theme]
@@ -45,9 +58,22 @@ public protocol ThemeRepository: Sendable {
     func fetchKeywordRules(forTheme themeId: String) async throws -> [ThemeKeywordRule]
 }
 
+public extension ThemeRepository {
+    func applyThemeUpsertsAtomically(parkedThemes: [Theme], finalThemes: [Theme]) async throws {
+        for parked in parkedThemes {
+            try await upsertTheme(parked)
+        }
+        for theme in finalThemes {
+            try await upsertTheme(theme)
+        }
+    }
+}
+
 public protocol VideoRepository: Sendable {
     func upsertVideo(_ video: Video) async throws
     func upsertVideos(_ videos: [Video]) async throws
+    func insertVideosIfAbsent(_ videos: [Video]) async throws
+    func updateVideoDiscoveryThemeIfNil(videoIds: [String], themeId: String) async throws
     func fetchVideo(id: String) async throws -> Video?
     func fetchVideos(ids: [String]) async throws -> [Video]
     func fetchAllVideos() async throws -> [Video]
@@ -62,15 +88,75 @@ public extension VideoRepository {
     func countVideos() async throws -> Int {
         try await fetchAllVideos().count
     }
+
+    func insertVideosIfAbsent(_ videos: [Video]) async throws {
+        guard !videos.isEmpty else { return }
+        let existingIds = Set((try await fetchVideos(ids: videos.map(\.videoId))).map(\.videoId))
+        let absent = videos.filter { !existingIds.contains($0.videoId) }
+        if !absent.isEmpty {
+            try await upsertVideos(absent)
+        }
+    }
+
+    func updateVideoDiscoveryThemeIfNil(videoIds: [String], themeId: String) async throws {
+        guard !videoIds.isEmpty else { return }
+        let existing = try await fetchVideos(ids: videoIds)
+        var toUpdate: [Video] = []
+        for var video in existing where video.discoveryThemeId == nil && !video.isUnavailable {
+            video.discoveryThemeId = themeId
+            toUpdate.append(video)
+        }
+        if !toUpdate.isEmpty {
+            try await upsertVideos(toUpdate)
+        }
+    }
 }
 
 public protocol SponsorSegmentRepository: Sendable {
     func replaceSegments(forVideo videoId: String, segments: [SponsorSegment]) async throws
+    func replaceSegments(
+        forVideo videoId: String,
+        segments: [SponsorSegment],
+        fetchedAt: Int,
+        queriedAllCategories: Bool
+    ) async throws
     func fetchSegments(forVideo videoId: String) async throws -> [SponsorSegment]
     func fetchSegments(forVideos videoIds: [String]) async throws -> [String: [SponsorSegment]]
+    func recordSponsorFetchMetadata(_ metadata: SponsorSegmentFetchMetadata) async throws
+    func fetchSponsorFetchMetadata(forVideo videoId: String) async throws -> SponsorSegmentFetchMetadata?
+    func fetchSponsorFetchMetadata(forVideos videoIds: [String]) async throws -> [String: SponsorSegmentFetchMetadata]
     func recordSponsorStat(_ stat: SponsorBlockStat) async throws
     func fetchSponsorStats() async throws -> [SponsorBlockStat]
     func totalTimeSavedSeconds() async throws -> Double
+}
+
+public extension SponsorSegmentRepository {
+    func replaceSegments(
+        forVideo videoId: String,
+        segments: [SponsorSegment],
+        fetchedAt: Int,
+        queriedAllCategories: Bool
+    ) async throws {
+        try await replaceSegments(forVideo: videoId, segments: segments)
+        try await recordSponsorFetchMetadata(
+            SponsorSegmentFetchMetadata(
+                videoId: videoId,
+                fetchedAt: fetchedAt,
+                segmentCount: segments.count,
+                queriedAllCategories: queriedAllCategories
+            )
+        )
+    }
+
+    func recordSponsorFetchMetadata(_ metadata: SponsorSegmentFetchMetadata) async throws {}
+
+    func fetchSponsorFetchMetadata(forVideo videoId: String) async throws -> SponsorSegmentFetchMetadata? {
+        nil
+    }
+
+    func fetchSponsorFetchMetadata(forVideos videoIds: [String]) async throws -> [String: SponsorSegmentFetchMetadata] {
+        [:]
+    }
 }
 
 public protocol WatchHistoryRepository: Sendable {
@@ -124,8 +210,46 @@ public protocol ScheduleRepository: Sendable {
 public protocol SettingsRepository: Sendable {
     func saveSetting(key: String, valueJSON: String, updatedAt: Int) async throws
     func fetchSetting(key: String) async throws -> (valueJSON: String, updatedAt: Int)?
+    @discardableResult
+    func updateSetting(
+        key: String,
+        now: Int,
+        transform: @Sendable (String?) throws -> String?
+    ) async throws -> String?
     func fetchCurationSettings() async throws -> CurationSettings
     func saveCurationSettings(_ settings: CurationSettings, updatedAt: Int) async throws
+    @discardableResult
+    func updateCurationSettings(
+        now: Int,
+        transform: @Sendable (CurationSettings) throws -> CurationSettings
+    ) async throws -> CurationSettings
+}
+
+public extension SettingsRepository {
+    @discardableResult
+    func updateSetting(
+        key: String,
+        now: Int,
+        transform: @Sendable (String?) throws -> String?
+    ) async throws -> String? {
+        let existing = try await fetchSetting(key: key)?.valueJSON
+        if let updated = try transform(existing) {
+            try await saveSetting(key: key, valueJSON: updated, updatedAt: now)
+            return updated
+        }
+        return existing
+    }
+
+    @discardableResult
+    func updateCurationSettings(
+        now: Int,
+        transform: @Sendable (CurationSettings) throws -> CurationSettings
+    ) async throws -> CurationSettings {
+        let current = try await fetchCurationSettings()
+        let updated = try transform(current)
+        try await saveCurationSettings(updated, updatedAt: now)
+        return updated
+    }
 }
 
 public protocol QuotaRepository: Sendable {
@@ -146,6 +270,24 @@ public protocol DatabaseStore:
     QuotaRepository
 {
     func backupDatabase(to destinationURL: URL) async throws
+    func recordSyncDirtyTimestamp(recordName: String, mutatedAt: Int) async throws
+    func fetchSyncDirtyTimestamps() async throws -> [String: Int]
+    func clearSyncDirtyTimestamps(recordNames: [String]) async throws
+}
+
+public extension DatabaseStore {
+    func recordSyncDirtyTimestamp(recordName: String, mutatedAt: Int) async throws {
+        _ = recordName
+        _ = mutatedAt
+    }
+
+    func fetchSyncDirtyTimestamps() async throws -> [String: Int] {
+        [:]
+    }
+
+    func clearSyncDirtyTimestamps(recordNames: [String]) async throws {
+        _ = recordNames
+    }
 }
 
 // MARK: - Core Services
@@ -165,8 +307,16 @@ public protocol CredentialStoring: Sendable {
 public protocol AuthProviding: Sendable {
     func currentTokens() async throws -> OAuthTokenSet?
     func validAccessToken() async throws -> String
+    func forceRefreshAccessToken(ifMatching failedAccessToken: String?) async throws -> String
     func signOut() async throws
     func isSignedIn() async -> Bool
+}
+
+public extension AuthProviding {
+    func forceRefreshAccessToken(ifMatching failedAccessToken: String?) async throws -> String {
+        _ = failedAccessToken
+        return try await validAccessToken()
+    }
 }
 
 public protocol RSSFeedPolling: Sendable {
@@ -182,6 +332,7 @@ public protocol YouTubeDataAPIClienting: Sendable {
 
 public protocol EPGScheduling: Sendable {
     func ensureRollingSchedule(now: Int) async throws
+    func ensureRollingSchedule(now: Int, preservingActiveVideo: (themeId: String, videoId: String)?) async throws
     func rebuildSchedule(now: Int) async throws
     func rebuildSchedule(forTheme themeId: String, now: Int) async throws
     func skipCurrentVideo(themeId: String, videoId: String, watchedSec: Int, now: Int) async throws -> CurationUndoAction
@@ -194,6 +345,13 @@ public protocol EPGScheduling: Sendable {
 }
 
 public extension EPGScheduling {
+    func ensureRollingSchedule(
+        now: Int,
+        preservingActiveVideo: (themeId: String, videoId: String)?
+    ) async throws {
+        try await ensureRollingSchedule(now: now)
+    }
+
     func skipCurrentVideo(
         themeId: String,
         videoId: String,

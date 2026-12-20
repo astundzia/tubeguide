@@ -72,6 +72,31 @@ public final class WebPlayerCommandDispatcher {
         coordinator?.undoLastSponsorSkip()
     }
 
+    /// Restores `<video>.volume` and clears `nativeAudioEngineActive` in the mounted `WKWebView`,
+    /// invoking `completion` once JS evaluation settles (or immediately if no WebView is mounted).
+    public func restoreWebVolumeAndDisableNativeAudio(
+        volume: Double,
+        isMuted: Bool,
+        completion: @escaping @MainActor () -> Void
+    ) {
+        if let coordinator {
+            coordinator.restoreWebVolumeAndDisableNativeAudio(
+                volume: volume,
+                isMuted: isMuted,
+                completion: completion
+            )
+        } else {
+            completion()
+        }
+    }
+
+    internal var hasPendingLoadVideoCommand: Bool {
+        pendingCommands.contains {
+            if case .loadVideo = $0 { return true }
+            return false
+        }
+    }
+
     internal func attach(to coordinator: YouTubeWebPlayerView.Coordinator) {
         self.coordinator = coordinator
         guard !pendingCommands.isEmpty else { return }
@@ -126,15 +151,15 @@ public final class PersistentWebPlayerHost {
             newWebView.autoresizingMask = [.width, .height]
 
             newCoordinator.attach(webView: newWebView, parent: view)
-            view.dispatcher?.attach(to: newCoordinator)
-
-            if !view.videoId.isEmpty {
+            let hasQueuedLoad = view.dispatcher?.hasPendingLoadVideoCommand ?? false
+            if !hasQueuedLoad, !view.videoId.isEmpty {
                 newCoordinator.loadVideo(
                     videoId: view.videoId,
                     startSeconds: view.startSeconds,
                     segments: view.sponsorSegments
                 )
             }
+            view.dispatcher?.attach(to: newCoordinator)
             if let command = view.command {
                 newCoordinator.handleCommandRequest(command)
             }
@@ -311,11 +336,11 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
         container.addSubview(webView)
 
         context.coordinator.attach(webView: webView, parent: self)
-        dispatcher?.attach(to: context.coordinator)
-
-        if !videoId.isEmpty {
+        let hasQueuedLoad = dispatcher?.hasPendingLoadVideoCommand ?? false
+        if !hasQueuedLoad, !videoId.isEmpty {
             context.coordinator.loadVideo(videoId: videoId, startSeconds: startSeconds, segments: sponsorSegments)
         }
+        dispatcher?.attach(to: context.coordinator)
         if let command {
             context.coordinator.handleCommandRequest(command)
         }
@@ -431,6 +456,7 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
         private var didAttemptLiveEdgeJump: Bool = false
         private var isPageReady: Bool = false
         private var queuedReadyCommands: [WebPlayerCommand] = []
+        private var decisionGeneration: UInt64 = 0
         private var processTerminationTimestamps: [TimeInterval] = []
         private var didReloadAfterProcessTerminationForCurrentVideo: Bool = false
 
@@ -500,6 +526,7 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
 
         fileprivate func update(parent: YouTubeWebPlayerView) {
             let previousDispatcher = self.parent.dispatcher
+            let previousUseNative = self.parent.useNativeCoreAudioDSP
             self.parent = parent
 
             if previousDispatcher !== parent.dispatcher {
@@ -507,7 +534,26 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
                 parent.dispatcher?.attach(to: self)
             }
 
+            let previousSettings = skipController.settings
             skipController.settings = parent.curationSettings
+            let settingsChanged = previousSettings != parent.curationSettings
+
+            var needsUserScriptRefresh = (previousUseNative != parent.useNativeCoreAudioDSP)
+            if parent.quality != lastAppliedQuality {
+                lastAppliedQuality = parent.quality
+                needsUserScriptRefresh = true
+                execute(.setQuality(parent.quality))
+            }
+
+            if parent.audioMode != lastAppliedAudioMode {
+                lastAppliedAudioMode = parent.audioMode
+                needsUserScriptRefresh = true
+                execute(.setAudioMode(parent.audioMode))
+            }
+
+            if needsUserScriptRefresh {
+                refreshInjectedUserScripts()
+            }
 
             let requestChanged = parent.playbackRequestId != nil && parent.playbackRequestId != lastHandledPlaybackRequestID
             if (parent.videoId != loadedVideoId || requestChanged) && !parent.videoId.isEmpty {
@@ -518,17 +564,9 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
                     segments: parent.sponsorSegments
                 )
             } else if skipController.segments != parent.sponsorSegments {
-                skipController.updateSegments(parent.sponsorSegments)
-            }
-
-            if parent.quality != lastAppliedQuality {
-                lastAppliedQuality = parent.quality
-                execute(.setQuality(parent.quality))
-            }
-
-            if parent.audioMode != lastAppliedAudioMode {
-                lastAppliedAudioMode = parent.audioMode
-                execute(.setAudioMode(parent.audioMode))
+                updateSponsorSegments(parent.sponsorSegments, deferDecisionCallbacks: true)
+            } else if settingsChanged {
+                reevaluateSponsorDecisions(deferDecisionCallbacks: true)
             }
 
             if parent.isNativeAudioEngineActive != lastAppliedNativeAudioActive {
@@ -568,31 +606,129 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
             if let webView {
                 restoreTemporaryMuteIfNeeded(on: webView)
             }
+            let hadSponsorMute = skipController.didInitiateMute
+            decisionGeneration &+= 1
             loadedVideoId = videoId
             isPageReady = false
-            queuedReadyCommands.removeAll()
             didAttemptLiveEdgeJump = false
             didReloadAfterProcessTerminationForCurrentVideo = false
             processTerminationTimestamps.removeAll()
             skipController.reset(for: videoId, segments: segments ?? parent.sponsorSegments, expectedStartSeconds: startSeconds)
+            if hadSponsorMute {
+                let gen = decisionGeneration
+                Task { @MainActor [weak self] in
+                    guard let self, self.decisionGeneration == gen else { return }
+                    self.parent.onSponsorDecision?(.setMuted(false, segment: nil))
+                }
+            }
             webView?.load(URLRequest(url: url))
+        }
+
+        private func refreshInjectedUserScripts() {
+            guard let controller = webView?.configuration.userContentController else { return }
+            let effectiveAudioMode: AudioNormalizationMode = parent.useNativeCoreAudioDSP ? .off : lastAppliedAudioMode
+            controller.removeAllUserScripts()
+            controller.addUserScript(
+                WKUserScript(
+                    source: WebPlayerScripts.makeChromeStripperScript(),
+                    injectionTime: .atDocumentStart,
+                    forMainFrameOnly: true
+                )
+            )
+            controller.addUserScript(
+                WKUserScript(
+                    source: parent.audioDSPProvider.makeInjectionJavaScript(mode: effectiveAudioMode),
+                    injectionTime: .atDocumentEnd,
+                    forMainFrameOnly: true
+                )
+            )
+            controller.addUserScript(
+                WKUserScript(
+                    source: WebPlayerScripts.makeTelemetryAndControlBridgeScript(),
+                    injectionTime: .atDocumentEnd,
+                    forMainFrameOnly: true
+                )
+            )
+            controller.addUserScript(
+                WKUserScript(
+                    source: WebPlayerScripts.makeQualityEnforcementScript(quality: lastAppliedQuality),
+                    injectionTime: .atDocumentEnd,
+                    forMainFrameOnly: true
+                )
+            )
+        }
+
+        /// Updates segments for the currently loaded video and immediately evaluates against the latest
+        /// valid telemetry snapshot so late-arriving SponsorBlock data skips without waiting for the next poll.
+        public func updateSponsorSegments(
+            _ segments: [SponsorSegment],
+            deferDecisionCallbacks: Bool = false
+        ) {
+            skipController.updateSegments(segments)
+            reevaluateSponsorDecisions(deferDecisionCallbacks: deferDecisionCallbacks)
+        }
+
+        /// Updates SponsorBlock curation settings and immediately re-evaluates active playback state.
+        public func updateCurationSettings(
+            _ settings: CurationSettings,
+            deferDecisionCallbacks: Bool = false
+        ) {
+            skipController.settings = settings
+            reevaluateSponsorDecisions(deferDecisionCallbacks: deferDecisionCallbacks)
+        }
+
+        private func reevaluateSponsorDecisions(deferDecisionCallbacks: Bool) {
+            let now = parent.clock.nowDate.timeIntervalSince1970
+            let decisions = skipController.reevaluateLastTelemetry(now: now)
+            guard !decisions.isEmpty else { return }
+            decisionGeneration &+= 1
+            let capturedGeneration = decisionGeneration
+            for decision in decisions {
+                applySponsorDecision(decision)
+            }
+            if deferDecisionCallbacks {
+                let capturedVideoId = expectedVideoId
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          self.expectedVideoId == capturedVideoId,
+                          self.decisionGeneration == capturedGeneration else { return }
+                    for decision in decisions {
+                        self.parent.onSponsorDecision?(decision)
+                    }
+                }
+            } else {
+                for decision in decisions {
+                    parent.onSponsorDecision?(decision)
+                }
+            }
         }
 
         public func execute(_ command: WebPlayerCommand) {
             switch command {
             case .loadVideo(let videoId, let startSeconds):
-                loadVideo(videoId: videoId, startSeconds: startSeconds, segments: parent.sponsorSegments)
+                let matchingSegments = (videoId == parent.videoId) ? parent.sponsorSegments : []
+                loadVideo(videoId: videoId, startSeconds: startSeconds, segments: matchingSegments)
             case .seek(let seconds):
                 let now = parent.clock.nowDate.timeIntervalSince1970
+                decisionGeneration &+= 1
                 didAttemptLiveEdgeJump = true
                 skipController.recordManualScrub(to: seconds, now: now)
                 performProgrammaticSeek(to: seconds)
             case .restartFromBeginning:
+                let now = parent.clock.nowDate.timeIntervalSince1970
+                decisionGeneration &+= 1
                 didAttemptLiveEdgeJump = true
+                skipController.recordManualScrub(to: 0, now: now)
                 performProgrammaticSeek(to: 0)
             case .setMuted(let muted):
                 lastAppliedMuted = muted
+                decisionGeneration &+= 1
+                let wasSponsorMuted = skipController.didInitiateMute
                 skipController.recordManualMute(isMuted: muted)
+                if !muted && wasSponsorMuted {
+                    performTemporarySponsorMute(false)
+                    parent.onSponsorDecision?(.setMuted(false, segment: nil))
+                }
                 if let script = WebPlayerScripts.makeCommandJavaScript(
                     for: command,
                     audioDSPProvider: parent.audioDSPProvider
@@ -655,6 +791,43 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
             }
         }
 
+        internal func restoreWebVolumeAndDisableNativeAudio(
+            volume: Double,
+            isMuted: Bool,
+            completion: @escaping @MainActor () -> Void
+        ) {
+            let clamped = volume.isFinite ? min(1.0, max(0.0, volume)) : 1.0
+            lastAppliedVolume = clamped
+            lastAppliedNativeAudioActive = false
+            if isMuted {
+                lastAppliedMuted = true
+            }
+            guard let webView else {
+                completion()
+                return
+            }
+            let volScript = WebPlayerScripts.makeCommandJavaScript(
+                for: .setVolume(clamped),
+                audioDSPProvider: parent.audioDSPProvider
+            ) ?? ""
+            let nativeScript = WebPlayerScripts.makeCommandJavaScript(
+                for: .setNativeAudioEngineActive(false),
+                audioDSPProvider: parent.audioDSPProvider
+            ) ?? ""
+            let muteScript = isMuted
+                ? (WebPlayerScripts.makeCommandJavaScript(
+                    for: .setMuted(true),
+                    audioDSPProvider: parent.audioDSPProvider
+                ) ?? "")
+                : ""
+            let combined = "\(volScript)\n\(nativeScript)\n\(muteScript)"
+            webView.evaluateJavaScript(combined) { _, _ in
+                Task { @MainActor in
+                    completion()
+                }
+            }
+        }
+
         /// Confirms the active prompted SponsorBlock skip, performs the seek, and returns the
         /// resulting decision without double-invoking `onSponsorDecision` (callers handle the return value).
         @discardableResult
@@ -707,6 +880,9 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
                     execute(.jumpToLiveEdge)
                 }
                 let decisions = skipController.evaluate(telemetry: telemetry, now: now)
+                if !decisions.isEmpty {
+                    decisionGeneration &+= 1
+                }
                 for decision in decisions {
                     applySponsorDecision(decision)
                     parent.onSponsorDecision?(decision)
@@ -714,6 +890,7 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
 
             case .userScrub(let timeSec, let videoId):
                 guard matchesCurrentVideo(videoId) else { return }
+                decisionGeneration &+= 1
                 didAttemptLiveEdgeJump = true
                 skipController.recordManualScrub(to: timeSec, now: now)
 
@@ -785,15 +962,34 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
                 decisionHandler(.cancel)
                 return
             }
-            // Prevent YouTube's built-in endscreen autoplay from silently hijacking to a different /watch?v= video.
-            if !loadedVideoId.isEmpty,
-               url.path == "/watch",
-               let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
-               let targetVid = comps.queryItems?.first(where: { $0.name == "v" })?.value,
-               !targetVid.isEmpty,
-               targetVid != loadedVideoId {
-                decisionHandler(.cancel)
-                return
+            // Prevent YouTube's built-in endscreen autoplay or redirects from hijacking to another video or homepage.
+            if !loadedVideoId.isEmpty {
+                let hostLower = (url.host ?? "").lowercased()
+                if hostLower == "accounts.google.com" {
+                    parent.onError?("YouTube requested sign-in to play this video.")
+                    decisionHandler(.cancel)
+                    return
+                }
+                if url.path == "/watch",
+                   let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                   let targetVid = comps.queryItems?.first(where: { $0.name == "v" })?.value,
+                   !targetVid.isEmpty,
+                   targetVid != loadedVideoId {
+                    decisionHandler(.cancel)
+                    return
+                }
+                if url.path.hasPrefix("/shorts/") {
+                    let shortId = String(url.path.dropFirst("/shorts/".count))
+                        .split(separator: "/").first.map(String.init) ?? ""
+                    if !shortId.isEmpty && shortId != loadedVideoId {
+                        decisionHandler(.cancel)
+                        return
+                    }
+                }
+                if url.path == "/" && Self.isAllowedYouTubeHost(hostLower) {
+                    decisionHandler(.cancel)
+                    return
+                }
             }
             decisionHandler(.allow)
         }
@@ -828,7 +1024,11 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
             isPageReady = false
             didAttemptLiveEdgeJump = false
             let resumeSeconds = skipController.lastObservedTimeSec ?? parent.startSeconds
+            let hadSponsorMute = skipController.didInitiateMute
             skipController.resetTransientPlaybackStateForReload(expectedStartSeconds: resumeSeconds)
+            if hadSponsorMute {
+                parent.onSponsorDecision?(.setMuted(false, segment: nil))
+            }
             if let url = WebPlayerScripts.makeWatchURL(videoId: loadedVideoId, startSeconds: resumeSeconds) {
                 webView.load(URLRequest(url: url))
             }
@@ -847,12 +1047,26 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
             return incomingVideoId == expected
         }
 
-        private func performProgrammaticSeek(to seconds: Double) {
-            if let script = WebPlayerScripts.makeCommandJavaScript(
+        private func performProgrammaticSeek(to seconds: Double, verifySponsorSeek: Bool = false) {
+            guard let script = WebPlayerScripts.makeCommandJavaScript(
                 for: .seek(seconds),
                 audioDSPProvider: parent.audioDSPProvider
-            ) {
+            ) else {
+                return
+            }
+            guard verifySponsorSeek, let webView else {
                 evaluateJavaScript(script)
+                return
+            }
+            let expectedVideo = expectedVideoId
+            let seekToken = skipController.activePendingSeekToken
+            webView.evaluateJavaScript(script) { [weak self] result, error in
+                let succeeded = (error == nil) && ((result as? Bool) == true)
+                guard !succeeded else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, self.expectedVideoId == expectedVideo else { return }
+                    self.skipController.handlePendingSeekFailed(token: seekToken)
+                }
             }
         }
 
@@ -870,7 +1084,7 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
         private func applySponsorDecision(_ decision: SponsorBlockDecision) {
             switch decision {
             case .seekTo(let seconds, _):
-                performProgrammaticSeek(to: seconds)
+                performProgrammaticSeek(to: seconds, verifySponsorSeek: true)
             case .setMuted(let muted, _):
                 performTemporarySponsorMute(muted)
             case .promptSkip, .clearPrompt, .confirmUnplayable:

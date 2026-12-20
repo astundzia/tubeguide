@@ -595,4 +595,145 @@ struct SponsorBlockSkipControllerTests {
         }
         #expect(target == 390.0)
     }
+
+    @Test("Premature atDocumentEnd t=0 / duration=0 / isPlaying=false telemetry never burns 0:00 segments before player loads")
+    func prematureDocumentEndTelemetryDoesNotBurnZeroSecondSegment() throws {
+        let intro = SponsorSegment(
+            segmentUUID: "seg-zero-intro",
+            videoId: "vid_boot_01",
+            category: .intro,
+            actionType: .skip,
+            startSec: 0.0,
+            endSec: 25.0
+        )
+        var controller = SponsorBlockSkipController(videoId: "vid_boot_01", segments: [intro])
+
+        // Premature atDocumentEnd telemetry before #movie_player mounts -> must NOT skip or burn UUID!
+        let premature = controller.evaluate(
+            telemetry: PlayerTelemetry(videoId: "vid_boot_01", currentTimeSec: 0.0, durationSec: 0.0, isPlaying: false),
+            now: 1000.0
+        )
+        #expect(premature.isEmpty)
+        #expect(controller.skippedSegmentUUIDs.isEmpty)
+
+        // Ad playback at t=5s must NOT burn main video's 0:00 segment either!
+        let duringAd = controller.evaluate(
+            telemetry: PlayerTelemetry(videoId: "vid_boot_01", currentTimeSec: 5.0, durationSec: 15.0, isPlaying: true, isAdPlaying: true),
+            now: 1001.0
+        )
+        #expect(duringAd.isEmpty)
+        #expect(controller.skippedSegmentUUIDs.isEmpty)
+
+        // Once real playback starts at 0.0s with valid duration -> skips cleanly!
+        let realPlayback = controller.evaluate(
+            telemetry: PlayerTelemetry(videoId: "vid_boot_01", currentTimeSec: 0.0, durationSec: 600.0, isPlaying: true),
+            now: 1002.0
+        )
+        guard case .seekTo(let target, let event) = try #require(realPlayback.first) else {
+            Issue.record("Expected .seekTo once player is ready")
+            return
+        }
+        #expect(target == 25.0)
+        #expect(event.segmentUUID == "seg-zero-intro")
+    }
+
+    @Test("Failed or timed-out programmatic seek rolls back UUID for bounded retry up to 3 attempts")
+    func failedAndTimedOutSeekRetriesBoundedly() throws {
+        let sponsor = SponsorSegment(
+            segmentUUID: "seg-retry-1",
+            videoId: "vid_retry",
+            category: .sponsor,
+            actionType: .skip,
+            startSec: 30.0,
+            endSec: 80.0
+        )
+        var controller = SponsorBlockSkipController(videoId: "vid_retry", segments: [sponsor])
+
+        // Attempt 1 fires and JS reports seekTo returned false
+        let attempt1 = controller.evaluate(telemetry: makeTelemetry(videoId: "vid_retry", time: 31.0), now: 100.0)
+        #expect(attempt1.count == 1)
+        controller.handlePendingSeekFailed(targetSeconds: 80.0)
+        #expect(!controller.skippedSegmentUUIDs.contains("seg-retry-1"))
+
+        // Attempt 2 fires immediately on next tick; simulate silent YouTube seek drop expiring after 2.0s
+        let attempt2 = controller.evaluate(telemetry: makeTelemetry(videoId: "vid_retry", time: 31.5), now: 100.25)
+        #expect(attempt2.count == 1)
+        // Before 2.0s timeout -> suppressed (still waiting)
+        #expect(controller.evaluate(telemetry: makeTelemetry(videoId: "vid_retry", time: 32.5), now: 101.25).isEmpty)
+
+        // At 2.0s timeout without reaching 80s -> rolls back & emits attempt 3!
+        let attempt3 = controller.evaluate(telemetry: makeTelemetry(videoId: "vid_retry", time: 33.5), now: 102.25)
+        #expect(attempt3.count == 1)
+
+        // After 3rd attempt also fails, UUID stays burned so we never enter an infinite seek loop!
+        controller.handlePendingSeekFailed(targetSeconds: 80.0)
+        #expect(controller.skippedSegmentUUIDs.contains("seg-retry-1"))
+        #expect(controller.evaluate(telemetry: makeTelemetry(videoId: "vid_retry", time: 34.0), now: 103.0).isEmpty)
+    }
+
+    @Test("Late updateSegments after scrubbing back does not pre-mark earlier segments skipped, and reevaluateLastTelemetry skips immediately")
+    func lateSegmentsAfterScrubBackAndImmediateReevaluate() throws {
+        var controller = SponsorBlockSkipController()
+        controller.reset(for: "vid_late", segments: [], expectedStartSeconds: 300.0)
+
+        // Video settles at 300s, then user scrubs back to 35s (inside an uncached sponsor [30, 90])
+        _ = controller.evaluate(telemetry: makeTelemetry(videoId: "vid_late", time: 300.0), now: 1000.0)
+        controller.recordManualScrub(to: 10.0, now: 1001.0)
+        _ = controller.evaluate(telemetry: makeTelemetry(videoId: "vid_late", time: 35.0), now: 1020.0)
+
+        // Segments finish downloading and arrive late while playhead is already at 35s!
+        let lateSponsor = SponsorSegment(
+            segmentUUID: "seg-late-30-90",
+            videoId: "vid_late",
+            category: .sponsor,
+            actionType: .skip,
+            startSec: 30.0,
+            endSec: 90.0
+        )
+        controller.updateSegments([lateSponsor])
+        #expect(!controller.skippedSegmentUUIDs.contains("seg-late-30-90"))
+
+        // Immediate re-evaluation fires the skip right away without waiting for next JS poll.
+        let decisions = controller.reevaluateLastTelemetry(now: 1020.1)
+        guard case .seekTo(let target, let event) = try #require(decisions.first) else {
+            Issue.record("Expected immediate .seekTo when late segments arrive mid-segment")
+            return
+        }
+        #expect(target == 90.0)
+        #expect(event.segmentUUID == "seg-late-30-90")
+    }
+
+    @Test("In-flight seek suppresses pre-seek mute/prompt, manual scrub clears pre-start suppression & stale telemetry, and adjacent mute re-mutes after user unmute")
+    func inFlightSeekSuppressionPreStartClearAndAdjacentMuteHandoff() throws {
+        var settings = CurationSettings()
+        settings.sponsorBlockCategoryRules[.musicOfftopic] = .promptToSkip
+        let intro = SponsorSegment(segmentUUID: "intro-0", videoId: "v_p3", category: .intro, actionType: .skip, startSec: 0.0, endSec: 20.0)
+        let sponsor = SponsorSegment(segmentUUID: "sp-100", videoId: "v_p3", category: .sponsor, actionType: .skip, startSec: 100.0, endSec: 130.0)
+        let overlapPrompt = SponsorSegment(segmentUUID: "pr-100", videoId: "v_p3", category: .musicOfftopic, actionType: .skip, startSec: 100.0, endSec: 115.0)
+        let mute1 = SponsorSegment(segmentUUID: "m1", videoId: "v_p3", category: .sponsor, actionType: .mute, startSec: 200.0, endSec: 210.0)
+        let mute2 = SponsorSegment(segmentUUID: "m2", videoId: "v_p3", category: .selfpromo, actionType: .mute, startSec: 210.0, endSec: 220.0)
+
+        var controller = SponsorBlockSkipController(settings: settings)
+        controller.reset(for: "v_p3", segments: [intro, sponsor, overlapPrompt, mute1, mute2], expectedStartSeconds: 90.0)
+
+        // 1. Auto-skip at 101s emits .seekTo; next tick at 101.25s while pendingSeekTarget != nil MUST NOT flash overlapPrompt!
+        let tick1 = controller.evaluate(telemetry: makeTelemetry(videoId: "v_p3", time: 101.0), now: 1000.0)
+        #expect(tick1.count == 1)
+        let tick2 = controller.evaluate(telemetry: makeTelemetry(videoId: "v_p3", time: 101.25), now: 1000.25)
+        #expect(tick2.isEmpty)
+        #expect(controller.activePromptSegment == nil)
+
+        // 2. Manual scrub back to 5s clears pre-start suppression and invalidates stale lastEvaluatedTelemetry!
+        controller.recordManualScrub(to: 5.0, now: 1005.0)
+        #expect(controller.reevaluateLastTelemetry(now: 1005.1).isEmpty)
+        // After 10s manual grace lock expires, intro [0, 20] becomes skippable again!
+        let reEnabledIntro = controller.evaluate(telemetry: makeTelemetry(videoId: "v_p3", time: 6.0), now: 1016.0)
+        #expect(reEnabledIntro.count == 1)
+
+        // 3. Adjacent mute handoff: user manually unmutes during M1 -> entering M2 re-mutes cleanly!
+        _ = controller.evaluate(telemetry: makeTelemetry(videoId: "v_p3", time: 201.0, isMuted: false), now: 1100.0)
+        controller.recordManualMute(isMuted: false)
+        let m2Decisions = controller.evaluate(telemetry: makeTelemetry(videoId: "v_p3", time: 211.0, isMuted: false), now: 1110.0)
+        #expect(m2Decisions == [.setMuted(true, segment: mute2)])
+    }
 }

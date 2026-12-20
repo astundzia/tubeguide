@@ -7,11 +7,14 @@ import TubeGuideDomain
 /// Errors thrown when constructing a CoreAudio `MTAudioProcessingTap` audio mix.
 public enum CoreAudioLoudnessTapError: Error, Sendable, Equatable, LocalizedError {
     case tapCreationFailed(OSStatus)
+    case noAudioTracksAvailable
 
     public var errorDescription: String? {
         switch self {
         case .tapCreationFailed(let status):
             return "Failed to create CoreAudio MTAudioProcessingTap (OSStatus \(status))."
+        case .noAudioTracksAvailable:
+            return "AVAsset did not expose any audio tracks for CoreAudio MTAudioProcessingTap attachment."
         }
     }
 }
@@ -383,9 +386,41 @@ public final class AudioNormalizationTapContext: @unchecked Sendable {
         let profile = AudioDSPProfile.profile(for: renderMode)
         guard profile.enabled else {
             currentGainDb = 0.0
-            smoothedLinearGain = 1.0
             dynamics.reset()
             estimatedLUFS = profile.targetLUFS
+            // Smoothly ramp gain back to 1.0 over one buffer before entering bit-exact bypass
+            // so switching normalization off never causes a single-sample click.
+            if abs(smoothedLinearGain - 1.0) > 1e-4 {
+                let buffers = UnsafeMutableAudioBufferListPointer(bufferList)
+                if !buffers.isEmpty {
+                    let startLinear = smoothedLinearGain
+                    let gainStep = (1.0 - startLinear) / Double(frameCount)
+                    if buffers.count > 1 {
+                        for idx in 0..<buffers.count {
+                            guard let ptr = buffers[idx].mData?.assumingMemoryBound(to: Float.self) else { continue }
+                            let safeFrames = min(frameCount, Int(buffers[idx].mDataByteSize) / MemoryLayout<Float>.size)
+                            var g = startLinear
+                            for frame in 0..<safeFrames {
+                                g += gainStep
+                                ptr[frame] = ptr[frame].isFinite ? Float(Double(ptr[frame]) * g) : 0.0
+                            }
+                        }
+                    } else if let ptr = buffers[0].mData?.assumingMemoryBound(to: Float.self) {
+                        let channels = max(1, Int(buffers[0].mNumberChannels))
+                        let safeFrames = min(frameCount, (Int(buffers[0].mDataByteSize) / MemoryLayout<Float>.size) / channels)
+                        var g = startLinear
+                        for frame in 0..<safeFrames {
+                            g += gainStep
+                            let base = frame * channels
+                            for ch in 0..<channels {
+                                let idx = base + ch
+                                ptr[idx] = ptr[idx].isFinite ? Float(Double(ptr[idx]) * g) : 0.0
+                            }
+                        }
+                    }
+                }
+            }
+            smoothedLinearGain = 1.0
             publishTelemetryOnRenderThread()
             return
         }
@@ -460,7 +495,6 @@ private extension AudioNormalizationTapContext {
             let preGain = LoudnessEnvelopeProcessor.initialPreGainDb(contentLoudnessDb: renderCreatorLoudnessDb, mode: renderMode)
             let profile = AudioDSPProfile.profile(for: renderMode)
             currentGainDb = preGain
-            smoothedLinearGain = profile.enabled ? LoudnessEnvelopeProcessor.dbToLinear(preGain) : 1.0
             estimatedLUFS = profile.targetLUFS
             return
         }
@@ -472,12 +506,10 @@ private extension AudioNormalizationTapContext {
             let nextProfile = AudioDSPProfile.profile(for: renderMode)
             if !nextProfile.enabled {
                 currentGainDb = 0.0
-                smoothedLinearGain = 1.0
                 dynamics.reset()
                 estimatedLUFS = nextProfile.targetLUFS
             } else if !wasEnabled {
                 currentGainDb = LoudnessEnvelopeProcessor.initialPreGainDb(contentLoudnessDb: latest.creatorLoudnessDb, mode: renderMode)
-                smoothedLinearGain = LoudnessEnvelopeProcessor.dbToLinear(currentGainDb)
             } else {
                 let upper = nextProfile.allowBoost ? nextProfile.maxMakeupGainDb : 0.0
                 currentGainDb = min(upper, max(nextProfile.minGainDb, currentGainDb))
@@ -491,9 +523,6 @@ private extension AudioNormalizationTapContext {
             momentaryRing.reset()
             shortTermRing.reset()
             currentGainDb = LoudnessEnvelopeProcessor.initialPreGainDb(contentLoudnessDb: renderCreatorLoudnessDb, mode: renderMode)
-            if AudioDSPProfile.profile(for: renderMode).enabled {
-                smoothedLinearGain = LoudnessEnvelopeProcessor.dbToLinear(currentGainDb)
-            }
         }
     }
 
@@ -685,11 +714,25 @@ public enum CoreAudioLoudnessTapFactory {
         }
         try Task.checkCancellation()
 
-        let mix = AVMutableAudioMix()
+        return try makeAudioMix(
+            forTrackIDs: trackIDs,
+            mode: mode,
+            creatorLoudnessDb: creatorLoudnessDb
+        )
+    }
+
+    /// Constructs a CoreAudio `MTAudioProcessingTap` audio mix directly from hydrated audio track IDs
+    /// (for example from `AVPlayerItem.tracks` once an HLS stream reaches `.readyToPlay`).
+    public static func makeAudioMix(
+        forTrackIDs trackIDs: [CMPersistentTrackID],
+        mode: AudioNormalizationMode = .standardBroadcast,
+        creatorLoudnessDb: Double? = nil
+    ) throws -> (audioMix: AVAudioMix, handle: CoreAudioLoudnessTapHandle) {
         guard !trackIDs.isEmpty else {
-            return (mix, CoreAudioLoudnessTapHandle(mode: mode, creatorLoudnessDb: creatorLoudnessDb))
+            throw CoreAudioLoudnessTapError.noAudioTracksAvailable
         }
 
+        let mix = AVMutableAudioMix()
         var inputParameters: [AVMutableAudioMixInputParameters] = []
         var contexts: [AudioNormalizationTapContext] = []
         inputParameters.reserveCapacity(trackIDs.count)
@@ -765,13 +808,14 @@ public enum CoreAudioLoudnessTapFactory {
                     guard fetchedFrames > 0 else { return }
 
                     let storage = MTAudioProcessingTapGetStorage(tap)
-                    let ctx = Unmanaged<AudioNormalizationTapContext>.fromOpaque(storage).takeUnretainedValue()
-                    if (sourceFlags & kMTAudioProcessingTapFlag_StartOfStream) != 0 {
-                        ctx.handleDiscontinuity()
+                    Unmanaged<AudioNormalizationTapContext>.fromOpaque(storage)._withUnsafeGuaranteedRef { ctx in
+                        if (sourceFlags & kMTAudioProcessingTapFlag_StartOfStream) != 0 {
+                            ctx.handleDiscontinuity()
+                        }
+                        let format = ctx.currentRenderFormat()
+                        guard format.isSupportedFloat32 else { return }
+                        ctx.processAudioBuffers(bufferListInOut, frameCount: Int(fetchedFrames), sampleRate: format.sampleRate)
                     }
-                    let format = ctx.currentRenderFormat()
-                    guard format.isSupportedFloat32 else { return }
-                    ctx.processAudioBuffers(bufferListInOut, frameCount: Int(fetchedFrames), sampleRate: format.sampleRate)
                 }
             )
 

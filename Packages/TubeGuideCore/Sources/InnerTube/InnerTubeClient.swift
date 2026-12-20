@@ -88,14 +88,14 @@ public actor InnerTubeClient: StreamResolving {
             throw DomainError.invalidInput("Invalid YouTube videoId: '\(videoId)'.")
         }
 
-        let accessToken = try await fetchValidatedAccessToken()
+        var accessToken = try await fetchValidatedAccessToken()
         let profiles = await profileStore.loadProfiles()
 
         do {
             return try await requestStream(
                 videoId: videoId,
                 profile: profiles.primary,
-                accessToken: accessToken
+                accessToken: &accessToken
             )
         } catch let primaryAttemptError as StreamAttemptFailure {
             guard primaryAttemptError.shouldRetryWithFallback,
@@ -109,7 +109,7 @@ public actor InnerTubeClient: StreamResolving {
             return try await requestStream(
                 videoId: videoId,
                 profile: profiles.fallback,
-                accessToken: accessToken
+                accessToken: &accessToken
             )
         } catch let fallbackAttemptError as StreamAttemptFailure {
             throw fallbackAttemptError.domainError
@@ -123,7 +123,7 @@ public actor InnerTubeClient: StreamResolving {
     public func fetchHistory(maxPages: Int = 5) async throws -> [WatchHistoryEntry] {
         guard maxPages > 0 else { return [] }
 
-        let accessToken = try await fetchValidatedAccessToken()
+        var accessToken = try await fetchValidatedAccessToken()
         let profiles = await profileStore.loadProfiles()
         let syncedAt = clock.nowUnix
 
@@ -153,7 +153,7 @@ public actor InnerTubeClient: StreamResolving {
                 url: browseEndpoint,
                 body: payload,
                 profile: profiles.primary,
-                accessToken: accessToken,
+                accessToken: &accessToken,
                 operation: "browse(FEhistory)"
             )
 
@@ -177,7 +177,7 @@ public actor InnerTubeClient: StreamResolving {
     public func fetchSubscriptions(maxPages: Int = 5) async throws -> [Channel] {
         guard maxPages > 0 else { return [] }
 
-        let accessToken = try await fetchValidatedAccessToken()
+        var accessToken = try await fetchValidatedAccessToken()
         let profiles = await profileStore.loadProfiles()
 
         var allChannels: [Channel] = []
@@ -206,7 +206,7 @@ public actor InnerTubeClient: StreamResolving {
                 url: browseEndpoint,
                 body: payload,
                 profile: profiles.primary,
-                accessToken: accessToken,
+                accessToken: &accessToken,
                 operation: "browse(FEsubscriptions)"
             )
 
@@ -230,7 +230,7 @@ public actor InnerTubeClient: StreamResolving {
     private func requestStream(
         videoId: String,
         profile: InnerTubeClientProfile,
-        accessToken: String
+        accessToken: inout String
     ) async throws -> StreamResolution {
         let payload = InnerTubePlayerRequest(
             context: InnerTubeRequestContext(profile: profile),
@@ -240,13 +240,24 @@ public actor InnerTubeClient: StreamResolving {
         )
 
         let operation = "player(\(profile.profileId.rawValue))"
-        let (data, statusCode) = try await performAuthorizedPOSTRaw(
+        var (data, statusCode) = try await performAuthorizedPOSTRaw(
             url: playerEndpoint,
             body: payload,
             profile: profile,
             accessToken: accessToken,
             operation: operation
         )
+        if statusCode == 401,
+           let refreshedToken = try await forceRefreshAccessTokenForRetry(rejectedToken: accessToken) {
+            accessToken = refreshedToken
+            (data, statusCode) = try await performAuthorizedPOSTRaw(
+                url: playerEndpoint,
+                body: payload,
+                profile: profile,
+                accessToken: accessToken,
+                operation: operation
+            )
+        }
 
         switch statusCode {
         case 200...299:
@@ -328,7 +339,15 @@ public actor InnerTubeClient: StreamResolving {
         }
 
         let durationSec = max(0, response.videoDetails?.lengthSeconds?.value ?? 0)
-        let isLive = (response.videoDetails?.isLive ?? false) || (response.videoDetails?.isLiveContent ?? false)
+        // Archived livestream VODs keep `isLiveContent == true` permanently while setting `isLive = false`
+        // (or omitting `isLive`) and reporting a positive finite `lengthSeconds`. Treat a video as live
+        // only when `isLive == true`, or when `isLive` is omitted with `isLiveContent == true && durationSec == 0`.
+        let isLive: Bool = {
+            if let explicitIsLive = response.videoDetails?.isLive {
+                return explicitIsLive
+            }
+            return (response.videoDetails?.isLiveContent ?? false) && durationSec == 0
+        }()
         let loudnessDb = response.playerConfig?.audioConfig?.loudnessDb?.value.flatMap {
             $0.isFinite ? $0 : nil
         }
@@ -362,20 +381,46 @@ public actor InnerTubeClient: StreamResolving {
         return trimmed
     }
 
+    private func forceRefreshAccessTokenForRetry(rejectedToken: String) async throws -> String? {
+        do {
+            let token = try await auth.forceRefreshAccessToken(ifMatching: rejectedToken)
+            let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, trimmed != rejectedToken else {
+                return nil
+            }
+            return trimmed
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            return nil
+        }
+    }
+
     private func performAuthorizedPOST<Body: Encodable & Sendable>(
         url: URL,
         body: Body,
         profile: InnerTubeClientProfile,
-        accessToken: String,
+        accessToken: inout String,
         operation: String
     ) async throws -> Data {
-        let (data, statusCode) = try await performAuthorizedPOSTRaw(
+        var (data, statusCode) = try await performAuthorizedPOSTRaw(
             url: url,
             body: body,
             profile: profile,
             accessToken: accessToken,
             operation: operation
         )
+        if statusCode == 401,
+           let refreshedToken = try await forceRefreshAccessTokenForRetry(rejectedToken: accessToken) {
+            accessToken = refreshedToken
+            (data, statusCode) = try await performAuthorizedPOSTRaw(
+                url: url,
+                body: body,
+                profile: profile,
+                accessToken: accessToken,
+                operation: operation
+            )
+        }
 
         switch statusCode {
         case 200...299:
@@ -422,6 +467,8 @@ public actor InnerTubeClient: StreamResolving {
         } catch let error as DomainError {
             throw error
         } catch is CancellationError {
+            throw CancellationError()
+        } catch let urlError as URLError where urlError.code == .cancelled {
             throw CancellationError()
         } catch {
             throw DomainError.networkError("InnerTube \(operation) request failed: \(error.localizedDescription)")

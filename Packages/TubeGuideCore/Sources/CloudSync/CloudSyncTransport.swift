@@ -160,7 +160,7 @@ public actor InMemoryCloudSyncTransport: CloudSyncTransport {
     private func mergeServerRecord(_ envelope: CloudSyncRecordEnvelope, bypassLWW: Bool) {
         let key = envelope.recordName
         if let existing = entriesByRecordName[key], !bypassLWW {
-            guard envelope.updatedAt > existing.envelope.updatedAt else {
+            guard envelope.winsLWW(over: existing.envelope) else {
                 return
             }
         }

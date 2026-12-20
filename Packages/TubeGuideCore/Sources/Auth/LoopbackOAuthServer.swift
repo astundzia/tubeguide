@@ -90,7 +90,7 @@ public final class LoopbackOAuthServer: @unchecked Sendable {
             )
         }
 
-        guard Darwin.listen(socketFD, 8) == 0 else {
+        guard Darwin.listen(socketFD, 32) == 0 else {
             let err = errno
             cleanupSocket()
             throw DomainError.networkError(
@@ -222,13 +222,6 @@ public final class LoopbackOAuthServer: @unchecked Sendable {
         case taskCancelled
     }
 
-    private enum HeaderReadResult {
-        case complete(Data)
-        case tooLarge
-        case incomplete
-        case closedByServer
-    }
-
     private struct ParsedHTTPRequestHead {
         let method: String
         let target: String
@@ -237,6 +230,18 @@ public final class LoopbackOAuthServer: @unchecked Sendable {
         let hasDuplicateHostHeader: Bool
     }
 
+    private struct ActiveClient {
+        let fd: Int32
+        var readBuffer: Data = Data()
+        var writeBuffer: Data?
+        var writeOffset: Int = 0
+        var deadline: TimeInterval
+        var terminalResult: Result<String, Error>?
+    }
+
+    private static let maxConcurrentClients = 16
+    private static let maxHeaderBytes = 16_384
+
     private func runAcceptLoop(
         listenFD: Int32,
         wakeupReadFD: Int32,
@@ -244,24 +249,63 @@ public final class LoopbackOAuthServer: @unchecked Sendable {
         timeoutSec: TimeInterval
     ) -> Result<String, Error> {
         let overallDeadline = ProcessInfo.processInfo.systemUptime + timeoutSec
+        let headerTerminator = Data("\r\n\r\n".utf8)
+        var activeClients: [ActiveClient] = []
+        var readChunk = [UInt8](repeating: 0, count: 2048)
+
+        defer {
+            for client in activeClients {
+                _ = Darwin.shutdown(client.fd, SHUT_WR)
+                Darwin.close(client.fd)
+            }
+        }
+
+        func closeClient(at index: Int) {
+            let fd = activeClients[index].fd
+            _ = Darwin.shutdown(fd, SHUT_WR)
+            Darwin.close(fd)
+            activeClients.remove(at: index)
+        }
 
         while true {
             if let reason = serverCloseReason() {
                 return .failure(Self.error(for: reason))
             }
 
-            let remainingSec = overallDeadline - ProcessInfo.processInfo.systemUptime
-            if remainingSec <= 0 {
+            let now = ProcessInfo.processInfo.systemUptime
+            // Expire timed-out client connections without stalling other sockets.
+            for idx in stride(from: activeClients.count - 1, through: 0, by: -1) {
+                if now >= activeClients[idx].deadline {
+                    let terminal = activeClients[idx].terminalResult
+                    closeClient(at: idx)
+                    if let terminal {
+                        return terminal
+                    }
+                }
+            }
+
+            let remainingSec = overallDeadline - now
+            let hasTerminalPending = activeClients.contains { $0.terminalResult != nil }
+            if remainingSec <= 0 && !hasTerminalPending {
                 return .failure(
                     DomainError.authenticationFailed("Timed out waiting for Google OAuth callback.")
                 )
             }
 
-            let pollTimeoutMs = Int32(min(max(1, Int(min(remainingSec, 1.0) * 1000.0)), 250))
-            var pollFDs: [pollfd] = [
-                pollfd(fd: listenFD, events: Int16(POLLIN), revents: 0),
-                pollfd(fd: wakeupReadFD, events: Int16(POLLIN), revents: 0)
-            ]
+            var nextWakeSec = hasTerminalPending ? 0.2 : max(0.001, remainingSec)
+            for client in activeClients {
+                nextWakeSec = min(nextWakeSec, max(0.001, client.deadline - now))
+            }
+            let pollTimeoutMs = Int32(min(max(1, Int(min(nextWakeSec, 1.0) * 1000.0)), 200))
+
+            var pollFDs: [pollfd] = []
+            pollFDs.reserveCapacity(2 + activeClients.count)
+            pollFDs.append(pollfd(fd: listenFD, events: Int16(POLLIN), revents: 0))
+            pollFDs.append(pollfd(fd: wakeupReadFD, events: Int16(POLLIN), revents: 0))
+            for client in activeClients {
+                let events: Int16 = (client.writeBuffer != nil) ? Int16(POLLOUT) : Int16(POLLIN)
+                pollFDs.append(pollfd(fd: client.fd, events: events, revents: 0))
+            }
 
             let ready = pollFDs.withUnsafeMutableBufferPointer { buffer in
                 Darwin.poll(buffer.baseAddress, nfds_t(buffer.count), pollTimeoutMs)
@@ -298,149 +342,219 @@ public final class LoopbackOAuthServer: @unchecked Sendable {
                 )
             }
 
-            if (pollFDs[0].revents & Int16(POLLIN)) != 0 {
-                let clientFD = Darwin.accept(listenFD, nil, nil)
-                if clientFD < 0 {
-                    let err = errno
-                    if err == EINTR || err == EAGAIN || err == EWOULDBLOCK || err == ECONNABORTED {
+            // 1. Service active client sockets (reverse order so removals don't shift indices).
+            let loopNow = ProcessInfo.processInfo.systemUptime
+            for idx in stride(from: activeClients.count - 1, through: 0, by: -1) {
+                let revents = pollFDs[idx + 2].revents
+                guard revents != 0 else { continue }
+
+                if activeClients[idx].writeBuffer != nil {
+                    if (revents & Int16(POLLERR | POLLHUP | POLLNVAL)) != 0 {
+                        let terminal = activeClients[idx].terminalResult
+                        closeClient(at: idx)
+                        if let terminal { return terminal }
                         continue
                     }
-                    if let reason = serverCloseReason() {
-                        return .failure(Self.error(for: reason))
+                    if (revents & Int16(POLLOUT)) != 0, let responseData = activeClients[idx].writeBuffer {
+                        let fd = activeClients[idx].fd
+                        let offset = activeClients[idx].writeOffset
+                        let remaining = responseData.count - offset
+                        if remaining > 0 {
+                            let sent = responseData.withUnsafeBytes { rawBuffer -> Int in
+                                guard let base = rawBuffer.baseAddress else { return 0 }
+                                return Darwin.send(fd, base.advanced(by: offset), remaining, 0)
+                            }
+                            if sent > 0 {
+                                activeClients[idx].writeOffset += sent
+                            } else if sent < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+                                continue
+                            } else {
+                                let terminal = activeClients[idx].terminalResult
+                                closeClient(at: idx)
+                                if let terminal { return terminal }
+                                continue
+                            }
+                        }
+                        if activeClients[idx].writeOffset >= responseData.count {
+                            let terminal = activeClients[idx].terminalResult
+                            closeClient(at: idx)
+                            if let terminal { return terminal }
+                        }
                     }
-                    return .failure(
-                        DomainError.networkError("Loopback OAuth accept failed: \(Self.errnoMessage(err))")
-                    )
+                } else {
+                    if (revents & Int16(POLLERR | POLLNVAL)) != 0 {
+                        closeClient(at: idx)
+                        continue
+                    }
+                    if (revents & Int16(POLLIN | POLLHUP)) != 0 {
+                        let fd = activeClients[idx].fd
+                        let remainingCapacity = Self.maxHeaderBytes - activeClients[idx].readBuffer.count
+                        if remainingCapacity <= 0 {
+                            activeClients[idx].writeBuffer = Self.buildHTTPResponseData(
+                                statusLine: "431 Request Header Fields Too Large",
+                                htmlBody: Self.htmlPage(
+                                    title: "Headers Too Large",
+                                    heading: "Request Headers Too Large",
+                                    message: "The HTTP request headers exceeded the maximum allowed size."
+                                )
+                            )
+                            activeClients[idx].deadline = min(loopNow + 1.0, overallDeadline)
+                            continue
+                        }
+                        let toRead = min(readChunk.count, remainingCapacity)
+                        let bytesRead = Darwin.recv(fd, &readChunk, toRead, 0)
+                        if bytesRead > 0 {
+                            activeClients[idx].readBuffer.append(contentsOf: readChunk[0..<bytesRead])
+                            if let termRange = activeClients[idx].readBuffer.range(of: headerTerminator) {
+                                let headerData = Data(activeClients[idx].readBuffer[..<termRange.lowerBound])
+                                let decision = evaluateCallbackRequest(
+                                    headerData: headerData,
+                                    expectedState: expectedState
+                                )
+                                activeClients[idx].writeBuffer = decision.responseData
+                                activeClients[idx].writeOffset = 0
+                                activeClients[idx].terminalResult = decision.terminalResult
+                                if decision.terminalResult != nil {
+                                    activeClients[idx].deadline = min(loopNow + 2.0, overallDeadline + 0.5)
+                                } else {
+                                    activeClients[idx].deadline = min(loopNow + 1.0, overallDeadline)
+                                }
+                            } else if activeClients[idx].readBuffer.count >= Self.maxHeaderBytes {
+                                activeClients[idx].writeBuffer = Self.buildHTTPResponseData(
+                                    statusLine: "431 Request Header Fields Too Large",
+                                    htmlBody: Self.htmlPage(
+                                        title: "Headers Too Large",
+                                        heading: "Request Headers Too Large",
+                                        message: "The HTTP request headers exceeded the maximum allowed size."
+                                    )
+                                )
+                                activeClients[idx].deadline = min(loopNow + 1.0, overallDeadline)
+                            }
+                        } else if bytesRead == 0 {
+                            if activeClients[idx].readBuffer.isEmpty || loopNow >= overallDeadline {
+                                closeClient(at: idx)
+                            } else {
+                                activeClients[idx].writeBuffer = Self.buildHTTPResponseData(
+                                    statusLine: "400 Bad Request",
+                                    htmlBody: Self.htmlPage(
+                                        title: "Invalid Request",
+                                        heading: "Invalid OAuth Request",
+                                        message: "TubeGuide could not parse the callback request."
+                                    )
+                                )
+                                activeClients[idx].deadline = min(loopNow + 0.5, overallDeadline)
+                            }
+                        } else {
+                            let err = errno
+                            if err == EINTR {
+                                continue
+                            }
+                            if (err == EAGAIN || err == EWOULDBLOCK) && (revents & Int16(POLLHUP)) == 0 {
+                                continue
+                            }
+                            closeClient(at: idx)
+                        }
+                    }
                 }
+            }
 
-                if let callbackResult = handleClientConnection(
-                    clientFD: clientFD,
-                    wakeupReadFD: wakeupReadFD,
-                    expectedState: expectedState,
-                    overallDeadline: overallDeadline
-                ) {
-                    return callbackResult
+            // 2. Accept all queued incoming connections without blocking existing clients.
+            if (pollFDs[0].revents & Int16(POLLIN)) != 0 {
+                while true {
+                    let clientFD = Darwin.accept(listenFD, nil, nil)
+                    if clientFD < 0 {
+                        let err = errno
+                        if err == EAGAIN || err == EWOULDBLOCK || err == EINTR || err == ECONNABORTED {
+                            break
+                        }
+                        if let reason = serverCloseReason() {
+                            return .failure(Self.error(for: reason))
+                        }
+                        return .failure(
+                            DomainError.networkError("Loopback OAuth accept failed: \(Self.errnoMessage(err))")
+                        )
+                    }
+
+                    var noSigPipe: Int32 = 1
+                    _ = Darwin.setsockopt(
+                        clientFD,
+                        SOL_SOCKET,
+                        SO_NOSIGPIPE,
+                        &noSigPipe,
+                        socklen_t(MemoryLayout<Int32>.size)
+                    )
+                    Self.setNonBlocking(clientFD)
+                    Self.setCloseOnExec(clientFD)
+
+                    if activeClients.count >= Self.maxConcurrentClients {
+                        if let evictIdx = activeClients.firstIndex(where: { $0.terminalResult == nil }) {
+                            closeClient(at: evictIdx)
+                        } else {
+                            Darwin.close(clientFD)
+                            continue
+                        }
+                    }
+
+                    let acceptNow = ProcessInfo.processInfo.systemUptime
+                    activeClients.append(
+                        ActiveClient(
+                            fd: clientFD,
+                            deadline: min(acceptNow + 2.0, overallDeadline)
+                        )
+                    )
                 }
             }
         }
     }
 
-    /// Handles a single HTTP client connection. Returns `nil` for non-callback paths (such as `/favicon.ico`)
-    /// or rejected probes so the server continues waiting for the legitimate OAuth redirect.
-    private func handleClientConnection(
-        clientFD: Int32,
-        wakeupReadFD: Int32,
-        expectedState: String,
-        overallDeadline: TimeInterval
-    ) -> Result<String, Error>? {
-        defer {
-            _ = Darwin.shutdown(clientFD, SHUT_WR)
-            Darwin.close(clientFD)
-        }
-
-        var noSigPipe: Int32 = 1
-        _ = Darwin.setsockopt(
-            clientFD,
-            SOL_SOCKET,
-            SO_NOSIGPIPE,
-            &noSigPipe,
-            socklen_t(MemoryLayout<Int32>.size)
-        )
-
-        Self.setNonBlocking(clientFD)
-        Self.setCloseOnExec(clientFD)
-
-        let readDeadline = min(ProcessInfo.processInfo.systemUptime + 2.0, overallDeadline)
-        let probeSendDeadline: () -> TimeInterval = {
-            min(ProcessInfo.processInfo.systemUptime + 1.0, overallDeadline)
-        }
-        let finalSendDeadline: () -> TimeInterval = {
-            min(ProcessInfo.processInfo.systemUptime + 2.0, overallDeadline + 0.5)
-        }
-
-        let headerData: Data
-        switch readHTTPRequestHeaders(from: clientFD, wakeupReadFD: wakeupReadFD, deadline: readDeadline) {
-        case .complete(let data):
-            headerData = data
-        case .closedByServer:
-            return nil
-        case .tooLarge:
-            sendHTTPResponse(
-                to: clientFD,
-                wakeupReadFD: wakeupReadFD,
-                deadline: probeSendDeadline(),
-                statusLine: "431 Request Header Fields Too Large",
-                htmlBody: Self.htmlPage(
-                    title: "Headers Too Large",
-                    heading: "Request Headers Too Large",
-                    message: "The HTTP request headers exceeded the maximum allowed size."
-                )
-            )
-            return nil
-        case .incomplete:
-            if ProcessInfo.processInfo.systemUptime < overallDeadline {
-                sendHTTPResponse(
-                    to: clientFD,
-                    wakeupReadFD: wakeupReadFD,
-                    deadline: min(ProcessInfo.processInfo.systemUptime + 0.5, overallDeadline),
-                    statusLine: "400 Bad Request",
-                    htmlBody: Self.htmlPage(
-                        title: "Invalid Request",
-                        heading: "Invalid OAuth Request",
-                        message: "TubeGuide could not parse the callback request."
-                    )
-                )
-            }
-            return nil
-        }
-
+    private func evaluateCallbackRequest(
+        headerData: Data,
+        expectedState: String
+    ) -> (responseData: Data, terminalResult: Result<String, Error>?) {
         guard let parsedHead = Self.parseHTTPRequestHead(headerData),
               parsedHead.version == "HTTP/1.1" || parsedHead.version == "HTTP/1.0"
         else {
-            sendHTTPResponse(
-                to: clientFD,
-                wakeupReadFD: wakeupReadFD,
-                deadline: probeSendDeadline(),
-                statusLine: "400 Bad Request",
-                htmlBody: Self.htmlPage(
-                    title: "Invalid Request",
-                    heading: "Malformed HTTP Request",
-                    message: "TubeGuide received an unexpected HTTP request."
-                )
+            return (
+                Self.buildHTTPResponseData(
+                    statusLine: "400 Bad Request",
+                    htmlBody: Self.htmlPage(
+                        title: "Invalid Request",
+                        heading: "Malformed HTTP Request",
+                        message: "TubeGuide received an unexpected HTTP request."
+                    )
+                ),
+                nil
             )
-            return nil
         }
 
         guard parsedHead.method == "GET" else {
-            sendHTTPResponse(
-                to: clientFD,
-                wakeupReadFD: wakeupReadFD,
-                deadline: probeSendDeadline(),
-                statusLine: "405 Method Not Allowed",
-                htmlBody: Self.htmlPage(
-                    title: "Method Not Allowed",
-                    heading: "Method Not Allowed",
-                    message: "Only HTTP GET callbacks are accepted."
-                )
+            return (
+                Self.buildHTTPResponseData(
+                    statusLine: "405 Method Not Allowed",
+                    htmlBody: Self.htmlPage(
+                        title: "Method Not Allowed",
+                        heading: "Method Not Allowed",
+                        message: "Only HTTP GET callbacks are accepted."
+                    )
+                ),
+                nil
             )
-            return nil
         }
 
         guard !parsedHead.hasDuplicateHostHeader,
               isAllowedHostHeader(parsedHead.hostHeader)
         else {
-            sendHTTPResponse(
-                to: clientFD,
-                wakeupReadFD: wakeupReadFD,
-                deadline: probeSendDeadline(),
-                statusLine: "400 Bad Request",
-                htmlBody: Self.htmlPage(
-                    title: "Invalid Host",
-                    heading: "Invalid Host Header",
-                    message: "The callback request did not target the expected loopback host."
-                )
+            return (
+                Self.buildHTTPResponseData(
+                    statusLine: "400 Bad Request",
+                    htmlBody: Self.htmlPage(
+                        title: "Invalid Host",
+                        heading: "Invalid Host Header",
+                        message: "The callback request did not target the expected loopback host."
+                    )
+                ),
+                nil
             )
-            return nil
         }
 
         let target = parsedHead.target
@@ -450,86 +564,79 @@ public final class LoopbackOAuthServer: @unchecked Sendable {
               let components = URLComponents(string: "http://127.0.0.1\(target)"),
               components.host == "127.0.0.1"
         else {
-            sendHTTPResponse(
-                to: clientFD,
-                wakeupReadFD: wakeupReadFD,
-                deadline: probeSendDeadline(),
-                statusLine: "400 Bad Request",
-                htmlBody: Self.htmlPage(
-                    title: "Invalid Callback URL",
-                    heading: "Malformed Callback URL",
-                    message: "TubeGuide could not parse the OAuth redirect parameters."
-                )
+            return (
+                Self.buildHTTPResponseData(
+                    statusLine: "400 Bad Request",
+                    htmlBody: Self.htmlPage(
+                        title: "Invalid Callback URL",
+                        heading: "Malformed Callback URL",
+                        message: "TubeGuide could not parse the OAuth redirect parameters."
+                    )
+                ),
+                nil
             )
-            return nil
         }
 
         if components.path != callbackPath {
-            sendHTTPResponse(
-                to: clientFD,
-                wakeupReadFD: wakeupReadFD,
-                deadline: probeSendDeadline(),
-                statusLine: "404 Not Found",
-                htmlBody: Self.htmlPage(
-                    title: "Not Found",
-                    heading: "Not Found",
-                    message: "Waiting for OAuth callback at \(callbackPath)."
-                )
+            return (
+                Self.buildHTTPResponseData(
+                    statusLine: "404 Not Found",
+                    htmlBody: Self.htmlPage(
+                        title: "Not Found",
+                        heading: "Not Found",
+                        message: "Waiting for OAuth callback at \(callbackPath)."
+                    )
+                ),
+                nil
             )
-            return nil
         }
 
         let protectedKeys: Set<String> = ["state", "code", "error", "error_description"]
         var queryMap: [String: String] = [:]
         for item in components.queryItems ?? [] {
             if protectedKeys.contains(item.name), queryMap[item.name] != nil {
-                sendHTTPResponse(
-                    to: clientFD,
-                    wakeupReadFD: wakeupReadFD,
-                    deadline: probeSendDeadline(),
-                    statusLine: "400 Bad Request",
-                    htmlBody: Self.htmlPage(
-                        title: "Invalid Callback Parameters",
-                        heading: "Duplicate OAuth Parameters",
-                        message: "The callback request contained duplicate OAuth parameters."
-                    )
+                return (
+                    Self.buildHTTPResponseData(
+                        statusLine: "400 Bad Request",
+                        htmlBody: Self.htmlPage(
+                            title: "Invalid Callback Parameters",
+                            heading: "Duplicate OAuth Parameters",
+                            message: "The callback request contained duplicate OAuth parameters."
+                        )
+                    ),
+                    nil
                 )
-                return nil
             }
             queryMap[item.name] = item.value ?? ""
         }
 
         // RFC 6749 §4.1.2.1 & §10.12: validate CSRF `state` BEFORE processing `error=` or `code=`.
         guard let returnedState = queryMap["state"] else {
-            // Unauthenticated probe without a `state` parameter: reject with 400 and keep waiting
-            // so cross-origin probes cannot abort the user's in-progress login or spoof errors.
-            sendHTTPResponse(
-                to: clientFD,
-                wakeupReadFD: wakeupReadFD,
-                deadline: probeSendDeadline(),
-                statusLine: "400 Bad Request",
-                htmlBody: Self.htmlPage(
-                    title: "Sign-In Security Check Failed",
-                    heading: "Missing OAuth State",
-                    message: "The sign-in callback is missing the required state parameter."
-                )
+            return (
+                Self.buildHTTPResponseData(
+                    statusLine: "400 Bad Request",
+                    htmlBody: Self.htmlPage(
+                        title: "Sign-In Security Check Failed",
+                        heading: "Missing OAuth State",
+                        message: "The sign-in callback is missing the required state parameter."
+                    )
+                ),
+                nil
             )
-            return nil
         }
 
         guard Self.constantTimeEquals(returnedState, expectedState) else {
-            sendHTTPResponse(
-                to: clientFD,
-                wakeupReadFD: wakeupReadFD,
-                deadline: finalSendDeadline(),
-                statusLine: "400 Bad Request",
-                htmlBody: Self.htmlPage(
-                    title: "Sign-In Security Check Failed",
-                    heading: "OAuth State Mismatch",
-                    message: "The sign-in state parameter did not match. Please close this tab and try again in TubeGuide."
-                )
+            return (
+                Self.buildHTTPResponseData(
+                    statusLine: "400 Bad Request",
+                    htmlBody: Self.htmlPage(
+                        title: "Sign-In Security Check Failed",
+                        heading: "OAuth State Mismatch",
+                        message: "The sign-in state parameter did not match. Please close this tab and try again in TubeGuide."
+                    )
+                ),
+                .failure(DomainError.authenticationFailed("OAuth state parameter mismatch."))
             )
-            return .failure(DomainError.authenticationFailed("OAuth state parameter mismatch."))
         }
 
         if let oauthError = queryMap["error"], !oauthError.isEmpty {
@@ -539,47 +646,64 @@ public final class LoopbackOAuthServer: @unchecked Sendable {
             } else {
                 detail = oauthError
             }
-            sendHTTPResponse(
-                to: clientFD,
-                wakeupReadFD: wakeupReadFD,
-                deadline: finalSendDeadline(),
-                statusLine: "200 OK",
-                htmlBody: Self.htmlPage(
-                    title: "Sign-In Cancelled",
-                    heading: "Google Sign-In Did Not Complete",
-                    message: "Google returned an error (\(detail)). You may close this window and retry from TubeGuide."
-                )
+            return (
+                Self.buildHTTPResponseData(
+                    statusLine: "200 OK",
+                    htmlBody: Self.htmlPage(
+                        title: "Sign-In Cancelled",
+                        heading: "Google Sign-In Did Not Complete",
+                        message: "Google returned an error (\(detail)). You may close this window and retry from TubeGuide."
+                    )
+                ),
+                .failure(DomainError.authenticationFailed("OAuth authorization error: \(detail)"))
             )
-            return .failure(DomainError.authenticationFailed("OAuth authorization error: \(detail)"))
         }
 
         guard let code = queryMap["code"], !code.isEmpty else {
-            sendHTTPResponse(
-                to: clientFD,
-                wakeupReadFD: wakeupReadFD,
-                deadline: finalSendDeadline(),
-                statusLine: "400 Bad Request",
-                htmlBody: Self.htmlPage(
-                    title: "Missing Authorization Code",
-                    heading: "Authorization Code Missing",
-                    message: "Google did not return an authorization code. Please close this tab and try again."
-                )
+            return (
+                Self.buildHTTPResponseData(
+                    statusLine: "400 Bad Request",
+                    htmlBody: Self.htmlPage(
+                        title: "Missing Authorization Code",
+                        heading: "Authorization Code Missing",
+                        message: "Google did not return an authorization code. Please close this tab and try again."
+                    )
+                ),
+                .failure(DomainError.authenticationFailed("OAuth callback missing authorization code."))
             )
-            return .failure(DomainError.authenticationFailed("OAuth callback missing authorization code."))
         }
 
-        sendHTTPResponse(
-            to: clientFD,
-            wakeupReadFD: wakeupReadFD,
-            deadline: finalSendDeadline(),
-            statusLine: "200 OK",
-            htmlBody: Self.htmlPage(
-                title: "TubeGuide Sign-In Complete",
-                heading: "Signed In to TubeGuide",
-                message: "Authorization succeeded. You may close this browser tab and return to TubeGuide."
-            )
+        return (
+            Self.buildHTTPResponseData(
+                statusLine: "200 OK",
+                htmlBody: Self.htmlPage(
+                    title: "TubeGuide Sign-In Complete",
+                    heading: "Signed In to TubeGuide",
+                    message: "Authorization succeeded. You may close this browser tab and return to TubeGuide."
+                )
+            ),
+            .success(code)
         )
-        return .success(code)
+    }
+
+    private static func buildHTTPResponseData(statusLine: String, htmlBody: String) -> Data {
+        let bodyData = Data(htmlBody.utf8)
+        let headers = [
+            "HTTP/1.1 \(statusLine)",
+            "Content-Type: text/html; charset=utf-8",
+            "Content-Length: \(bodyData.count)",
+            "Cache-Control: no-store",
+            "Referrer-Policy: no-referrer",
+            "X-Content-Type-Options: nosniff",
+            "X-Frame-Options: DENY",
+            "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+            "Connection: close",
+            "",
+            ""
+        ].joined(separator: "\r\n")
+        var responseData = Data(headers.utf8)
+        responseData.append(bodyData)
+        return responseData
     }
 
     private func isAllowedHostHeader(_ rawHost: String?) -> Bool {
@@ -726,170 +850,6 @@ public final class LoopbackOAuthServer: @unchecked Sendable {
         if wakeupWriteFD >= 0 {
             Darwin.close(wakeupWriteFD)
             wakeupWriteFD = -1
-        }
-    }
-
-    private func readHTTPRequestHeaders(
-        from clientFD: Int32,
-        wakeupReadFD: Int32,
-        deadline: TimeInterval
-    ) -> HeaderReadResult {
-        let maxHeaderBytes = 16_384
-        var buffer = Data()
-        var chunk = [UInt8](repeating: 0, count: 2048)
-        let headerTerminator = Data("\r\n\r\n".utf8)
-
-        while true {
-            if serverCloseReason() != nil {
-                return .closedByServer
-            }
-
-            let remainingSec = deadline - ProcessInfo.processInfo.systemUptime
-            if remainingSec <= 0 {
-                return .incomplete
-            }
-
-            let pollTimeoutMs = Int32(min(max(1, Int(min(remainingSec, 1.0) * 1000.0)), 200))
-            var pollFDs: [pollfd] = [
-                pollfd(fd: clientFD, events: Int16(POLLIN), revents: 0),
-                pollfd(fd: wakeupReadFD, events: Int16(POLLIN), revents: 0)
-            ]
-
-            let ready = pollFDs.withUnsafeMutableBufferPointer { pollBuffer in
-                Darwin.poll(pollBuffer.baseAddress, nfds_t(pollBuffer.count), pollTimeoutMs)
-            }
-
-            if ready < 0 {
-                if errno == EINTR {
-                    continue
-                }
-                return .incomplete
-            }
-
-            if ready == 0 {
-                continue
-            }
-
-            if (pollFDs[1].revents & Int16(POLLIN | POLLERR | POLLHUP | POLLNVAL)) != 0 {
-                return .closedByServer
-            }
-
-            if (pollFDs[0].revents & Int16(POLLERR | POLLNVAL)) != 0 {
-                return .incomplete
-            }
-
-            if (pollFDs[0].revents & Int16(POLLIN | POLLHUP)) != 0 {
-                let remainingCapacity = maxHeaderBytes - buffer.count
-                guard remainingCapacity > 0 else {
-                    return .tooLarge
-                }
-                let toRead = min(chunk.count, remainingCapacity)
-                let bytesRead = Darwin.recv(clientFD, &chunk, toRead, 0)
-                if bytesRead > 0 {
-                    buffer.append(contentsOf: chunk[0..<bytesRead])
-                    if let terminatorRange = buffer.range(of: headerTerminator) {
-                        return .complete(Data(buffer[..<terminatorRange.lowerBound]))
-                    }
-                    if buffer.count >= maxHeaderBytes {
-                        return .tooLarge
-                    }
-                } else if bytesRead == 0 {
-                    return .incomplete
-                } else {
-                    let err = errno
-                    if err == EINTR {
-                        continue
-                    }
-                    if (err == EAGAIN || err == EWOULDBLOCK) && (pollFDs[0].revents & Int16(POLLHUP)) == 0 {
-                        continue
-                    }
-                    return .incomplete
-                }
-            }
-        }
-    }
-
-    private func sendHTTPResponse(
-        to clientFD: Int32,
-        wakeupReadFD: Int32,
-        deadline: TimeInterval,
-        statusLine: String,
-        htmlBody: String
-    ) {
-        let bodyData = Data(htmlBody.utf8)
-        let headers = [
-            "HTTP/1.1 \(statusLine)",
-            "Content-Type: text/html; charset=utf-8",
-            "Content-Length: \(bodyData.count)",
-            "Cache-Control: no-store",
-            "Referrer-Policy: no-referrer",
-            "X-Content-Type-Options: nosniff",
-            "X-Frame-Options: DENY",
-            "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
-            "Connection: close",
-            "",
-            ""
-        ].joined(separator: "\r\n")
-
-        var responseData = Data(headers.utf8)
-        responseData.append(bodyData)
-
-        responseData.withUnsafeBytes { rawBuffer in
-            guard let baseAddress = rawBuffer.baseAddress else { return }
-            var totalSent = 0
-            while totalSent < rawBuffer.count {
-                if serverCloseReason() != nil {
-                    break
-                }
-
-                let remainingSec = deadline - ProcessInfo.processInfo.systemUptime
-                if remainingSec <= 0 {
-                    break
-                }
-
-                let pollTimeoutMs = Int32(min(max(1, Int(min(remainingSec, 1.0) * 1000.0)), 200))
-                var pollFDs: [pollfd] = [
-                    pollfd(fd: clientFD, events: Int16(POLLOUT), revents: 0),
-                    pollfd(fd: wakeupReadFD, events: Int16(POLLIN), revents: 0)
-                ]
-
-                let ready = pollFDs.withUnsafeMutableBufferPointer { pollBuffer in
-                    Darwin.poll(pollBuffer.baseAddress, nfds_t(pollBuffer.count), pollTimeoutMs)
-                }
-
-                if ready < 0 {
-                    if errno == EINTR {
-                        continue
-                    }
-                    break
-                }
-                if ready == 0 {
-                    continue
-                }
-                if (pollFDs[1].revents & Int16(POLLIN | POLLERR | POLLHUP | POLLNVAL)) != 0 {
-                    break
-                }
-                if (pollFDs[0].revents & Int16(POLLERR | POLLHUP | POLLNVAL)) != 0 {
-                    break
-                }
-                guard (pollFDs[0].revents & Int16(POLLOUT)) != 0 else {
-                    continue
-                }
-
-                let sent = Darwin.send(
-                    clientFD,
-                    baseAddress.advanced(by: totalSent),
-                    rawBuffer.count - totalSent,
-                    0
-                )
-                if sent > 0 {
-                    totalSent += sent
-                } else if sent < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
-                    continue
-                } else {
-                    break
-                }
-            }
         }
     }
 

@@ -344,6 +344,9 @@ public struct PlayerHoverHUDOverlay: View {
             localAllowReplay = false
             copiedFeedback = false
         }
+        .onDisappear {
+            controller.dismissAllMenus()
+        }
         .alert(
             moderationAlertTitle,
             isPresented: moderationAlertPresentedBinding,
@@ -362,10 +365,11 @@ public struct PlayerHoverHUDOverlay: View {
     }
 
     private func handleVideoSurfaceTap() {
-        if controller.isSkipMenuPresented || controller.isOverflowMenuPresented || controller.isBlockMenuPresented {
-            controller.setSkipMenuPresented(false)
-            controller.setOverflowMenuPresented(false)
-            controller.setBlockMenuPresented(false)
+        if controller.isSkipMenuPresented
+            || controller.isOverflowMenuPresented
+            || controller.isBlockMenuPresented
+            || controller.isAirPlayMenuPresented {
+            controller.dismissAllMenus()
             return
         }
         let nextSymbol = guideViewModel.telemetry.isPlaying ? "pause.fill" : "play.fill"

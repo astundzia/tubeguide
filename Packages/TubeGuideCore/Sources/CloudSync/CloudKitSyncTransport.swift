@@ -1,9 +1,10 @@
 import CloudKit
 import Foundation
+import MachO
 import Security
 import TubeGuideDomain
 
-/// Checks whether the current process carries the macOS iCloud CloudKit entitlements required
+/// Checks whether the current process carries the iCloud CloudKit entitlements required
 /// to instantiate `CKContainer(identifier:)` safely without triggering an uncaught Obj-C exception.
 internal enum CloudKitEntitlementChecker {
     static func hasCloudKitEntitlement(
@@ -43,11 +44,164 @@ internal enum CloudKitEntitlementChecker {
         let containers = (containersValue as? [String]) ?? []
         return containers.contains(containerIdentifier) || containers.contains("*")
         #else
-        // tvOS/iOS apps run inside signed containers and do not expose SecTask APIs;
-        // defer directly to the signed CloudKit container.
-        _ = containerIdentifier
-        return true
+        // tvOS/iOS do not expose SecTask APIs. Inspect the main executable's embedded entitlements
+        // (__TEXT,__entitlements on Simulator, LC_CODE_SIGNATURE on device) and mobileprovision so
+        // unsigned/Simulator or free personal-team builds return `false` instead of crashing with CKException.
+        guard let bundleId = Bundle.main.bundleIdentifier, !bundleId.isEmpty else {
+            return false
+        }
+        if let sectionData = readMachOEntitlementsSection() {
+            return entitlementsPlistGrantsCloudKit(sectionData, containerIdentifier: containerIdentifier)
+        }
+        if let executableURL = Bundle.main.executableURL,
+           let codeSigPlist = readCodeSignatureEntitlements(fromExecutableURL: executableURL) {
+            return entitlementsPlistGrantsCloudKit(codeSigPlist, containerIdentifier: containerIdentifier)
+        }
+        if let profileURL = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"),
+           let profileData = try? Data(contentsOf: profileURL) {
+            return mobileProvisionGrantsCloudKit(profileData, containerIdentifier: containerIdentifier)
+        }
+        return false
         #endif
+    }
+
+    /// Reads the `__TEXT,__entitlements` section from the main Mach-O image (used on Simulators
+    /// and binaries with embedded XML entitlements).
+    internal static func readMachOEntitlementsSection() -> Data? {
+        guard let rawHeader = _dyld_get_image_header(0) else { return nil }
+        let headerPtr = UnsafeRawPointer(rawHeader).assumingMemoryBound(to: mach_header_64.self)
+        guard headerPtr.pointee.magic == MH_MAGIC_64 else { return nil }
+        var sectionSize: UInt = 0
+        guard let bytes = getsectiondata(headerPtr, "__TEXT", "__entitlements", &sectionSize),
+              sectionSize > 0 else {
+            return nil
+        }
+        return Data(bytes: bytes, count: Int(sectionSize))
+    }
+
+    /// Parses an XML or binary entitlements property list and verifies that both CloudKit
+    /// (`com.apple.developer.icloud-services`) and `containerIdentifier` are granted.
+    internal static func entitlementsPlistGrantsCloudKit(
+        _ plistData: Data,
+        containerIdentifier: String
+    ) -> Bool {
+        guard let dict = try? PropertyListSerialization.propertyList(
+            from: plistData,
+            options: [],
+            format: nil
+        ) as? [String: Any] else {
+            return false
+        }
+        return entitlementsDictionaryGrantsCloudKit(dict, containerIdentifier: containerIdentifier)
+    }
+
+    /// Parses an `embedded.mobileprovision` CMS container by locating the embedded `<plist>...</plist>`
+    /// payload and inspecting its `Entitlements` dictionary.
+    internal static func mobileProvisionGrantsCloudKit(
+        _ profileData: Data,
+        containerIdentifier: String
+    ) -> Bool {
+        guard let startTag = "<plist".data(using: .utf8),
+              let endTag = "</plist>".data(using: .utf8),
+              let startRange = profileData.range(of: startTag),
+              let endRange = profileData.range(of: endTag, in: startRange.lowerBound..<profileData.endIndex) else {
+            return false
+        }
+        let plistSlice = profileData[startRange.lowerBound..<endRange.upperBound]
+        guard let root = try? PropertyListSerialization.propertyList(
+            from: Data(plistSlice),
+            options: [],
+            format: nil
+        ) as? [String: Any],
+              let entitlements = root["Entitlements"] as? [String: Any] else {
+            return false
+        }
+        return entitlementsDictionaryGrantsCloudKit(entitlements, containerIdentifier: containerIdentifier)
+    }
+
+    /// Extracts the `CS_MAGIC_EMBEDDED_ENTITLEMENTS` (`0xfade7171`) XML plist blob from a raw
+    /// Apple code-signature SuperBlob (`0xfade0cc0`) buffer.
+    internal static func extractEntitlementsFromCodeSignature(_ signatureData: Data) -> Data? {
+        guard signatureData.count >= 12 else { return nil }
+        let superBlobMagic = readBigEndianUInt32(signatureData, offset: 0)
+        guard superBlobMagic == 0xFADE_0CC0 else { return nil }
+        let blobCount = Int(readBigEndianUInt32(signatureData, offset: 8))
+        guard blobCount > 0, blobCount <= 64 else { return nil }
+
+        for idx in 0..<blobCount {
+            let indexOffset = 12 + idx * 8
+            guard indexOffset + 8 <= signatureData.count else { break }
+            let blobOffset = Int(readBigEndianUInt32(signatureData, offset: indexOffset + 4))
+            guard blobOffset >= 0, blobOffset + 8 <= signatureData.count else { continue }
+            let blobMagic = readBigEndianUInt32(signatureData, offset: blobOffset)
+            let blobLength = Int(readBigEndianUInt32(signatureData, offset: blobOffset + 4))
+            if blobMagic == 0xFADE_7171,
+               blobLength > 8,
+               blobOffset + blobLength <= signatureData.count {
+                return Data(signatureData[(blobOffset + 8)..<(blobOffset + blobLength)])
+            }
+        }
+        return nil
+    }
+
+    private static func readCodeSignatureEntitlements(fromExecutableURL url: URL) -> Data? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        guard let headerData = try? handle.read(upToCount: MemoryLayout<mach_header_64>.size),
+              headerData.count == MemoryLayout<mach_header_64>.size else {
+            return nil
+        }
+        let magic = headerData.withUnsafeBytes { $0.load(as: UInt32.self) }
+        guard magic == MH_MAGIC_64 else { return nil }
+        let ncmds = headerData.withUnsafeBytes { $0.load(fromByteOffset: 16, as: UInt32.self) }
+        let sizeofcmds = headerData.withUnsafeBytes { $0.load(fromByteOffset: 20, as: UInt32.self) }
+        guard ncmds > 0, sizeofcmds > 0, sizeofcmds <= 2 * 1024 * 1024 else { return nil }
+        guard let commandsData = try? handle.read(upToCount: Int(sizeofcmds)),
+              commandsData.count == Int(sizeofcmds) else {
+            return nil
+        }
+
+        var cursor = 0
+        for _ in 0..<ncmds {
+            guard cursor + 8 <= commandsData.count else { break }
+            let cmd = commandsData.withUnsafeBytes { $0.load(fromByteOffset: cursor, as: UInt32.self) }
+            let cmdSize = Int(commandsData.withUnsafeBytes { $0.load(fromByteOffset: cursor + 4, as: UInt32.self) })
+            guard cmdSize >= 8, cursor + cmdSize <= commandsData.count else { break }
+            if cmd == UInt32(LC_CODE_SIGNATURE), cmdSize >= 16 {
+                let dataOffset = UInt64(commandsData.withUnsafeBytes { $0.load(fromByteOffset: cursor + 8, as: UInt32.self) })
+                let dataSize = Int(commandsData.withUnsafeBytes { $0.load(fromByteOffset: cursor + 12, as: UInt32.self) })
+                guard dataSize > 0, dataSize <= 4 * 1024 * 1024 else { return nil }
+                try? handle.seek(toOffset: dataOffset)
+                guard let sigData = try? handle.read(upToCount: dataSize),
+                      sigData.count == dataSize else {
+                    return nil
+                }
+                return extractEntitlementsFromCodeSignature(sigData)
+            }
+            cursor += cmdSize
+        }
+        return nil
+    }
+
+    private static func entitlementsDictionaryGrantsCloudKit(
+        _ dict: [String: Any],
+        containerIdentifier: String
+    ) -> Bool {
+        let services = (dict["com.apple.developer.icloud-services"] as? [String]) ?? []
+        let hasCloudKitService = services.contains {
+            $0.caseInsensitiveCompare("CloudKit") == .orderedSame
+        }
+        guard hasCloudKitService else { return false }
+        let containers = (dict["com.apple.developer.icloud-container-identifiers"] as? [String]) ?? []
+        return containers.contains(containerIdentifier) || containers.contains("*")
+    }
+
+    private static func readBigEndianUInt32(_ data: Data, offset: Int) -> UInt32 {
+        let b0 = UInt32(data[data.startIndex + offset]) << 24
+        let b1 = UInt32(data[data.startIndex + offset + 1]) << 16
+        let b2 = UInt32(data[data.startIndex + offset + 2]) << 8
+        let b3 = UInt32(data[data.startIndex + offset + 3])
+        return b0 | b1 | b2 | b3
     }
 }
 
@@ -81,6 +235,9 @@ public actor CloudKitSyncTransport: CloudSyncTransport {
     /// Server-winning LWW conflict records captured during `pushRecords`, preserved across engine
     /// re-hydration and delivered on the next successful `pullRecords`.
     private var pendingConflictWinnersByName: [String: CloudSyncRecordEnvelope] = [:]
+    /// FIFO serialization tail ensuring concurrent `pushRecords` and `pullRecords` never interleave
+    /// or invalidate an active `CKSyncEngine` mid-operation.
+    private var pendingOperationTail: Task<Void, Never>?
 
     public init(
         containerIdentifier: String = ConfigConstants.cloudKitContainerId,
@@ -107,8 +264,67 @@ public actor CloudKitSyncTransport: CloudSyncTransport {
         self.entitlementCheck = entitlementCheck
     }
 
+    internal static func classifyAccountStatus(_ status: CKAccountStatus) -> AccountAvailabilityState {
+        switch status {
+        case .available:
+            return .available
+        case .temporarilyUnavailable, .couldNotDetermine:
+            return .transientError
+        case .noAccount, .restricted:
+            return .unavailable
+        @unknown default:
+            return .transientError
+        }
+    }
+
+    internal static func isEmptyZoneFetchError(_ error: Error) -> Bool {
+        guard let ckError = error as? CKError else { return false }
+        return ckError.code == .zoneNotFound || ckError.code == .userDeletedZone
+    }
+
     internal func hasCloudKitEntitlement() -> Bool {
         entitlementCheck(containerIdentifier)
+    }
+
+    internal func inspectCachedBackupSummary(mergingWith driveSummary: CloudBackupSummary?) async -> CloudBackupSummary? {
+        var allRecords = preservedCachedServerRecords
+        if let bridge = delegateBridge {
+            for (recordID, record) in await bridge.snapshotCachedServerRecords() {
+                allRecords[recordID] = record
+            }
+        }
+        guard !allRecords.isEmpty else { return driveSummary }
+        var themeCount = 0
+        var watchCount = 0
+        var blockedCount = 0
+        var hasSettings = false
+        var latestAt: Int?
+        for record in allRecords.values {
+            guard let env = try? mapper.decodeSupportedEnvelope(from: record) else { continue }
+            latestAt = max(latestAt ?? env.updatedAt, env.updatedAt)
+            guard !env.isDeleted else { continue }
+            switch env.payload {
+            case .theme: themeCount += 1
+            case .watchLedger: watchCount += 1
+            case .blockedChannel(_, _, let isBlocked) where isBlocked: blockedCount += 1
+            case .settings: hasSettings = true
+            default: break
+            }
+        }
+        let mergedUpdatedAt = max(latestAt ?? 0, driveSummary?.lastUpdatedAt ?? 0)
+        return CloudBackupSummary(
+            backendName: "iCloud CloudKit",
+            themeCount: max(themeCount, driveSummary?.themeCount ?? 0),
+            watchHistoryCount: max(watchCount, driveSummary?.watchHistoryCount ?? 0),
+            blockedChannelCount: max(blockedCount, driveSummary?.blockedChannelCount ?? 0),
+            hasSettings: hasSettings || (driveSummary?.hasSettings ?? false),
+            hasOAuthClientConfig: driveSummary?.hasOAuthClientConfig ?? false,
+            hasSyncedAuthSession: driveSummary?.hasSyncedAuthSession ?? false,
+            syncedMediaCookieCount: driveSummary?.syncedMediaCookieCount ?? 0,
+            guideSnapshotSlotCount: driveSummary?.guideSnapshotSlotCount ?? 0,
+            guideSnapshotGeneratedAt: driveSummary?.guideSnapshotGeneratedAt,
+            lastUpdatedAt: mergedUpdatedAt == 0 ? nil : mergedUpdatedAt
+        )
     }
 
     internal func accountAvailabilityState() async -> AccountAvailabilityState {
@@ -118,10 +334,25 @@ public actor CloudKitSyncTransport: CloudSyncTransport {
         do {
             let activeContainer = try resolveContainer()
             let status = try await activeContainer.accountStatus()
-            return status == .available ? .available : .unavailable
+            return Self.classifyAccountStatus(status)
         } catch {
             return .transientError
         }
+    }
+
+    private func runSerialized<T: Sendable>(
+        _ operation: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
+        let previous = pendingOperationTail
+        let task = Task<T, Error> {
+            _ = await previous?.value
+            try Task.checkCancellation()
+            return try await operation()
+        }
+        pendingOperationTail = Task {
+            _ = try? await task.value
+        }
+        return try await task.value
     }
 
     // MARK: - CloudSyncTransport
@@ -131,6 +362,12 @@ public actor CloudKitSyncTransport: CloudSyncTransport {
     }
 
     public func pushRecords(_ records: [CloudSyncRecordEnvelope]) async throws {
+        try await runSerialized {
+            try await self.performPushRecords(records)
+        }
+    }
+
+    private func performPushRecords(_ records: [CloudSyncRecordEnvelope]) async throws {
         guard entitlementCheck(containerIdentifier) else {
             throw DomainError.syncError(
                 "iCloud CloudKit entitlement is unavailable for container '\(containerIdentifier)'."
@@ -167,16 +404,23 @@ public actor CloudKitSyncTransport: CloudSyncTransport {
         var consecutiveStalls = 0
         var previousRemainingCount = Int.max
 
+        func clearUnsentStagedState() async {
+            await bridge.clearOutgoingEnvelopes(for: stagedRecordIDs)
+            engine.state.remove(pendingRecordZoneChanges: pendingZoneChanges)
+        }
+
         for _ in 0..<maxTotalIterations {
             do {
                 try await engine.sendChanges(options)
             } catch {
                 _ = await absorbConflictWinners(from: bridge)
+                await clearUnsentStagedState()
                 throw Self.wrapSyncError(error, context: "pushRecords")
             }
 
             if let sendError = await bridge.takeLastSendError() {
                 _ = await absorbConflictWinners(from: bridge)
+                await clearUnsentStagedState()
                 throw Self.wrapSyncError(sendError, context: "pushRecords")
             }
 
@@ -204,6 +448,7 @@ public actor CloudKitSyncTransport: CloudSyncTransport {
             options.scope.contains($0)
         }
         if !remainingForZone.isEmpty {
+            await clearUnsentStagedState()
             throw DomainError.syncError(
                 "CloudKit pushRecords left \(remainingForZone.count) pending record(s) unsent in zone '\(mapper.zoneName)'."
             )
@@ -211,6 +456,7 @@ public actor CloudKitSyncTransport: CloudSyncTransport {
 
         let unsentStagedCount = await bridge.remainingOutgoingCount(for: stagedRecordIDs)
         if unsentStagedCount > 0 {
+            await clearUnsentStagedState()
             throw DomainError.syncError(
                 "CloudKit pushRecords did not confirm delivery of \(unsentStagedCount) record(s) in zone '\(mapper.zoneName)'."
             )
@@ -224,6 +470,12 @@ public actor CloudKitSyncTransport: CloudSyncTransport {
     }
 
     public func pullRecords(sinceToken: Data?) async throws -> (records: [CloudSyncRecordEnvelope], nextToken: Data?) {
+        try await runSerialized {
+            try await self.performPullRecords(sinceToken: sinceToken)
+        }
+    }
+
+    private func performPullRecords(sinceToken: Data?) async throws -> (records: [CloudSyncRecordEnvelope], nextToken: Data?) {
         guard entitlementCheck(containerIdentifier) else {
             throw DomainError.syncError(
                 "iCloud CloudKit entitlement is unavailable for container '\(containerIdentifier)'."
@@ -243,13 +495,25 @@ public actor CloudKitSyncTransport: CloudSyncTransport {
             let options = CKSyncEngine.FetchChangesOptions(scope: .zoneIDs([mapper.zoneID]))
             try await engine.fetchChanges(options)
         } catch {
-            await invalidateEngineAfterFailedPull()
-            throw Self.wrapSyncError(error, context: "pullRecords")
+            if Self.isEmptyZoneFetchError(error) {
+                engine.state.add(pendingDatabaseChanges: [.saveZone(mapper.makeRecordZone())])
+                hasQueuedZoneCreation = true
+                await bridge.clearCachedServerRecords(inZone: mapper.zoneID)
+            } else {
+                await invalidateEngineAfterFailedPull()
+                throw Self.wrapSyncError(error, context: "pullRecords")
+            }
         }
 
         if let fetchError = await bridge.takeLastFetchError() {
-            await invalidateEngineAfterFailedPull()
-            throw Self.wrapSyncError(fetchError, context: "pullRecords")
+            if Self.isEmptyZoneFetchError(fetchError) {
+                engine.state.add(pendingDatabaseChanges: [.saveZone(mapper.makeRecordZone())])
+                hasQueuedZoneCreation = true
+                await bridge.clearCachedServerRecords(inZone: mapper.zoneID)
+            } else {
+                await invalidateEngineAfterFailedPull()
+                throw Self.wrapSyncError(fetchError, context: "pullRecords")
+            }
         }
 
         let fetchedEnvelopes = await bridge.drainFetchedEnvelopes()
@@ -264,7 +528,7 @@ public actor CloudKitSyncTransport: CloudSyncTransport {
         var mergedByName = pendingConflictWinnersByName
         for envelope in fetchedEnvelopes {
             if let existing = mergedByName[envelope.recordName],
-               existing.updatedAt > envelope.updatedAt {
+               !envelope.winsLWW(over: existing) {
                 continue
             }
             mergedByName[envelope.recordName] = envelope
@@ -395,7 +659,7 @@ public actor CloudKitSyncTransport: CloudSyncTransport {
         let winners = await bridge.drainConflictWinningServerEnvelopes()
         for envelope in winners {
             if let existing = pendingConflictWinnersByName[envelope.recordName],
-               existing.updatedAt > envelope.updatedAt {
+               !envelope.winsLWW(over: existing) {
                 continue
             }
             pendingConflictWinnersByName[envelope.recordName] = envelope
@@ -441,6 +705,16 @@ private actor SyncEngineDelegateBridge: CKSyncEngineDelegate {
 
     func stageOutgoingEnvelope(_ envelope: CloudSyncRecordEnvelope, for recordID: CKRecord.ID) {
         outgoingEnvelopes[recordID] = envelope
+    }
+
+    func clearOutgoingEnvelopes(for recordIDs: [CKRecord.ID]) {
+        for recordID in recordIDs {
+            outgoingEnvelopes.removeValue(forKey: recordID)
+        }
+    }
+
+    func clearCachedServerRecords(inZone zoneID: CKRecordZone.ID) {
+        cachedServerRecords = cachedServerRecords.filter { $0.key.zoneID != zoneID }
     }
 
     func remainingOutgoingCount(for recordIDs: [CKRecord.ID]) -> Int {
@@ -517,13 +791,19 @@ private actor SyncEngineDelegateBridge: CKSyncEngineDelegate {
             }
 
         case .fetchedRecordZoneChanges(let changes):
+            var supersededPending: [CKSyncEngine.PendingRecordZoneChange] = []
             for modification in changes.modifications {
                 let record = modification.record
                 cachedServerRecords[record.recordID] = record
+                // Clear any stale staged outgoing write for this record so an aborted push can never
+                // overwrite the freshly fetched server record using its new recordChangeTag.
+                if outgoingEnvelopes.removeValue(forKey: record.recordID) != nil {
+                    supersededPending.append(.saveRecord(record.recordID))
+                }
                 do {
                     if let envelope = try mapper.decodeSupportedEnvelope(from: record) {
                         if let existing = fetchedEnvelopesByName[envelope.recordName],
-                           existing.updatedAt > envelope.updatedAt {
+                           !envelope.winsLWW(over: existing) {
                             continue
                         }
                         fetchedEnvelopesByName[envelope.recordName] = envelope
@@ -536,6 +816,9 @@ private actor SyncEngineDelegateBridge: CKSyncEngineDelegate {
                         lastFetchError = error
                     }
                 }
+            }
+            if !supersededPending.isEmpty {
+                syncEngine.state.remove(pendingRecordZoneChanges: supersededPending)
             }
 
         case .sentRecordZoneChanges(let sent):
@@ -558,16 +841,16 @@ private actor SyncEngineDelegateBridge: CKSyncEngineDelegate {
                     do {
                         if let serverEnvelope = try mapper.decodeSupportedEnvelope(from: serverRecord) {
                             if let localEnvelope,
-                               localEnvelope.updatedAt > serverEnvelope.updatedAt {
-                                // Local change is strictly newer: re-apply onto server record and retry.
+                               localEnvelope.winsLWW(over: serverEnvelope) {
+                                // Local change wins unified LWW: re-apply onto server record and retry.
                                 retryChanges.append(.saveRecord(serverRecord.recordID))
                             } else {
-                                // Server wins LWW (or matches identically): drop outgoing local write.
+                                // Server wins unified LWW (or matches identically): drop outgoing local write.
                                 outgoingEnvelopes.removeValue(forKey: serverRecord.recordID)
                                 if localEnvelope != serverEnvelope {
                                     if let existing = conflictWinningServerEnvelopesByName[serverEnvelope.recordName],
-                                       existing.updatedAt > serverEnvelope.updatedAt {
-                                        // Keep strictly newer buffered server winner.
+                                       !serverEnvelope.winsLWW(over: existing) {
+                                        // Keep winning buffered server envelope.
                                     } else {
                                         conflictWinningServerEnvelopesByName[serverEnvelope.recordName] = serverEnvelope
                                     }
@@ -607,11 +890,23 @@ private actor SyncEngineDelegateBridge: CKSyncEngineDelegate {
 
         case .didFetchRecordZoneChanges(let didFetchZone):
             if let error = didFetchZone.error {
-                lastFetchError = error
+                if CloudKitSyncTransport.isEmptyZoneFetchError(error) {
+                    // Brand-new iCloud account or purged zone: treat as empty zone and re-queue
+                    // zone creation so initial pull succeeds and subsequent push creates the zone.
+                    cachedServerRecords = cachedServerRecords.filter { $0.key.zoneID != didFetchZone.zoneID }
+                    syncEngine.state.add(pendingDatabaseChanges: [.saveZone(mapper.makeRecordZone())])
+                } else {
+                    lastFetchError = error
+                }
             }
 
-        case .fetchedDatabaseChanges,
-             .willFetchChanges,
+        case .fetchedDatabaseChanges(let dbChanges):
+            for deletion in dbChanges.deletions where deletion.zoneID == mapper.zoneID {
+                cachedServerRecords = cachedServerRecords.filter { $0.key.zoneID != deletion.zoneID }
+                syncEngine.state.add(pendingDatabaseChanges: [.saveZone(mapper.makeRecordZone())])
+            }
+
+        case .willFetchChanges,
              .willFetchRecordZoneChanges,
              .didFetchChanges,
              .willSendChanges,

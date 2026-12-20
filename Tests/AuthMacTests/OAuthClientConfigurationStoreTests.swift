@@ -266,4 +266,41 @@ struct OAuthClientConfigurationStoreTests {
             )
         }
     }
+
+    @Test("Rejects query/fragment injection, path traversal, and non-OAuth paths on Google OAuth endpoints")
+    func rejectsQueryFragmentAndArbitraryPathsOnOAuthEndpoints() {
+        let badAuthURLs = [
+            "https://accounts.google.com/o/oauth2/v2/auth?hd=evil.example",
+            "https://accounts.google.com/o/oauth2/v2/auth#frag",
+            "https://accounts.google.com/o/oauth2/../ServiceLogin",
+            "https://accounts.google.com/arbitrary/path"
+        ]
+        for raw in badAuthURLs {
+            #expect(throws: DomainError.self) {
+                _ = try OAuthClientConfigurationStore.validateAuthorizationEndpoint(URL(string: raw)!)
+            }
+        }
+
+        let badTokenURLs = [
+            "https://oauth2.googleapis.com/token?foo=bar",
+            "https://oauth2.googleapis.com/token#frag",
+            "https://www.googleapis.com/youtube/v3/channels",
+            "https://www.googleapis.com/oauth2/v4/../token"
+        ]
+        for raw in badTokenURLs {
+            #expect(throws: DomainError.self) {
+                _ = try OAuthClientConfigurationStore.validateTokenEndpoint(URL(string: raw)!)
+            }
+        }
+
+        let badDeviceURLs = [
+            "https://oauth2.googleapis.com/device/code?x=1",
+            "https://www.googleapis.com/arbitrary"
+        ]
+        for raw in badDeviceURLs {
+            #expect(throws: DomainError.self) {
+                _ = try TVDeviceAuthService.validateDeviceEndpoint(URL(string: raw)!)
+            }
+        }
+    }
 }

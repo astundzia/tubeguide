@@ -52,6 +52,15 @@ struct WebPlayerScriptsTests {
         #expect(injectedCSS.contains("#below"))
         #expect(injectedCSS.contains("#comments"))
         #expect(injectedCSS.contains(".ytp-chrome-top"))
+        #expect(injectedCSS.contains(".ytp-chrome-bottom"))
+        #expect(injectedCSS.contains(".ytp-chrome-controls"))
+        #expect(injectedCSS.contains(".ytp-progress-bar-container"))
+        #expect(injectedCSS.contains(".ytp-gradient-bottom"))
+        #expect(injectedCSS.contains(".ytp-bezel"))
+        #expect(injectedCSS.contains(".ytp-settings-menu"))
+        #expect(injectedCSS.contains(".ytp-contextmenu"))
+        #expect(injectedCSS.contains("pointer-events: none !important"))
+        #expect(!injectedCSS.contains(".ytp-caption-window-container"))
         #expect(injectedCSS.contains(".ytp-endscreen-content"))
         #expect(injectedCSS.contains(".ytp-ce-element"))
         #expect(injectedCSS.contains("#movie_player"))
@@ -701,6 +710,229 @@ struct WebPlayerScriptsTests {
             "message": "Liked video on YouTube."
         ])
         #expect(ratingEvent == .ratingResult(videoId: "dQw4w9WgXcQ", rating: .like, ok: true, message: "Liked video on YouTube."))
+    }
+
+    @Test("Throttled setInterval wall-clock delta does not emit false userScrub, while genuine jumps do")
+    func throttledIntervalWallClockDoesNotTriggerFalseUserScrub() throws {
+        let context = try makeMockDOMContext()
+        context.evaluateScript("""
+        var mockNow = 1000000;
+        Date.now = function() { return mockNow; };
+        window.__mockVideo.currentTime = 29.0;
+        window.__mockVideo.playbackRate = 1.0;
+        """)
+        context.evaluateScript(scripts.makeTelemetryAndControlBridgeScript())
+        #expect(context.exception == nil)
+
+        // Simulate WebKit throttling background setInterval to 3.0s while video plays 3.0s forward (29 -> 32).
+        context.evaluateScript("""
+        window.__postedMessages = [];
+        mockNow += 3000;
+        window.__mockVideo.currentTime = 32.0;
+        window.__tubeguidePlayer._pollTelemetry();
+        """)
+        let throttledEvents = try extractPostedMessages(from: context).compactMap {
+            WebPlayerScripts.parseBridgeMessage($0)
+        }
+        let falseScrub = throttledEvents.contains {
+            if case .userScrub = $0 { return true }
+            return false
+        }
+        #expect(falseScrub == false)
+
+        // Genuine user scrub forward by 25s in 250ms MUST emit userScrub.
+        context.evaluateScript("""
+        window.__postedMessages = [];
+        mockNow += 250;
+        window.__mockVideo.currentTime = 57.0;
+        window.__tubeguidePlayer._pollTelemetry();
+        """)
+        let realScrubEvents = try extractPostedMessages(from: context).compactMap {
+            WebPlayerScripts.parseBridgeMessage($0)
+        }
+        #expect(realScrubEvents.contains(.userScrub(timeSec: 57.0, videoId: "vid_mock_01")))
+    }
+
+    @Test("Quality enforcement, ad playback, hidden live badge, captions fallback, and explicit unmute behave safely")
+    func qualityGuardAdsHiddenLiveBadgeCaptionsFallbackAndExplicitUnmute() throws {
+        let context = try makeMockDOMContext()
+        context.evaluateScript("""
+        window.__captionTrackSet = null;
+        window.__captionModuleLoaded = false;
+        window.__mockPlayer.classList = {
+          _set: {},
+          add: function(c) { this._set[c] = true; },
+          remove: function(c) { delete this._set[c]; },
+          contains: function(c) { return Boolean(this._set[c]); }
+        };
+        window.__mockPlayer.loadModule = function(m) { if (m === 'captions') window.__captionModuleLoaded = true; };
+        window.__mockPlayer.getOption = function(m, k) {
+          if (m === 'captions' && k === 'tracklist') return [{ languageCode: 'en' }];
+          if (m === 'captions' && k === 'track') return window.__captionTrackSet;
+          return null;
+        };
+        window.__mockPlayer.setOption = function(m, k, v) {
+          if (m === 'captions' && k === 'track') window.__captionTrackSet = v;
+        };
+        var origQS = document.querySelector;
+        window.__isLiveTimeDisplay = false;
+        document.querySelector = function(sel) {
+          if (sel === '.ytp-time-display.ytp-live') {
+            return window.__isLiveTimeDisplay ? {} : null;
+          }
+          if (sel === '.ytp-live-badge') {
+            return {
+              offsetWidth: 0,
+              disabled: false,
+              style: { display: '' },
+              textContent: 'Live',
+              getAttribute: function() { return null; },
+              hasAttribute: function() { return false; }
+            };
+          }
+          if (sel === '.ytp-subtitles-button') {
+            // Hidden button whose click is a no-op and aria-pressed stays stale 'false' -> forces player API fallback
+            return { getAttribute: function() { return 'false'; }, click: function() {} };
+          }
+          return origQS(sel);
+        };
+        """)
+        context.evaluateScript(scripts.makeTelemetryAndControlBridgeScript())
+        context.evaluateScript(scripts.makeQualityEnforcementScript(quality: .hd1080Premium))
+        #expect(context.exception == nil)
+
+        // 1. Quality enforcement arms internal seek guard so immediate MSE `seeking` does NOT emit userScrub
+        context.evaluateScript("window.__postedMessages = []; window.__mockVideo._emit('seeking');")
+        let qualitySeekingEvents = try extractPostedMessages(from: context).compactMap {
+            WebPlayerScripts.parseBridgeMessage($0)
+        }
+        #expect(!qualitySeekingEvents.contains { if case .userScrub = $0 { return true }; return false })
+
+        // 2. Normal VOD with hidden `.ytp-live-badge` (`offsetWidth === 0`) MUST NOT falsely classify as live!
+        #expect(context.evaluateScript("window.__tubeguidePlayer.isLiveBroadcast()")?.toBool() == false)
+        // Actual live stream (`.ytp-time-display.ytp-live`) IS detected even while `.ytp-chrome-bottom` is hidden!
+        context.evaluateScript("window.__isLiveTimeDisplay = true;")
+        #expect(context.evaluateScript("window.__tubeguidePlayer.isLiveBroadcast()")?.toBool() == true)
+
+        // 3. Captions toggle falls back to player API AND telemetry reports `isCaptionsEnabled == true`
+        //    even when hidden `.ytp-subtitles-button` keeps stale `aria-pressed="false"`.
+        context.evaluateScript("window.__postedMessages = [];")
+        #expect(context.evaluateScript("window.__tubeguidePlayer.setCaptionsEnabled(true)")?.toBool() == true)
+        #expect(context.evaluateScript("window.__captionModuleLoaded")?.toBool() == true)
+        #expect(context.evaluateScript("window.__captionTrackSet.languageCode")?.toString() == "en")
+        let captionsTelemetry = try extractPostedMessages(from: context).compactMap { msg -> PlayerTelemetry? in
+            if case .telemetry(let t) = WebPlayerScripts.parseBridgeMessage(msg) { return t }
+            return nil
+        }.last
+        #expect(captionsTelemetry?.isCaptionsEnabled == true)
+
+        // 4. Ad-showing state sets `isAdPlaying: true` and suppresses `onSeeking` userScrub
+        context.evaluateScript("""
+        window.__postedMessages = [];
+        window.__tubeguideInternalSeekUntilMs = 0;
+        window.__mockPlayer.classList.add('ad-showing');
+        window.__mockVideo.currentTime = 5.0;
+        window.__mockVideo._emit('seeking');
+        window.__tubeguidePlayer._pollTelemetry();
+        """)
+        let adEvents = try extractPostedMessages(from: context).compactMap {
+            WebPlayerScripts.parseBridgeMessage($0)
+        }
+        #expect(!adEvents.contains { if case .userScrub = $0 { return true }; return false })
+        let adTelemetry = adEvents.compactMap { event -> PlayerTelemetry? in
+            if case .telemetry(let t) = event { return t }
+            return nil
+        }.last
+        #expect(adTelemetry?.isAdPlaying == true)
+
+        // 5. Explicit `setMuted(false)` clears `temporarySponsorMuted` so audio always restores
+        context.evaluateScript(WebPlayerScripts.makeTemporaryMuteJavaScript(muted: true))
+        #expect(context.evaluateScript("window.__mockVideo.muted")?.toBool() == true)
+        context.evaluateScript("window.__tubeguidePlayer.setMuted(false);")
+        #expect(context.evaluateScript("window.__mockVideo.muted")?.toBool() == false)
+    }
+
+    @Test("Ad completion never emits ended, hidden .ytp-error does not false-trigger unavailable, 1080p Premium formatId is not clobbered, and captions disable never wedges")
+    func adEndedHiddenErrorQualityFormatIdAndCaptionsDisable() throws {
+        let context = try makeMockDOMContext()
+        context.evaluateScript("""
+        window.__mockPlayer.classList = {
+          _set: {},
+          add: function(c) { this._set[c] = true; },
+          remove: function(c) { delete this._set[c]; },
+          contains: function(c) { return Boolean(this._set[c]); }
+        };
+        window.__mockPlayer.getAvailableQualityData = function() {
+          return [{ quality: 'hd1080', qualityLabel: '1080p60 Premium', isPlayable: true, formatId: 356 }];
+        };
+        window.__mockPlayer.getOption = function(m, k) {
+          if (m === 'captions' && k === 'track') return window.__captionTrackObj;
+          if (m === 'captions' && k === 'tracklist') return [{ languageCode: 'en' }];
+          return null;
+        };
+        window.__mockPlayer.setOption = function(m, k, v) {
+          if (m === 'captions' && k === 'track') window.__captionTrackObj = v;
+        };
+        window.__captionTrackObj = { languageCode: 'en' };
+        var hiddenErrNode = { hidden: true, textContent: 'Old hidden error', closest: function() { return null; } };
+        var staleCapBtn = {
+          getAttribute: function(a) { return a === 'aria-pressed' ? 'true' : null; },
+          click: function() {}
+        };
+        var origQS = document.querySelector;
+        document.querySelector = function(sel) {
+          if (sel === '.ytp-error') return hiddenErrNode;
+          if (sel === '.ytp-subtitles-button') return staleCapBtn;
+          return origQS(sel);
+        };
+        """)
+
+        let scripts = WebPlayerScripts()
+        context.evaluateScript(scripts.makeTelemetryAndControlBridgeScript())
+        context.evaluateScript(scripts.makeQualityEnforcementScript(quality: .hd1080Premium))
+        #expect(context.exception == nil)
+
+        // 1. 1080p Premium with formatId uses setPlaybackQualityRange(3 args) WITHOUT clobbering via setPlaybackQuality!
+        #expect(context.evaluateScript("window.__mockCalls.qualityRangeCalls.length")?.toInt32() == 1)
+        #expect(context.evaluateScript("window.__mockCalls.qualityCalls.length")?.toInt32() == 0)
+
+        // 2. Pre-roll ad ending MUST NOT emit `.ended` for the main video
+        context.evaluateScript("""
+        window.__postedMessages = [];
+        window.__mockPlayer.classList.add('ad-showing');
+        window.__mockVideo.ended = true;
+        window.__mockVideo._emit('ended');
+        window.__tubeguidePlayer._pollTelemetry();
+        """)
+        #expect(context.exception == nil)
+        let adEndedEvents = try extractPostedMessages(from: context).compactMap {
+            WebPlayerScripts.parseBridgeMessage($0)
+        }
+        #expect(!adEndedEvents.contains { if case .ended = $0 { return true }; return false })
+
+        // 3. Hidden `.ytp-error` node while paused MUST NOT trigger `isUnavailable: true`
+        context.evaluateScript("""
+        window.__postedMessages = [];
+        window.__mockPlayer.classList.remove('ad-showing');
+        window.__mockVideo.ended = false;
+        window.__mockVideo.paused = true;
+        window.__tubeguidePlayer._pollTelemetry();
+        """)
+        #expect(context.exception == nil)
+        let pausedTelemetry = try extractPostedMessages(from: context).compactMap { msg -> PlayerTelemetry? in
+            if case .telemetry(let t) = WebPlayerScripts.parseBridgeMessage(msg) { return t }
+            return nil
+        }.last
+        #expect(pausedTelemetry?.isUnavailable == false)
+
+        // 4. Disabling captions via player API (`track = {}`) MUST report `isCaptionsEnabled == false`
+        //    even when hidden `.ytp-subtitles-button` keeps stale `aria-pressed="true"`.
+        context.evaluateScript("window.__postedMessages = []; window.__tubeguidePlayer.setCaptionsEnabled(false);")
+        let disabledCapTelemetry = try extractPostedMessages(from: context).compactMap { msg -> PlayerTelemetry? in
+            if case .telemetry(let t) = WebPlayerScripts.parseBridgeMessage(msg) { return t }
+            return nil
+        }.last
+        #expect(disabledCapTelemetry?.isCaptionsEnabled == false)
     }
 
     private func extractPostedMessages(from context: JSContext) throws -> [[String: Any]] {

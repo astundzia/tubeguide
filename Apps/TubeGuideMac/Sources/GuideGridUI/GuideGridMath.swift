@@ -24,7 +24,7 @@ public struct TimelineWindow: Sendable, Equatable, Hashable {
         self.startUnix = startUnix
         self.endUnix = clampedEnd
         self.pointsPerMinute = safeZoom
-        if let totalWidth {
+        if let totalWidth, totalWidth.isFinite {
             self.totalWidth = max(0, totalWidth)
         } else {
             self.totalWidth = CGFloat((Double(clampedEnd - startUnix) / 60.0) * safeZoom)
@@ -101,12 +101,15 @@ public enum GuideGridMath: Sendable {
     }
 
     /// Computes a clipped horizontal frame `(x, width)` for a program slot within `window`.
+    /// When `maxEndX` is provided (e.g., the next adjacent slot's left edge), the slot width is
+    /// capped at `maxEndX - x` so short slots never overlap or hijack clicks from adjacent cells.
     /// Returns `nil` when the slot is invalid (`endTime <= startTime`) or completely outside `[window.startUnix, window.endUnix]`.
     public static func slotFrame(
         startTime: Int,
         endTime: Int,
         in window: TimelineWindow,
-        minimumWidth: CGFloat = 56
+        minimumWidth: CGFloat = 56,
+        maxEndX: CGFloat? = nil
     ) -> (x: CGFloat, width: CGFloat)? {
         guard endTime > startTime else { return nil }
         guard endTime > window.startUnix, startTime < window.endUnix else { return nil }
@@ -118,10 +121,16 @@ public enum GuideGridMath: Sendable {
         let x = xOffset(for: clippedStart, in: window)
         let rawEndX = xOffset(for: clippedEnd, in: window)
         let rawWidth = max(0, rawEndX - x)
-        let availableWidth = max(0, window.totalWidth - x)
+        let windowAvailableWidth = max(0, window.totalWidth - x)
+        let availableWidth: CGFloat
+        if let maxEndX, maxEndX.isFinite {
+            availableWidth = min(windowAvailableWidth, max(0, maxEndX - x))
+        } else {
+            availableWidth = windowAvailableWidth
+        }
         guard availableWidth > 0 else { return nil }
 
-        let enforcedMin = max(0, minimumWidth)
+        let enforcedMin = minimumWidth.isFinite ? max(0, minimumWidth) : 0
         let width = min(availableWidth, max(enforcedMin, rawWidth))
         guard width > 0 else { return nil }
 
@@ -132,14 +141,52 @@ public enum GuideGridMath: Sendable {
     public static func slotFrame(
         for slot: EPGSlot,
         in window: TimelineWindow,
-        minimumWidth: CGFloat = 56
+        minimumWidth: CGFloat = 56,
+        maxEndX: CGFloat? = nil
     ) -> (x: CGFloat, width: CGFloat)? {
         slotFrame(
             startTime: slot.startTime,
             endTime: slot.endTime,
             in: window,
-            minimumWidth: minimumWidth
+            minimumWidth: minimumWidth,
+            maxEndX: maxEndX
         )
+    }
+
+    /// Computes non-overlapping horizontal frames for an ordered row of slots, clamping each slot's
+    /// right edge against the next visible slot's start coordinate so ZStack cells never overlap.
+    public static func rowSlotFrames(
+        for slots: [EPGSlot],
+        in window: TimelineWindow,
+        minimumWidth: CGFloat = 56
+    ) -> [(slot: EPGSlot, x: CGFloat, width: CGFloat)] {
+        let visible = slots
+            .filter { $0.endTime > $0.startTime && $0.endTime > window.startUnix && $0.startTime < window.endUnix }
+            .sorted { lhs, rhs in
+                if lhs.startTime != rhs.startTime { return lhs.startTime < rhs.startTime }
+                return lhs.videoId < rhs.videoId
+            }
+        var frames: [(slot: EPGSlot, x: CGFloat, width: CGFloat)] = []
+        frames.reserveCapacity(visible.count)
+        for index in visible.indices {
+            let slot = visible[index]
+            let nextStartX: CGFloat?
+            if index + 1 < visible.count {
+                let nextClippedStart = max(visible[index + 1].startTime, window.startUnix)
+                nextStartX = xOffset(for: nextClippedStart, in: window)
+            } else {
+                nextStartX = nil
+            }
+            if let frame = slotFrame(
+                for: slot,
+                in: window,
+                minimumWidth: minimumWidth,
+                maxEndX: nextStartX
+            ) {
+                frames.append((slot: slot, x: frame.x, width: frame.width))
+            }
+        }
+        return frames
     }
 
     /// Generates all 30-minute (`1800s`) ruler marker timestamps inside `[window.startUnix, window.endUnix)`.

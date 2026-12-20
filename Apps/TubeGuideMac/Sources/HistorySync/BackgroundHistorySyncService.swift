@@ -37,7 +37,7 @@ public actor BackgroundHistorySyncService: SessionHistorySyncing {
     private var periodicTaskToken: UUID?
     private var inFlightSyncTask: Task<Int, Error>?
     private var inFlightSyncToken: UUID?
-    private var activeSyncWaiterIds: Set<UUID> = []
+    private var syncWaiters: [UUID: CheckedContinuation<Int, any Error>] = [:]
     private var lastSyncAt: Int?
     private var lastSyncedCount: Int = 0
     private var lastError: String?
@@ -90,36 +90,61 @@ public actor BackgroundHistorySyncService: SessionHistorySyncing {
     /// Returns the number of deduplicated history entries synced and persisted.
     @discardableResult
     public func syncWatchHistoryNow() async throws -> Int {
+        try await syncWatchHistoryNow(allowWhilePaused: false)
+    }
+
+    @discardableResult
+    public func syncWatchHistoryNow(allowWhilePaused: Bool) async throws -> Int {
         try Task.checkCancellation()
 
-        let task: Task<Int, Error>
+        if !allowWhilePaused {
+            let settings = (try? await store.fetchCurationSettings()) ?? CurationSettings()
+            guard settings.recordWatchHistory else {
+                return 0
+            }
+        }
+
         let token: UUID
-        if let existingTask = inFlightSyncTask, let existingToken = inFlightSyncToken {
-            task = existingTask
+        if let existingToken = inFlightSyncToken, inFlightSyncTask != nil {
             token = existingToken
         } else {
             let newToken = UUID()
+            inFlightSyncToken = newToken
             let newTask = Task<Int, Error> {
-                try await self.performSyncWatchHistoryNow(token: newToken)
+                do {
+                    let count = try await self.performSyncWatchHistoryNow(
+                        allowWhilePaused: allowWhilePaused
+                    )
+                    self.completeSyncWaiters(token: newToken, result: .success(count))
+                    return count
+                } catch {
+                    self.completeSyncWaiters(token: newToken, result: .failure(error))
+                    throw error
+                }
             }
             inFlightSyncTask = newTask
-            inFlightSyncToken = newToken
-            activeSyncWaiterIds.removeAll()
-            task = newTask
             token = newToken
         }
 
         let waiterId = UUID()
-        activeSyncWaiterIds.insert(waiterId)
-
-        defer {
-            releaseSyncWaiter(waiterId: waiterId, token: token)
-        }
-
         return try await withTaskCancellationHandler {
-            let syncedCount = try await task.value
-            try Task.checkCancellation()
-            return syncedCount
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Int, any Error>) in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    if inFlightSyncToken == token && syncWaiters.isEmpty {
+                        let task = inFlightSyncTask
+                        inFlightSyncTask = nil
+                        inFlightSyncToken = nil
+                        task?.cancel()
+                    }
+                    return
+                }
+                guard inFlightSyncToken == token, inFlightSyncTask != nil else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                syncWaiters[waiterId] = continuation
+            }
         } onCancel: {
             Task {
                 await self.cancelSyncWaiter(waiterId: waiterId, token: token)
@@ -127,19 +152,29 @@ public actor BackgroundHistorySyncService: SessionHistorySyncing {
         }
     }
 
-    private func performSyncWatchHistoryNow(token: UUID) async throws -> Int {
-        defer {
-            if inFlightSyncToken == token {
-                inFlightSyncTask = nil
-                inFlightSyncToken = nil
-                activeSyncWaiterIds.removeAll()
-            }
-        }
-
+    private func performSyncWatchHistoryNow(
+        allowWhilePaused: Bool
+    ) async throws -> Int {
         do {
             try Task.checkCancellation()
+            if !allowWhilePaused {
+                let preSettings = (try? await store.fetchCurationSettings()) ?? CurationSettings()
+                guard preSettings.recordWatchHistory else {
+                    return 0
+                }
+            }
+
             let payload = try await pageLoader.loadHistoryPageHTML()
             try Task.checkCancellation()
+
+            // Re-check `recordWatchHistory` after async page load so toggling off mid-scrape
+            // never persists scraped YouTube history into SQLite.
+            if !allowWhilePaused {
+                let postSettings = (try? await store.fetchCurationSettings()) ?? CurationSettings()
+                guard postSettings.recordWatchHistory else {
+                    return 0
+                }
+            }
 
             let syncedAt = clock.nowUnix
             let parsedItems = try parser.parseHistoryItems(from: payload, syncedAt: syncedAt)
@@ -152,35 +187,45 @@ public actor BackgroundHistorySyncService: SessionHistorySyncing {
 
             var mergedBatch: [WatchHistoryEntry] = []
             mergedBatch.reserveCapacity(parsedItems.count)
+            var changedBatch: [WatchHistoryEntry] = []
+            changedBatch.reserveCapacity(parsedItems.count)
 
             for item in parsedItems {
                 try Task.checkCancellation()
-                let existing = existingHistoryByVideoId[item.entry.videoId]
-                // Skip videos that were played in TubeGuide while "Don't Record Watch History"
-                // was active and were not previously watched.
-                if existing == nil && pausedIgnoredVideoIds.contains(item.entry.videoId) {
+                // Unconditionally skip videos played while "Don't Record Watch History" was active
+                // even if an earlier partial or allowReplay row already existed.
+                if pausedIgnoredVideoIds.contains(item.entry.videoId) {
                     continue
                 }
-                mergedBatch.append(Self.merge(incoming: item.entry, existing: existing))
+                let existing = existingHistoryByVideoId[item.entry.videoId]
+                let merged = Self.merge(incoming: item.entry, existing: existing)
+                mergedBatch.append(merged)
+                if existing == nil
+                    || merged.percentWatched != existing?.percentWatched
+                    || merged.progressSec != existing?.progressSec
+                    || merged.source != existing?.source
+                {
+                    changedBatch.append(merged)
+                }
             }
 
-            if !mergedBatch.isEmpty {
-                try await store.upsertWatchHistoryBatch(mergedBatch)
+            if !changedBatch.isEmpty {
+                try await store.upsertWatchHistoryBatch(changedBatch)
             }
 
             // Non-destructively cache titles & creators scraped from /feed/history (0 API quota)
-            // so Watch History and Watch-History Theme Recommendations have rich metadata immediately.
-            // Re-check existing videos & channels immediately before writing so rich rows are never overwritten.
-            let itemsWithTitles = parsedItems.filter { ($0.title?.isEmpty == false) }
+            // with `rawDurationSec: 0` (matching GoogleTakeoutImporter) so YouTubeDataAPIClient
+            // enrichment and channel medianViews are never poisoned by unenriched history stubs.
+            let itemsWithTitles = parsedItems.filter {
+                ($0.title?.isEmpty == false) && !pausedIgnoredVideoIds.contains($0.entry.videoId)
+            }
             if !itemsWithTitles.isEmpty {
                 let candidateIds = Array(Set(itemsWithTitles.map(\.entry.videoId)))
                 let existingVideos = try await store.fetchVideos(ids: candidateIds)
                 var knownVideoIds = Set(existingVideos.map(\.videoId))
 
-                let existingChannels = try await store.fetchAllChannels()
-                var knownChannelIds = Set(existingChannels.map(\.channelId))
-
                 var channelsToInsert: [Channel] = []
+                var queuedChannelIds: Set<String> = []
                 var videosToInsert: [Video] = []
 
                 for item in itemsWithTitles {
@@ -201,48 +246,37 @@ public actor BackgroundHistorySyncService: SessionHistorySyncing {
                         chId = "history-ch-\(Self.slugify(chTitle))"
                     }
 
-                    if knownChannelIds.insert(chId).inserted {
+                    if queuedChannelIds.insert(chId).inserted {
                         channelsToInsert.append(
                             Channel(channelId: chId, title: chTitle, isSubscribed: false)
                         )
                     }
-                    let duration = item.rawDurationSec ?? 0
                     videosToInsert.append(
                         Video(
                             videoId: item.entry.videoId,
                             channelId: chId,
                             title: title,
                             publishedAt: syncedAt,
-                            rawDurationSec: duration,
-                            effectiveDurationSec: duration,
+                            rawDurationSec: 0,
+                            effectiveDurationSec: 0,
                             fetchedAt: syncedAt
                         )
                     )
                 }
 
                 if !channelsToInsert.isEmpty {
-                    let latestChannels = try await store.fetchAllChannels()
-                    let latestChannelIds = Set(latestChannels.map(\.channelId))
-                    let strictlyNewChannels = channelsToInsert.filter { !latestChannelIds.contains($0.channelId) }
-                    if !strictlyNewChannels.isEmpty {
-                        try await store.upsertChannels(strictlyNewChannels)
-                    }
+                    try await store.insertChannelsIfAbsent(channelsToInsert)
                 }
                 if !videosToInsert.isEmpty {
-                    let latestVideos = try await store.fetchVideos(ids: videosToInsert.map(\.videoId))
-                    let latestVideoIds = Set(latestVideos.map(\.videoId))
-                    let strictlyNewVideos = videosToInsert.filter { !latestVideoIds.contains($0.videoId) }
-                    if !strictlyNewVideos.isEmpty {
-                        try await store.upsertVideos(strictlyNewVideos)
-                    }
+                    try await store.insertVideosIfAbsent(videosToInsert)
                 }
             }
 
             lastSyncAt = syncedAt
             lastSyncedCount = mergedBatch.count
             lastError = nil
-            if let onHistorySynced, !mergedBatch.isEmpty {
-                await onHistorySynced(mergedBatch.count)
+            if let onHistorySynced, !changedBatch.isEmpty {
+                await onHistorySynced(changedBatch.count)
             }
             return mergedBatch.count
         } catch is CancellationError {
@@ -323,20 +357,27 @@ public actor BackgroundHistorySyncService: SessionHistorySyncing {
         }
     }
 
-    private func cancelSyncWaiter(waiterId: UUID, token: UUID) {
+    private func completeSyncWaiters(token: UUID, result: Result<Int, any Error>) {
         guard inFlightSyncToken == token else { return }
-        activeSyncWaiterIds.remove(waiterId)
-        if activeSyncWaiterIds.isEmpty {
-            inFlightSyncTask?.cancel()
+        inFlightSyncTask = nil
+        inFlightSyncToken = nil
+        let waiters = Array(syncWaiters.values)
+        syncWaiters.removeAll()
+        for continuation in waiters {
+            continuation.resume(with: result)
         }
     }
 
-    private func releaseSyncWaiter(waiterId: UUID, token: UUID) {
+    private func cancelSyncWaiter(waiterId: UUID, token: UUID) {
         guard inFlightSyncToken == token else { return }
-        activeSyncWaiterIds.remove(waiterId)
-        if activeSyncWaiterIds.isEmpty {
+        if let continuation = syncWaiters.removeValue(forKey: waiterId) {
+            continuation.resume(throwing: CancellationError())
+        }
+        if syncWaiters.isEmpty {
+            let task = inFlightSyncTask
             inFlightSyncTask = nil
             inFlightSyncToken = nil
+            task?.cancel()
         }
     }
 

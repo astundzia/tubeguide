@@ -56,12 +56,16 @@ public actor WatchtimeHeartbeatReporter: WatchtimeHeartbeatReporting {
     }()
 
     private static let posixLocale = Locale(identifier: "en_US_POSIX")
+    private static let rfc3986UnreservedSet = CharacterSet(
+        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+    )
 
     private struct ActiveHeartbeatSession: Sendable {
         let id: UUID
         let resolution: StreamResolution
         var lastReportedSec: Double
         var isPlaying: Bool
+        var stateVersion: UInt64
         let positionProvider: @Sendable () async -> (currentTimeSec: Double, isPlaying: Bool)
         var task: Task<Void, Never>?
     }
@@ -144,7 +148,10 @@ public actor WatchtimeHeartbeatReporter: WatchtimeHeartbeatReporting {
             ("ns", "yt"),
             ("final", "0")
         ]
-        components.queryItems = mergeQueryItems(existing: components.queryItems, updates: updates)
+        components.percentEncodedQueryItems = mergePercentEncodedQueryItems(
+            existing: components.percentEncodedQueryItems,
+            updates: updates
+        )
         return components.url
     }
 
@@ -181,7 +188,10 @@ public actor WatchtimeHeartbeatReporter: WatchtimeHeartbeatReporting {
             ("ns", "yt"),
             ("final", isFinal ? "1" : "0")
         ]
-        components.queryItems = mergeQueryItems(existing: components.queryItems, updates: updates)
+        components.percentEncodedQueryItems = mergePercentEncodedQueryItems(
+            existing: components.percentEncodedQueryItems,
+            updates: updates
+        )
         return components.url
     }
 
@@ -291,6 +301,7 @@ public actor WatchtimeHeartbeatReporter: WatchtimeHeartbeatReporting {
             resolution: resolution,
             lastReportedSec: safeStartSec,
             isPlaying: true,
+            stateVersion: 0,
             positionProvider: positionProvider,
             task: nil
         )
@@ -304,6 +315,10 @@ public actor WatchtimeHeartbeatReporter: WatchtimeHeartbeatReporting {
               var current = activeSession,
               current.id == sessionId
         else {
+            if activeSession?.id == sessionId {
+                activeSession?.task?.cancel()
+                activeSession = nil
+            }
             return
         }
 
@@ -335,6 +350,7 @@ public actor WatchtimeHeartbeatReporter: WatchtimeHeartbeatReporting {
         let endSec = max(startSec, Self.sanitizeSeconds(currentTimeSec))
         current.lastReportedSec = endSec
         current.isPlaying = false
+        current.stateVersion &+= 1
         activeSession = current
 
         await reportWatchtimeHeartbeat(
@@ -382,8 +398,12 @@ public actor WatchtimeHeartbeatReporter: WatchtimeHeartbeatReporting {
 
     private func performScheduledTick(sessionId: UUID) async -> Bool {
         guard let current = activeSession, current.id == sessionId else { return false }
+        let expectedStateVersion = current.stateVersion
         let sample = await current.positionProvider()
         guard var latest = activeSession, latest.id == sessionId else { return false }
+        // Discard stale samples captured before a concurrent `reportPause` or state transition
+        // so we never emit `state=playing` immediately after `state=paused`.
+        guard latest.stateVersion == expectedStateVersion else { return true }
 
         let startSec = latest.lastReportedSec
         let endSec = max(startSec, Self.sanitizeSeconds(sample.currentTimeSec))
@@ -449,14 +469,26 @@ public actor WatchtimeHeartbeatReporter: WatchtimeHeartbeatReporting {
         String(format: "%.3f", locale: posixLocale, sanitizeSeconds(value))
     }
 
-    private static func mergeQueryItems(
+    private static func percentEncodeRFC3986(_ string: String) -> String {
+        string.addingPercentEncoding(withAllowedCharacters: rfc3986UnreservedSet) ?? string
+    }
+
+    private static func mergePercentEncodedQueryItems(
         existing: [URLQueryItem]?,
         updates: [(String, String)]
     ) -> [URLQueryItem] {
         let managedNames = Set(updates.map(\.0))
-        var merged = (existing ?? []).filter { !managedNames.contains($0.name) }
+        var merged = (existing ?? []).filter { item in
+            let decodedName = item.name.removingPercentEncoding ?? item.name
+            return !managedNames.contains(item.name) && !managedNames.contains(decodedName)
+        }
         for (name, value) in updates {
-            merged.append(URLQueryItem(name: name, value: value))
+            merged.append(
+                URLQueryItem(
+                    name: percentEncodeRFC3986(name),
+                    value: percentEncodeRFC3986(value)
+                )
+            )
         }
         return merged
     }

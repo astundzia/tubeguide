@@ -87,23 +87,31 @@ final class AppContainer {
     @ObservationIgnored private var keyMonitor: Any?
     @ObservationIgnored private var scrollWheelMonitor: Any?
     @ObservationIgnored private var fullScreenObservers: [NSObjectProtocol] = []
+    @ObservationIgnored private weak var trackedMainWindow: NSWindow?
     @ObservationIgnored private var isNativeFullScreenTransitionInProgress: Bool = false
+    @ObservationIgnored private var fullScreenTransitionResetTask: Task<Void, Never>?
     @ObservationIgnored private var isMainWindowVisible: Bool = true
     @ObservationIgnored private var volumePersistTask: Task<Void, Never>?
     @ObservationIgnored private var lastSentNativeAudioActive: Bool = false
     @ObservationIgnored private var lastAudioEngineVideoId: String?
+    @ObservationIgnored private var bootstrapPhase1Task: Task<Void, Never>?
     @ObservationIgnored private var bootstrapPhase2Task: Task<Void, Never>?
     @ObservationIgnored private var historySyncStartTask: Task<Void, Never>?
+    @ObservationIgnored private var historySyncedTask: Task<Void, Never>?
     @ObservationIgnored private var initialICloudSyncTask: Task<Void, Never>?
     @ObservationIgnored private var rssPollTask: Task<Void, Never>?
+    @ObservationIgnored private var guideAutoRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var sponsorPrefetchTask: Task<Void, Never>?
-    @ObservationIgnored private var checkedSponsorBlockVideoIds: Set<String> = []
     @ObservationIgnored private var numericCommitTask: Task<Void, Never>?
+    @ObservationIgnored private var numericCommitGeneration: UInt64 = 0
+    @ObservationIgnored private var remoteAPIReloadTask: Task<Void, Never>?
+    @ObservationIgnored private var remoteAPIReloadGeneration: UInt64 = 0
+    @ObservationIgnored private var inFlightGuideSyncTask: Task<Void, Error>?
     @ObservationIgnored private var activeOAuthTask: Task<OAuthTokenSet, Error>?
     @ObservationIgnored private var activeOAuthToken: UUID?
     @ObservationIgnored private var pendingICloudTail: Task<Void, Never>?
     @ObservationIgnored private var latestLocalScheduleMutationAt: Int = 0
-    @ObservationIgnored private var didBootstrap: Bool = false
+    @ObservationIgnored private var didCompleteBootstrapPhase1: Bool = false
     @ObservationIgnored private var didStartBackgroundWorkers: Bool = false
     @ObservationIgnored private var didUserAdvanceOnboarding: Bool = false
     @ObservationIgnored private var isShutDown: Bool = false
@@ -194,6 +202,7 @@ final class AppContainer {
         let guideVM = GuideViewModel(
             store: database,
             scheduler: epgScheduler,
+            segmentProvider: sponsorBlock,
             autoTuneOnLoad: false,
             freezeUntunedTimelines: true
         )
@@ -231,40 +240,54 @@ final class AppContainer {
                         _ = try? await api.enrichUncachedVideos(videoIds: recentIds)
                     }
                 }
-            },
-            onThemesAdded: { _ in
-                await guideVM.loadGuide(ensureSchedule: false)
-                await themeEditorVM.load()
-                await settingsVM.load(preserveFeedback: true)
-                await watchHistoryVM.load()
             }
         )
         self.syncActivityTracker = SyncActivityTracker()
         self.hoverHUDController = HoverHUDController()
 
+        self.recommendedThemesViewModel.onThemesAdded = { [weak self] _ in
+            guard let self else { return }
+            await self.guideViewModel.loadGuide(ensureSchedule: false)
+            await self.themeEditorViewModel.load()
+            await self.settingsViewModel.load(preserveFeedback: true)
+            await self.watchHistoryViewModel.load()
+            self.prefetchSponsorBlockInBackground()
+        }
+
         settingsVM.onDidSaveSettings = { [weak self] in
             guard let self else { return }
-            self.guideViewModel.settings = self.settingsViewModel.settings
+            self.guideViewModel.applyUpdatedSettings(self.settingsViewModel.settings)
             self.syncNativeAudioEngineState()
             await self.syncHistorySyncServiceState()
+            if self.settingsViewModel.settings.sponsorBlockEnabled {
+                self.prefetchSponsorBlockInBackground()
+            }
         }
         themeEditorVM.onDidMutateThemes = { [weak self] in
             guard let self else { return }
             await self.guideViewModel.loadGuide(ensureSchedule: false)
             await self.settingsViewModel.load(preserveFeedback: true)
             self.syncNativeAudioEngineState()
+            self.prefetchSponsorBlockInBackground()
             self.markLocalScheduleMutationAndPublishSnapshot()
         }
-        macAudioEngine.onWillTeardownActiveTap = { [weak self] in
-            guard let self else { return }
+        macAudioEngine.onWillTeardownActiveTap = { [weak self] confirmRestored in
+            guard let self else {
+                confirmRestored()
+                return
+            }
             if self.isNativeAudioEngineActive {
                 self.isNativeAudioEngineActive = false
             }
             if self.lastSentNativeAudioActive {
                 self.lastSentNativeAudioActive = false
-                self.playerDispatcher.send(.setVolume(self.guideViewModel.playerVolume))
-                self.playerDispatcher.send(.setNativeAudioEngineActive(false))
-                self.playerDispatcher.send(.setMuted(self.guideViewModel.isPlayerMuted))
+                self.playerDispatcher.restoreWebVolumeAndDisableNativeAudio(
+                    volume: self.guideViewModel.playerVolume,
+                    isMuted: self.guideViewModel.isPlayerMuted,
+                    completion: confirmRestored
+                )
+            } else {
+                confirmRestored()
             }
         }
         macAudioEngine.onSnapshotChanged = { [weak self] snapshot in
@@ -282,7 +305,9 @@ final class AppContainer {
                 self.lastSentNativeAudioActive = active
                 self.playerDispatcher.send(.setVolume(self.guideViewModel.playerVolume))
                 self.playerDispatcher.send(.setNativeAudioEngineActive(active))
-                self.playerDispatcher.send(.setMuted(self.guideViewModel.isPlayerMuted))
+                if self.guideViewModel.isPlayerMuted {
+                    self.playerDispatcher.send(.setMuted(true))
+                }
             }
         }
     }
@@ -290,33 +315,64 @@ final class AppContainer {
     func ensureActiveOnAppear() {
         isShutDown = false
         isMainWindowVisible = true
+        isNativeFullScreenTransitionInProgress = false
+        if let window = primaryAppWindow() {
+            let windowIsFullScreen = window.styleMask.contains(.fullScreen)
+            if guideViewModel.isFullScreen != windowIsFullScreen {
+                if guideViewModel.isFullScreen && !windowIsFullScreen {
+                    // Window was closed while full-screen and reopened in windowed mode: reconcile cleanly.
+                    preserveLivePlaybackTimestampIfActive()
+                    guideViewModel.isFullScreen = false
+                } else if windowIsFullScreen && startupAuthStep == .ready && selectedDestination == .liveGuide {
+                    guideViewModel.isFullScreen = true
+                }
+            }
+        }
         installKeyboardMonitor()
         installScrollWheelMonitor()
         installFullScreenObservers()
         syncNativeAudioEngineState()
-        if didBootstrap && startupAuthStep == .ready {
+        if didCompleteBootstrapPhase1 && startupAuthStep == .ready {
             startBackgroundWorkers()
         }
-        if didBootstrap && remoteAPIConfig.isEnabled && !isRemoteAPIRunning {
+        if didCompleteBootstrapPhase1 && remoteAPIConfig.isEnabled && !isRemoteAPIRunning {
             Task { await startOrReloadRemoteAPIServer() }
         }
     }
 
     func handleMainWindowDisappear() {
         isMainWindowVisible = false
+        isNativeFullScreenTransitionInProgress = false
+        hoverHUDController.dismissAllMenus()
         preserveLivePlaybackTimestampIfActive()
         Task { await guideViewModel.persistCurrentPlaybackCheckpoint(force: true) }
         reconcilePersistentWebPlayerHost()
         syncNativeAudioEngineState()
     }
 
-    func bootstrap() async {
+    /// Starts AppContainer-owned Phase 1 + Phase 2 bootstrap decoupled from SwiftUI `.task`
+    /// view-lifecycle cancellation so closing/hiding the window mid-launch never wedges onboarding.
+    func startBootstrapIfNeeded() {
         isShutDown = false
-        if didBootstrap {
+        if didCompleteBootstrapPhase1 {
             ensureActiveOnAppear()
             return
         }
-        didBootstrap = true
+        guard bootstrapPhase1Task == nil else { return }
+        bootstrapPhase1Task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.bootstrapPhase1Task = nil }
+            await self.runBootstrapPhase1()
+        }
+    }
+
+    func bootstrap() async {
+        startBootstrapIfNeeded()
+        await bootstrapPhase1Task?.value
+    }
+
+    private func runBootstrapPhase1() async {
+        guard !isShutDown else { return }
 
         if let dbError = databaseErrorMessage {
             guideViewModel.errorMessage = dbError
@@ -400,19 +456,22 @@ final class AppContainer {
             guard !Task.isCancelled, !self.isShutDown else { return }
 
             // Only update `startupAuthStep` if the user has not already completed or manually navigated onboarding.
+            // Never return early out of Phase 2 on `didUserAdvanceOnboarding`, so Settings/ThemeEditor/Audio still hydrate.
             if !self.didUserAdvanceOnboarding && self.startupAuthStep != .ready {
                 let latestDidSkipOAuth = await self.loadDidSkipOAuthPreference()
-                guard !Task.isCancelled, !self.isShutDown, !self.didUserAdvanceOnboarding else { return }
-                let verifiedSnapshot = StartupAuthSnapshot(
-                    hasMediaSession: self.isPremiumSignedIn,
-                    hasPremiumMediaCookies: self.mediaSessionHealth.hasPremiumSessionCookies,
-                    hasOAuthTokens: self.isOAuthSignedIn,
-                    hasConfiguredOAuthClient: self.hasConfiguredOAuthClient,
-                    didSkipOAuthForNow: latestDidSkipOAuth
-                )
-                let resolvedStep = StartupAuthGate.resolveStep(for: verifiedSnapshot, requiresMediaSession: true)
-                if self.startupAuthStep != resolvedStep {
-                    self.startupAuthStep = resolvedStep
+                guard !Task.isCancelled, !self.isShutDown else { return }
+                if !self.didUserAdvanceOnboarding && self.startupAuthStep != .ready {
+                    let verifiedSnapshot = StartupAuthSnapshot(
+                        hasMediaSession: self.isPremiumSignedIn,
+                        hasPremiumMediaCookies: self.mediaSessionHealth.hasPremiumSessionCookies,
+                        hasOAuthTokens: self.isOAuthSignedIn,
+                        hasConfiguredOAuthClient: self.hasConfiguredOAuthClient,
+                        didSkipOAuthForNow: latestDidSkipOAuth
+                    )
+                    let resolvedStep = StartupAuthGate.resolveStep(for: verifiedSnapshot, requiresMediaSession: true)
+                    if self.startupAuthStep != resolvedStep {
+                        self.startupAuthStep = resolvedStep
+                    }
                 }
             }
 
@@ -426,12 +485,16 @@ final class AppContainer {
                 self.startBackgroundWorkers()
             }
         }
+        didCompleteBootstrapPhase1 = true
     }
 
     func shutdown() {
         isShutDown = true
         isMainWindowVisible = false
         didStartBackgroundWorkers = false
+        isNativeFullScreenTransitionInProgress = false
+        fullScreenTransitionResetTask?.cancel()
+        fullScreenTransitionResetTask = nil
         preserveLivePlaybackTimestampIfActive()
         let guideVMForSave = self.guideViewModel
         Task { await guideVMForSave.persistCurrentPlaybackCheckpoint(force: true) }
@@ -454,14 +517,27 @@ final class AppContainer {
         fullScreenObservers.removeAll()
         persistentWebPlayerHost.teardown()
         macAudioEngine.stop()
+        bootstrapPhase1Task?.cancel()
+        bootstrapPhase1Task = nil
         bootstrapPhase2Task?.cancel()
         bootstrapPhase2Task = nil
         historySyncStartTask?.cancel()
         historySyncStartTask = nil
+        historySyncedTask?.cancel()
+        historySyncedTask = nil
         initialICloudSyncTask?.cancel()
         initialICloudSyncTask = nil
+        pendingICloudTail?.cancel()
+        pendingICloudTail = nil
+        inFlightGuideSyncTask?.cancel()
+        inFlightGuideSyncTask = nil
+        remoteAPIReloadGeneration &+= 1
+        remoteAPIReloadTask?.cancel()
+        remoteAPIReloadTask = nil
         rssPollTask?.cancel()
         rssPollTask = nil
+        guideAutoRefreshTask?.cancel()
+        guideAutoRefreshTask = nil
         sponsorPrefetchTask?.cancel()
         sponsorPrefetchTask = nil
         numericCommitTask?.cancel()
@@ -477,27 +553,65 @@ final class AppContainer {
         }
     }
 
+    /// Graceful async shutdown invoked from `NSApplicationDelegate.applicationShouldTerminate(_:)`
+    /// so the final playback checkpoint and async service teardown finish cleanly before exit.
+    func shutdownAndFlushForTermination() async {
+        shutdown()
+        await guideViewModel.persistCurrentPlaybackCheckpoint(force: true)
+        await historySyncService.stopPeriodicSync()
+        await remoteAPIServer.stop()
+    }
+
     // MARK: - Local Remote Control REST API
 
     func startOrReloadRemoteAPIServer() async {
         guard !isShutDown else { return }
-        remoteAPIErrorMessage = nil
-        guard remoteAPIConfig.isEnabled else {
-            await remoteAPIServer.stop()
-            isRemoteAPIRunning = false
-            return
+        remoteAPIReloadGeneration &+= 1
+        let generation = remoteAPIReloadGeneration
+        let previous = remoteAPIReloadTask
+        previous?.cancel()
+
+        let configSnapshot = remoteAPIConfig
+        let task = Task { @MainActor [weak self] in
+            _ = await previous?.value
+            guard let self, !self.isShutDown, self.remoteAPIReloadGeneration == generation else {
+                return
+            }
+            self.remoteAPIErrorMessage = nil
+            guard configSnapshot.isEnabled else {
+                await self.remoteAPIServer.stop()
+                if self.remoteAPIReloadGeneration == generation {
+                    self.isRemoteAPIRunning = false
+                }
+                return
+            }
+            do {
+                let handler = AppContainerRemoteAPIHandler(container: self)
+                let port = try await self.remoteAPIServer.start(
+                    configuration: configSnapshot,
+                    handler: handler
+                )
+                if self.isShutDown {
+                    await self.remoteAPIServer.stop()
+                    self.isRemoteAPIRunning = false
+                    return
+                }
+                guard self.remoteAPIReloadGeneration == generation else { return }
+                self.isRemoteAPIRunning = port > 0
+                self.remoteAPIErrorMessage = nil
+            } catch is CancellationError {
+                // Superseded by a newer reload or shutdown; never clobber the newer state.
+                return
+            } catch {
+                guard !self.isShutDown, self.remoteAPIReloadGeneration == generation else { return }
+                self.isRemoteAPIRunning = false
+                self.remoteAPIErrorMessage = error.localizedDescription
+            }
         }
-        do {
-            let handler = AppContainerRemoteAPIHandler(container: self)
-            let port = try await remoteAPIServer.start(
-                configuration: remoteAPIConfig,
-                handler: handler
-            )
-            isRemoteAPIRunning = port > 0
-            remoteAPIErrorMessage = nil
-        } catch {
-            isRemoteAPIRunning = false
-            remoteAPIErrorMessage = error.localizedDescription
+        remoteAPIReloadTask = task
+        await task.value
+        if remoteAPIReloadGeneration == generation {
+            remoteAPIReloadTask = nil
         }
     }
 
@@ -605,8 +719,27 @@ final class AppContainer {
         )
     }
 
-    /// Restores Google OAuth tokens and YouTube/Google WebKit cookies from private iCloud Drive
-    /// (`auth-sessions/*.json`) when this Mac is missing either plane (or when `force` is true).
+    private static let localAuthSignOutWatermarkKey = "local_auth_signout_watermark"
+
+    private func loadLocalAuthSignOutWatermark() async -> Int {
+        guard let row = try? await store.fetchSetting(key: Self.localAuthSignOutWatermarkKey),
+              let parsed = Int(row.valueJSON.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            return 0
+        }
+        return parsed
+    }
+
+    private func saveLocalAuthSignOutWatermark(_ timestamp: Int) async {
+        try? await store.saveSetting(
+            key: Self.localAuthSignOutWatermarkKey,
+            valueJSON: "\(max(0, timestamp))",
+            updatedAt: max(timestamp, Int(Date().timeIntervalSince1970))
+        )
+    }
+
+    /// Restores Google OAuth tokens and YouTube WebKit cookies from private iCloud Drive
+    /// (`auth-sessions/*.json`, AES-GCM encrypted) when this Mac is missing either plane
+    /// (or when `force` is true), honoring any local sign-out watermark on automatic syncs.
     @discardableResult
     private func restoreAuthSessionFromICloudIfNeeded(force: Bool) async -> (restoredOAuth: Bool, restoredCookieCount: Int) {
         let settings = (try? await store.fetchCurationSettings()) ?? CurationSettings()
@@ -617,6 +750,15 @@ final class AppContainer {
         }
         guard let synced = await cloudTransport.loadLatestAuthSession() else {
             return (false, 0)
+        }
+
+        if force {
+            await saveLocalAuthSignOutWatermark(0)
+        } else {
+            let signOutWatermark = await loadLocalAuthSignOutWatermark()
+            if signOutWatermark > 0 && synced.updatedAt <= signOutWatermark {
+                return (false, 0)
+            }
         }
 
         var restoredOAuth = false
@@ -658,15 +800,23 @@ final class AppContainer {
     private func runSerializedICloudOperation<T: Sendable>(
         _ operation: @escaping @MainActor () async throws -> T
     ) async throws -> T {
+        guard !isShutDown else { throw CancellationError() }
+        try Task.checkCancellation()
         let previous = pendingICloudTail
         let task = Task<T, Error> { @MainActor in
             _ = await previous?.value
+            guard !self.isShutDown else { throw CancellationError() }
+            try Task.checkCancellation()
             return try await operation()
         }
         pendingICloudTail = Task { @MainActor in
             _ = try? await task.value
         }
-        return try await task.value
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 
     private func currentPreservingActiveVideo() -> (themeId: String, videoId: String)? {
@@ -677,7 +827,7 @@ final class AppContainer {
     /// iCloud sync from applying a stale remote snapshot over this mutation) and queues
     /// publishing an updated Guide Snapshot to iCloud.
     func markLocalScheduleMutationAndPublishSnapshot() {
-        guard !isUsingEphemeralFallbackDB else { return }
+        guard !isShutDown, !isUsingEphemeralFallbackDB else { return }
         let now = max(Int(Date().timeIntervalSince1970), latestLocalScheduleMutationAt + 1)
         latestLocalScheduleMutationAt = now
 
@@ -689,11 +839,12 @@ final class AppContainer {
         }
 
         Task { [weak self] in
-            guard let self else { return }
+            guard let self, !self.isShutDown else { return }
             _ = try? await self.runSerializedICloudOperation {
-                guard !self.isUsingEphemeralFallbackDB else { return }
+                guard !self.isShutDown, !Task.isCancelled, !self.isUsingEphemeralFallbackDB else { return }
                 await self.guideSnapshotCoordinator.recordLocalScheduleMutation(at: now)
                 _ = try? await self.guideSnapshotCoordinator.publishCurrentGuideSnapshot(now: now)
+                guard !self.isShutDown, !Task.isCancelled else { return }
                 self.availableCloudBackup = await self.cloudTransport.inspectBackupSummary()
             }
         }
@@ -766,15 +917,20 @@ final class AppContainer {
                     }
                 }
 
+                guard !self.isShutDown, !Task.isCancelled else { throw CancellationError() }
                 self.syncStatus = updatedStatus
                 self.cloudSyncBackendName = await self.cloudTransport.activeBackendDisplayName()
                 self.availableCloudBackup = await self.cloudTransport.inspectBackupSummary()
 
                 await self.settingsViewModel.load(preserveFeedback: true)
+                guard !self.isShutDown, !Task.isCancelled else { throw CancellationError() }
                 self.syncNativeAudioEngineState()
                 await self.themeEditorViewModel.load()
+                guard !self.isShutDown, !Task.isCancelled else { throw CancellationError() }
                 await self.reloadWatchHistoryIfActive()
                 await self.guideViewModel.loadGuide(ensureSchedule: false)
+                guard !self.isShutDown, !Task.isCancelled else { throw CancellationError() }
+                self.prefetchSponsorBlockInBackground()
 
                 if updatedStatus.accountAvailable {
                     self.syncActivityTracker.appendLog(
@@ -855,6 +1011,7 @@ final class AppContainer {
             await self.reloadWatchHistoryIfActive()
             // Preserve the restored snapshot slots verbatim; only run local schedule top-up if no snapshot applied.
             await self.guideViewModel.loadGuide(ensureSchedule: !snapshotOutcome.applied)
+            self.prefetchSponsorBlockInBackground()
 
             if catalogOutcome.videosMerged > 0 || catalogOutcome.channelsMerged > 0 {
                 self.syncActivityTracker.appendLog(
@@ -1002,15 +1159,28 @@ final class AppContainer {
 
         isOAuthSignedIn = true
         accountEmail = tokens.accountEmail
+        await saveLocalAuthSignOutWatermark(0)
         await saveDidSkipOAuthPreference(false)
         await backupAuthSessionToICloudIfEnabled()
 
-        try await syncSubscriptionsAndBuildGuide()
-
+        // Complete onboarding as soon as OAuth tokens are persisted so a recoverable network/quota
+        // error during initial subscription sync never strands the user on Step 2.
+        guard activeOAuthToken == attemptToken, !Task.isCancelled else {
+            throw CancellationError()
+        }
         if startupAuthStep != .ready {
             completeOnboardingAndStartWorkers()
         }
         selectedDestination = .liveGuide
+
+        do {
+            try await syncSubscriptionsAndBuildGuide()
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            settingsViewModel.errorMessage = error.localizedDescription
+            guideViewModel.errorMessage = error.localizedDescription
+        }
     }
 
     /// Full cache-first ingestion & EPG bootstrap pipeline:
@@ -1020,7 +1190,23 @@ final class AppContainer {
     /// 4. Assign subscribed channels to starter themes & optionally fill sparse discovery themes within daily budget
     /// 5. Rebuild the rolling 24-hour Live Guide EPG purely from locally stored videos
     func syncSubscriptionsAndBuildGuide(forceSubscriptionSync: Bool = true) async throws {
-        guideViewModel.isLoading = true
+        if let existingTask = inFlightGuideSyncTask {
+            try await existingTask.value
+            return
+        }
+        let task = Task<Void, Error> { @MainActor [weak self] in
+            guard let self else { throw CancellationError() }
+            try await self.performSyncSubscriptionsAndBuildGuide(forceSubscriptionSync: forceSubscriptionSync)
+        }
+        inFlightGuideSyncTask = task
+        defer {
+            inFlightGuideSyncTask = nil
+        }
+        try await task.value
+    }
+
+    private func performSyncSubscriptionsAndBuildGuide(forceSubscriptionSync: Bool) async throws {
+        guideViewModel.beginExternalLoading()
         settingsViewModel.errorMessage = nil
         syncActivityTracker.beginPipeline(
             headline: "Syncing YouTube subscriptions & refreshing Live Guide…",
@@ -1032,7 +1218,7 @@ final class AppContainer {
                 (id: "epg", title: "24-Hour Live Guide Schedule")
             ]
         )
-        defer { guideViewModel.isLoading = false }
+        defer { guideViewModel.endExternalLoading() }
 
         do {
             let nowUnix = Int(Date().timeIntervalSince1970)
@@ -1243,6 +1429,7 @@ final class AppContainer {
                 } catch {
                     settingsViewModel.errorMessage = error.localizedDescription
                     guideViewModel.errorMessage = error.localizedDescription
+                    return
                 }
             }
         }
@@ -1261,6 +1448,7 @@ final class AppContainer {
         await settingsViewModel.load(preserveFeedback: true)
         syncActivityTracker.updateStep(id: "epg", state: .completed, detail: "Rebuilt \(guideViewModel.themes.count) channels from local cache.")
         syncActivityTracker.finishPipeline(headline: "Guide rebuilt from local cache (\(settingsViewModel.cachedVideoCount) videos cached).")
+        prefetchSponsorBlockInBackground()
         markLocalScheduleMutationAndPublishSnapshot()
     }
 
@@ -1361,6 +1549,12 @@ final class AppContainer {
                 guard let self else { return }
                 do {
                     try await self.authService.signOut()
+                    let signOutAt = Int(Date().timeIntervalSince1970)
+                    await self.saveLocalAuthSignOutWatermark(signOutAt)
+                    let settings = (try? await self.store.fetchCurationSettings()) ?? CurationSettings()
+                    if settings.cloudKitSyncEnabled && settings.syncAuthSessionsViaICloud {
+                        try? await self.clearCloudAuthSessions()
+                    }
                     self.isOAuthSignedIn = false
                     self.accountEmail = nil
                     self.settingsViewModel.statusMessage = "Signed out of Google OAuth."
@@ -1435,6 +1629,7 @@ final class AppContainer {
                 guard let self else { return }
                 await self.guideViewModel.loadGuide(ensureSchedule: false)
                 self.syncNativeAudioEngineState()
+                self.prefetchSponsorBlockInBackground()
                 self.markLocalScheduleMutationAndPublishSnapshot()
             },
             onMediaSessionHealthChanged: { [weak self] health in
@@ -1504,12 +1699,15 @@ final class AppContainer {
     func setPlayerVolume(_ volume: Double) {
         let clamped = volume.isFinite ? min(1.0, max(0.0, volume)) : 1.0
         let wasMuted = guideViewModel.isPlayerMuted
-        if abs(guideViewModel.playerVolume - clamped) < 0.0005 && (clamped > 0.001 || wasMuted) {
+        if abs(guideViewModel.playerVolume - clamped) < 0.0005 && !wasMuted && clamped > 0.001 {
             return
         }
         guideViewModel.setPlayerVolume(clamped)
         scheduleDebouncedVolumePersistence()
         macAudioEngine.setVolume(guideViewModel.playerVolume)
+        if !guideViewModel.isPlayerMuted {
+            macAudioEngine.setSponsorMuted(false)
+        }
         macAudioEngine.setMuted(guideViewModel.isPlayerMuted)
         if !macAudioEngine.isActivelyProcessingAudio {
             playerDispatcher.send(.setVolume(guideViewModel.playerVolume))
@@ -1523,6 +1721,9 @@ final class AppContainer {
         guideViewModel.setPlayerMuted(muted)
         scheduleDebouncedVolumePersistence()
         macAudioEngine.setVolume(guideViewModel.playerVolume)
+        if !guideViewModel.isPlayerMuted {
+            macAudioEngine.setSponsorMuted(false)
+        }
         macAudioEngine.setMuted(guideViewModel.isPlayerMuted)
         if !macAudioEngine.isActivelyProcessingAudio {
             playerDispatcher.send(.setVolume(guideViewModel.playerVolume))
@@ -1534,6 +1735,9 @@ final class AppContainer {
         guideViewModel.togglePlayerMute()
         scheduleDebouncedVolumePersistence()
         macAudioEngine.setVolume(guideViewModel.playerVolume)
+        if !guideViewModel.isPlayerMuted {
+            macAudioEngine.setSponsorMuted(false)
+        }
         macAudioEngine.setMuted(guideViewModel.isPlayerMuted)
         if !macAudioEngine.isActivelyProcessingAudio {
             playerDispatcher.send(.setVolume(guideViewModel.playerVolume))
@@ -1570,26 +1774,26 @@ final class AppContainer {
 
     func cycleAudioNormalizationMode() async {
         await guideViewModel.cycleAudioNormalizationMode()
-        settingsViewModel.settings = guideViewModel.settings
+        settingsViewModel.applyExternalSettingsSync(guideViewModel.settings)
         playerDispatcher.send(.setAudioMode(guideViewModel.activeAudioMode))
         syncNativeAudioEngineState()
     }
 
     func cycleSpeechEnhancementMode() async {
         await guideViewModel.cycleSpeechEnhancementMode()
-        settingsViewModel.settings = guideViewModel.settings
+        settingsViewModel.applyExternalSettingsSync(guideViewModel.settings)
         syncNativeAudioEngineState()
     }
 
     func setSpeechEnhancementMode(_ mode: SpeechEnhancementMode) async {
         await guideViewModel.setSpeechEnhancementMode(mode)
-        settingsViewModel.settings = guideViewModel.settings
+        settingsViewModel.applyExternalSettingsSync(guideViewModel.settings)
         syncNativeAudioEngineState()
     }
 
     func setRecordWatchHistory(_ enabled: Bool) async {
         await guideViewModel.setRecordWatchHistory(enabled)
-        settingsViewModel.settings = guideViewModel.settings
+        settingsViewModel.applyExternalSettingsSync(guideViewModel.settings)
         await syncHistorySyncServiceState()
         syncActivityTracker.appendLog(
             stage: "Watch History",
@@ -1726,6 +1930,32 @@ final class AppContainer {
 
     // MARK: - True Native macOS Full Screen Synchronization
 
+    private func beginNativeFullScreenTransition() {
+        isNativeFullScreenTransitionInProgress = true
+        fullScreenTransitionResetTask?.cancel()
+        fullScreenTransitionResetTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.isNativeFullScreenTransitionInProgress = false
+            self.fullScreenTransitionResetTask = nil
+            if let primary = self.primaryAppWindow() {
+                let isWindowFullScreen = primary.styleMask.contains(.fullScreen)
+                if self.guideViewModel.isFullScreen != isWindowFullScreen {
+                    if !isWindowFullScreen {
+                        self.preserveLivePlaybackTimestampIfActive()
+                    }
+                    self.guideViewModel.isFullScreen = isWindowFullScreen
+                }
+            }
+        }
+    }
+
+    private func endNativeFullScreenTransition() {
+        fullScreenTransitionResetTask?.cancel()
+        fullScreenTransitionResetTask = nil
+        isNativeFullScreenTransitionInProgress = false
+    }
+
     private func installFullScreenObservers() {
         guard fullScreenObservers.isEmpty else { return }
         let willEnter = NotificationCenter.default.addObserver(
@@ -1737,7 +1967,7 @@ final class AppContainer {
             MainActor.assumeIsolated {
                 guard let self, let windowId, let primary = self.primaryAppWindow(),
                       ObjectIdentifier(primary) == windowId else { return }
-                self.isNativeFullScreenTransitionInProgress = true
+                self.beginNativeFullScreenTransition()
             }
         }
         let didEnter = NotificationCenter.default.addObserver(
@@ -1749,8 +1979,10 @@ final class AppContainer {
             MainActor.assumeIsolated {
                 guard let self, let windowId, let primary = self.primaryAppWindow(),
                       ObjectIdentifier(primary) == windowId else { return }
-                self.isNativeFullScreenTransitionInProgress = false
-                if !self.guideViewModel.isFullScreen {
+                self.endNativeFullScreenTransition()
+                if !self.guideViewModel.isFullScreen,
+                   self.startupAuthStep == .ready,
+                   self.selectedDestination == .liveGuide {
                     self.guideViewModel.isFullScreen = true
                 }
             }
@@ -1764,7 +1996,7 @@ final class AppContainer {
             MainActor.assumeIsolated {
                 guard let self, let windowId, let primary = self.primaryAppWindow(),
                       ObjectIdentifier(primary) == windowId else { return }
-                self.isNativeFullScreenTransitionInProgress = true
+                self.beginNativeFullScreenTransition()
             }
         }
         let didExit = NotificationCenter.default.addObserver(
@@ -1776,20 +2008,46 @@ final class AppContainer {
             MainActor.assumeIsolated {
                 guard let self, let windowId, let primary = self.primaryAppWindow(),
                       ObjectIdentifier(primary) == windowId else { return }
-                self.isNativeFullScreenTransitionInProgress = false
+                self.endNativeFullScreenTransition()
                 if self.guideViewModel.isFullScreen {
                     self.preserveLivePlaybackTimestampIfActive()
                     self.guideViewModel.isFullScreen = false
                 }
             }
         }
-        fullScreenObservers = [willEnter, didEnter, willExit, didExit]
+        let willClose = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let windowId = (note.object as AnyObject?).map(ObjectIdentifier.init)
+            MainActor.assumeIsolated {
+                guard let self, let windowId, let primary = self.trackedMainWindow,
+                      ObjectIdentifier(primary) == windowId else { return }
+                self.endNativeFullScreenTransition()
+                self.trackedMainWindow = nil
+            }
+        }
+        fullScreenObservers = [willEnter, didEnter, willExit, didExit, willClose]
     }
 
     private func primaryAppWindow() -> NSWindow? {
-        if let key = NSApp.keyWindow, key.canBecomeMain { return key }
-        if let main = NSApp.mainWindow { return main }
-        return NSApp.windows.first { $0.isVisible && $0.canBecomeMain } ?? NSApp.windows.first
+        if let tracked = trackedMainWindow, NSApp.windows.contains(tracked) {
+            return tracked
+        }
+        let resolved: NSWindow?
+        if let key = NSApp.keyWindow, key.canBecomeMain, key.sheetParent == nil {
+            resolved = key
+        } else if let main = NSApp.mainWindow, main.canBecomeMain, main.sheetParent == nil {
+            resolved = main
+        } else {
+            resolved = NSApp.windows.first { $0.isVisible && $0.canBecomeMain && $0.sheetParent == nil }
+                ?? NSApp.windows.first { $0.canBecomeMain && $0.sheetParent == nil }
+        }
+        if let resolved {
+            trackedMainWindow = resolved
+        }
+        return resolved
     }
 
     func setFullScreen(_ enabled: Bool) {
@@ -1805,12 +2063,14 @@ final class AppContainer {
     func syncNativeWindowFullScreen(to enabled: Bool) {
         guard !isNativeFullScreenTransitionInProgress else { return }
         guard let window = primaryAppWindow() else { return }
+        guard window.attachedSheet == nil, !window.isMiniaturized, window.isVisible else { return }
         if !window.collectionBehavior.contains(.fullScreenPrimary) {
             window.collectionBehavior.insert(.fullScreenPrimary)
         }
         let isCurrentlyFullScreen = window.styleMask.contains(.fullScreen)
         if isCurrentlyFullScreen != enabled {
-            isNativeFullScreenTransitionInProgress = true
+            // Never set `isNativeFullScreenTransitionInProgress = true` preemptively before
+            // `toggleFullScreen(nil)`: AppKit sets it inside `willEnter`/`willExit` only when accepted.
             window.toggleFullScreen(nil)
         }
     }
@@ -1909,27 +2169,6 @@ final class AppContainer {
         guard !didStartBackgroundWorkers, !isShutDown else { return }
         didStartBackgroundWorkers = true
 
-        historySyncStartTask?.cancel()
-        historySyncStartTask = Task { [weak self] in
-            guard let self, !Task.isCancelled, !self.isShutDown else { return }
-            await self.historySyncService.setOnHistorySynced { [weak self] syncedCount in
-                await MainActor.run {
-                    guard let self, !self.isShutDown else { return }
-                    Task {
-                        await self.handleBackgroundWatchHistorySynced(syncedCount: syncedCount)
-                    }
-                }
-            }
-            guard !Task.isCancelled, !self.isShutDown else { return }
-            let settings = (try? await self.store.fetchCurationSettings()) ?? CurationSettings()
-            if settings.recordWatchHistory {
-                await self.historySyncService.startPeriodicSync()
-            } else {
-                await self.historySyncService.stopPeriodicSync()
-            }
-            self.historySyncStatus = await self.historySyncService.status()
-        }
-
         // Prefetch SponsorBlock segments concurrently in the background for upcoming scheduled videos
         // so the Live Guide renders instantly on launch while badges & skip segments hydrate smoothly.
         prefetchSponsorBlockInBackground()
@@ -1937,6 +2176,7 @@ final class AppContainer {
         // Kick off initial bidirectional iCloud Sync automatically if enabled, available,
         // and NOT running on the emergency fallback DB.
         initialICloudSyncTask?.cancel()
+        initialICloudSyncTask = nil
         if !isUsingEphemeralFallbackDB {
             initialICloudSyncTask = Task { [weak self] in
                 guard let self, !Task.isCancelled, !self.isShutDown else { return }
@@ -1946,6 +2186,35 @@ final class AppContainer {
                     _ = try? await self.runICloudSyncNow()
                 }
             }
+        }
+
+        // Defer initial `/feed/history` sync until after `initialICloudSyncTask` finishes so launch
+        // peer Guide Snapshot sync is never raced by a background history poll.
+        let initialSyncToAwait = initialICloudSyncTask
+        historySyncStartTask?.cancel()
+        historySyncStartTask = Task { [weak self] in
+            if let initialSyncToAwait {
+                await initialSyncToAwait.value
+            }
+            guard let self, !Task.isCancelled, !self.isShutDown else { return }
+            await self.historySyncService.setOnHistorySynced { [weak self] syncedCount in
+                await MainActor.run {
+                    guard let self, !self.isShutDown else { return }
+                    self.historySyncedTask?.cancel()
+                    self.historySyncedTask = Task { [weak self] in
+                        await self?.handleBackgroundWatchHistorySynced(syncedCount: syncedCount)
+                    }
+                }
+            }
+            guard !Task.isCancelled, !self.isShutDown else { return }
+            let settings = (try? await self.store.fetchCurationSettings()) ?? CurationSettings()
+            guard !Task.isCancelled, !self.isShutDown else { return }
+            if settings.recordWatchHistory {
+                await self.historySyncService.startPeriodicSync()
+            } else {
+                await self.historySyncService.stopPeriodicSync()
+            }
+            self.historySyncStatus = await self.historySyncService.status()
         }
 
         rssPollTask?.cancel()
@@ -1965,43 +2234,103 @@ final class AppContainer {
                 try? await Task.sleep(nanoseconds: UInt64(interval) * 1_000_000_000)
             }
         }
+
+        // Auto-refresh and repopulate the rolling TV guide every 30 minutes, or faster whenever
+        // any active channel has <= 3 hours of queued videos remaining (checked every 60s).
+        guideAutoRefreshTask?.cancel()
+        guideAutoRefreshTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 60_000_000_000)
+                guard !Task.isCancelled else { break }
+                let shouldContinue: Bool = await {
+                    guard let container = self, !container.isShutDown else { return false }
+                    let didRefresh = await container.guideViewModel.refreshRollingScheduleIfNeeded(force: false)
+                    if didRefresh {
+                        container.prefetchSponsorBlockInBackground()
+                    }
+                    return true
+                }()
+                if !shouldContinue { break }
+            }
+        }
     }
 
-    /// Concurrently fetches SponsorBlock segments (8-way bounded) for upcoming uncached scheduled videos
-    /// without blocking launch or guide rebuilds.
-    private func prefetchSponsorBlockInBackground(maxVideos: Int = 40, maxConcurrency: Int = 8) {
+    func handleActiveVideoChanged() {
+        hasUndoableSponsorSkip = false
+        syncNativeAudioEngineState()
+        guideViewModel.ensureSponsorSegmentsForActivePlayback()
+    }
+
+    func handleRestartCurrentVideoFromBeginning() {
+        hasUndoableSponsorSkip = false
+        macAudioEngine.setSponsorMuted(false)
+        guideViewModel.restartCurrentVideoFromBeginning()
+        playerDispatcher.send(.restartFromBeginning)
+    }
+
+    /// Concurrently fetches SponsorBlock segments (bounded) for upcoming stale/uncached scheduled
+    /// videos using SQLite TTL metadata, prioritizing active/next playback and streaming each result
+    /// straight into `guideViewModel` without blocking launch or forcing full guide reloads.
+    private func prefetchSponsorBlockInBackground(maxVideos: Int = 40, maxConcurrency: Int = 6) {
+        guard !isShutDown else { return }
+        guideViewModel.ensureSponsorSegmentsForActivePlayback()
         sponsorPrefetchTask?.cancel()
         sponsorPrefetchTask = Task { [weak self] in
             guard let self, !Task.isCancelled, !self.isShutDown else { return }
             let settings = self.guideViewModel.settings
             guard settings.sponsorBlockEnabled else { return }
-            let activeCategories = settings.activeSponsorBlockCategories
-            guard !activeCategories.isEmpty else { return }
 
-            // Collect front upcoming slots across all active themes round-robin.
-            var candidates: [Video] = []
+            // Collect upcoming slots round-robin across active themes; activeSlot & nextSlot
+            // are already handled immediately at top priority by `ensureSponsorSegmentsForActivePlayback()`.
+            var pool: [(video: Video, cachedSegments: [SponsorSegment])] = []
             var seen: Set<String> = []
+            if let activeId = self.guideViewModel.activeSlot?.video.videoId {
+                seen.insert(activeId)
+            }
+            if let nextId = self.guideViewModel.nextSlot?.video.videoId {
+                seen.insert(nextId)
+            }
+
             let perThemeLists = self.guideViewModel.themes.map {
                 self.guideViewModel.slotsByTheme[$0.themeId] ?? []
             }
+            let scanCap = maxVideos * 3
             var depth = 0
-            while candidates.count < maxVideos {
+            while pool.count < scanCap {
                 var addedAtDepth = false
                 for slots in perThemeLists {
                     if depth < slots.count {
                         let slot = slots[depth]
-                        let vid = slot.video.videoId
-                        if slot.segments.isEmpty
-                            && !self.checkedSponsorBlockVideoIds.contains(vid)
-                            && seen.insert(vid).inserted {
-                            candidates.append(slot.video)
+                        if seen.insert(slot.video.videoId).inserted {
+                            pool.append((slot.video, slot.segments))
                             addedAtDepth = true
-                            if candidates.count >= maxVideos { break }
+                            if pool.count >= scanCap { break }
                         }
                     }
                 }
                 if !addedAtDepth { break }
                 depth += 1
+            }
+
+            guard !pool.isEmpty else { return }
+
+            let now = Int(Date().timeIntervalSince1970)
+            let metadataByVideoId = (try? await self.store.fetchSponsorFetchMetadata(
+                forVideos: pool.map(\.video.videoId)
+            )) ?? [:]
+            guard !Task.isCancelled, !self.isShutDown else { return }
+
+            var candidates: [Video] = []
+            for entry in pool {
+                if SponsorBlockCachePolicy.shouldFetch(
+                    videoPublishedAt: entry.video.publishedAt,
+                    cachedSegments: entry.cachedSegments,
+                    metadata: metadataByVideoId[entry.video.videoId],
+                    now: now
+                ) {
+                    candidates.append(entry.video)
+                    if candidates.count >= maxVideos { break }
+                }
             }
 
             guard !candidates.isEmpty else { return }
@@ -2010,25 +2339,28 @@ final class AppContainer {
             let dbStore = self.store
             let autoSkipCats = settings.autoSkipCategories
 
-            let outcome: (updatedAny: Bool, completedIds: [String]) = await withTaskGroup(
-                of: (videoId: String, completed: Bool, changed: Bool).self
+            await withTaskGroup(
+                of: (videoId: String, segments: [SponsorSegment], effectiveDuration: Int)?.self
             ) { group in
-                var didUpdate = false
-                var completed: [String] = []
                 var nextIdx = 0
                 let initialBatch = min(maxConcurrency, candidates.count)
 
                 func enqueue(_ video: Video) {
                     group.addTask {
-                        guard !Task.isCancelled else { return (video.videoId, false, false) }
+                        guard !Task.isCancelled else { return nil }
                         do {
                             let fetched = try await sbClient.fetchSegments(
                                 videoId: video.videoId,
-                                categories: activeCategories
+                                categories: SponsorCategory.allCases
                             )
-                            guard !Task.isCancelled else { return (video.videoId, false, false) }
-                            guard !fetched.isEmpty else { return (video.videoId, true, false) }
-                            try await dbStore.replaceSegments(forVideo: video.videoId, segments: fetched)
+                            guard !Task.isCancelled else { return nil }
+                            let fetchedNow = Int(Date().timeIntervalSince1970)
+                            try await dbStore.replaceSegments(
+                                forVideo: video.videoId,
+                                segments: fetched,
+                                fetchedAt: fetchedNow,
+                                queriedAllCategories: true
+                            )
                             let effective = sbClient.effectiveDuration(
                                 rawDurationSec: video.rawDurationSec,
                                 segments: fetched,
@@ -2040,9 +2372,9 @@ final class AppContainer {
                                     effectiveDurationSec: effective
                                 )
                             }
-                            return (video.videoId, true, true)
+                            return (video.videoId, fetched, effective)
                         } catch {
-                            return (video.videoId, false, false)
+                            return nil
                         }
                     }
                 }
@@ -2053,37 +2385,35 @@ final class AppContainer {
                 }
 
                 while let result = await group.next() {
-                    if result.completed {
-                        completed.append(result.videoId)
+                    if let result, !Task.isCancelled, !self.isShutDown {
+                        self.guideViewModel.applySponsorSegments(
+                            result.segments,
+                            forVideoId: result.videoId,
+                            effectiveDurationSec: result.effectiveDuration
+                        )
                     }
-                    if result.changed { didUpdate = true }
-                    if nextIdx < candidates.count, !Task.isCancelled {
+                    if nextIdx < candidates.count, !Task.isCancelled, !self.isShutDown {
                         enqueue(candidates[nextIdx])
                         nextIdx += 1
                     }
                 }
-                return (didUpdate, completed)
-            }
-
-            // Record only videos whose SponsorBlock check actually completed without error/cancellation.
-            for vid in outcome.completedIds {
-                self.checkedSponsorBlockVideoIds.insert(vid)
-            }
-
-            if outcome.updatedAny && !Task.isCancelled && !self.isShutDown {
-                await self.guideViewModel.loadGuide(ensureSchedule: false)
             }
         }
     }
 
     private func pollRSSOnce() async {
+        guard !isShutDown, !Task.isCancelled else { return }
         guard let channels = try? await store.fetchSubscribedChannels(), !channels.isEmpty else {
             return
         }
+        guard !isShutDown, !Task.isCancelled else { return }
         let results = await rssPoller.pollChannels(channels)
+        guard !isShutDown, !Task.isCancelled else { return }
+
         var candidateStubIds: [String] = []
         var seenStubIds: Set<String> = []
         for result in results {
+            guard !isShutDown, !Task.isCancelled else { return }
             switch result.status {
             case .updated(let stubs, let etag, let lastModified):
                 try? await store.updateChannelRSSMetadata(
@@ -2109,19 +2439,40 @@ final class AppContainer {
             }
         }
 
+        guard !candidateStubIds.isEmpty, !isShutDown, !Task.isCancelled else { return }
         let existingVideos = (try? await store.fetchVideos(ids: candidateStubIds)) ?? []
-        let richExistingIds = Set(existingVideos.filter { $0.rawDurationSec > 0 }.map(\.videoId))
-        let newVideoIds = candidateStubIds.filter { !richExistingIds.contains($0) }
+        let nowUnix = Int(Date().timeIntervalSince1970)
+        // Exclude already-enriched, unavailable, or recently-checked live/upcoming videos so
+        // no-op RSS polls do not trigger pointless API checks or poison the Guide Snapshot watermark.
+        let skipIds = Set(existingVideos.compactMap { video -> String? in
+            if video.rawDurationSec > 0 || video.isUnavailable {
+                return video.videoId
+            }
+            if video.isLiveOrUpcoming,
+               (nowUnix - video.fetchedAt) < YouTubeDataAPIClient.liveOrUpcomingRecheckTTLSec {
+                return video.videoId
+            }
+            return nil
+        })
+        let newVideoIds = candidateStubIds.filter { !skipIds.contains($0) }
 
-        if !newVideoIds.isEmpty, await authService.isSignedIn() {
-            _ = try? await apiClient.enrichUncachedVideos(videoIds: newVideoIds)
-            try? await scheduler.ensureRollingSchedule(
-                now: guideViewModel.nowUnix,
-                preservingActiveVideo: currentPreservingActiveVideo()
-            )
-            await guideViewModel.loadGuide(ensureSchedule: false)
-            markLocalScheduleMutationAndPublishSnapshot()
+        guard !newVideoIds.isEmpty, !isShutDown, !Task.isCancelled, await authService.isSignedIn() else {
+            return
         }
+        guard let enrichResult = try? await apiClient.enrichUncachedVideos(videoIds: newVideoIds),
+              !enrichResult.newlyFetched.isEmpty,
+              !isShutDown, !Task.isCancelled else {
+            return
+        }
+        try? await scheduler.ensureRollingSchedule(
+            now: guideViewModel.nowUnix,
+            preservingActiveVideo: currentPreservingActiveVideo()
+        )
+        guard !isShutDown, !Task.isCancelled else { return }
+        await guideViewModel.loadGuide(ensureSchedule: false)
+        guard !isShutDown, !Task.isCancelled else { return }
+        prefetchSponsorBlockInBackground()
+        markLocalScheduleMutationAndPublishSnapshot()
     }
 
     private func reloadWatchHistoryIfActive() async {
@@ -2130,12 +2481,21 @@ final class AppContainer {
         }
     }
 
+    private func currentScheduleFingerprint() -> [String: [String]] {
+        guideViewModel.slotsByTheme.mapValues { slots in
+            slots.map { "\($0.video.videoId)@\($0.slot.startTime)" }
+        }
+    }
+
     private func handleBackgroundWatchHistorySynced(syncedCount: Int) async {
+        guard !isShutDown, !Task.isCancelled else { return }
         historySyncStatus = await historySyncService.status()
+        guard !isShutDown, !Task.isCancelled else { return }
         syncActivityTracker.appendLog(
             stage: "Watch History",
-            message: "Synced \(syncedCount) watched videos from YouTube /feed/history; evicting watched slots from guide."
+            message: "Synced \(syncedCount) updated watch-history entries from YouTube /feed/history."
         )
+        let beforeFingerprint = currentScheduleFingerprint()
         let preserving: (themeId: String, videoId: String)? = guideViewModel.activeSlot.map {
             (themeId: $0.slot.themeId, videoId: $0.video.videoId)
         }
@@ -2143,10 +2503,19 @@ final class AppContainer {
             now: guideViewModel.nowUnix,
             preservingActiveVideo: preserving
         )
+        guard !isShutDown, !Task.isCancelled else { return }
         await guideViewModel.loadGuide(ensureSchedule: false)
+        guard !isShutDown, !Task.isCancelled else { return }
+        let afterFingerprint = currentScheduleFingerprint()
+        prefetchSponsorBlockInBackground()
         await reloadWatchHistoryIfActive()
         await settingsViewModel.load(preserveFeedback: true)
-        markLocalScheduleMutationAndPublishSnapshot()
+        guard !isShutDown, !Task.isCancelled else { return }
+        // Only bump the Guide Snapshot local mutation watermark when synced history actually
+        // evicted or changed scheduled slots, preventing no-op polls from blocking peer sync.
+        if beforeFingerprint != afterFingerprint {
+            markLocalScheduleMutationAndPublishSnapshot()
+        }
     }
 
     private func installScrollWheelMonitor() {
@@ -2190,13 +2559,27 @@ final class AppContainer {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
             guard self.startupAuthStep == .ready else { return event }
-            let isTextFieldFocused = (NSApp.keyWindow?.firstResponder as? NSTextView) != nil
+            let primaryWindow = self.primaryAppWindow()
+            let keyWindow = NSApp.keyWindow
+            let isNonPrimaryWindow = (event.window != nil && primaryWindow != nil && event.window !== primaryWindow)
+                || (keyWindow != nil && primaryWindow != nil && keyWindow !== primaryWindow)
+            let isSheetActive = (keyWindow?.attachedSheet != nil)
+                || (keyWindow?.sheetParent != nil)
+                || (primaryWindow?.attachedSheet != nil)
+                || (NSApp.mainWindow?.attachedSheet != nil)
+                || (NSApp.modalWindow != nil)
+            let isTextFieldFocused = KeyEventInput.isResponderTextOrWebInput(
+                keyWindow?.firstResponder,
+                excludingView: self.persistentWebPlayerHost.webView
+            )
             let hasDismissibleOverlay = self.hoverHUDController.isAnyMenuPresented
                 || self.guideViewModel.isMiniGuideVisible
             let isModalPresented = self.isPresentingRecommendedThemes
                 || self.isPresentingSyncActivity
-                || (NSApp.keyWindow?.attachedSheet != nil)
-                || (NSApp.modalWindow != nil)
+                || isSheetActive
+                || isNonPrimaryWindow
+            let isPlayerSurfaceActive = self.isMainWindowVisible
+                && (self.selectedDestination == .liveGuide || self.guideViewModel.isFullScreen)
             let input = KeyEventInput.from(
                 nsEvent: event,
                 isFullScreen: self.guideViewModel.isFullScreen,
@@ -2204,7 +2587,8 @@ final class AppContainer {
                 hasPendingSponsorPrompt: self.guideViewModel.pendingSponsorPrompt != nil,
                 hasUndoableSponsorSkip: self.hasUndoableSponsorSkip,
                 hasDismissibleOverlay: hasDismissibleOverlay,
-                isModalPresented: isModalPresented
+                isModalPresented: isModalPresented,
+                isPlayerSurfaceActive: isPlayerSurfaceActive
             )
             guard let action = KeyboardShortcutRouter.route(input) else {
                 return event
@@ -2242,26 +2626,35 @@ final class AppContainer {
                 }
             }
         case .appendChannelDigit(let digit):
+            numericCommitGeneration &+= 1
+            let generation = numericCommitGeneration
             numericCommitTask?.cancel()
+            numericCommitTask = nil
             Task { [weak self] in
                 guard let self else { return }
                 await self.guideViewModel.appendNumericDigit(digit)
                 self.syncNativeAudioEngineState()
+                guard self.numericCommitGeneration == generation else { return }
                 if !self.guideViewModel.numericTuneBuffer.isEmpty {
+                    self.numericCommitTask?.cancel()
                     self.numericCommitTask = Task { [weak self] in
                         try? await Task.sleep(nanoseconds: 1_200_000_000)
-                        guard !Task.isCancelled else { return }
-                        await self?.guideViewModel.commitNumericBuffer()
-                        self?.syncNativeAudioEngineState()
+                        guard !Task.isCancelled, let self, self.numericCommitGeneration == generation else { return }
+                        await self.guideViewModel.commitNumericBuffer()
+                        self.syncNativeAudioEngineState()
                     }
                 }
             }
         case .toggleMiniGuide:
             guideViewModel.isMiniGuideVisible.toggle()
         case .skipCurrentVideo:
+            guard guideViewModel.activeSlot != nil,
+                  selectedDestination == .liveGuide || guideViewModel.isFullScreen else { return }
             hoverHUDController.handlePointerEntered()
             hoverHUDController.setSkipMenuPresented(true)
         case .openBlockChannelMenu:
+            guard guideViewModel.activeSlot != nil,
+                  selectedDestination == .liveGuide || guideViewModel.isFullScreen else { return }
             hoverHUDController.handlePointerEntered()
             hoverHUDController.setOverflowMenuPresented(true)
             hoverHUDController.setBlockMenuPresented(true)
@@ -2275,6 +2668,7 @@ final class AppContainer {
             }
         case .confirmSponsorSkip:
             if let decision = playerDispatcher.confirmPromptedSponsorSkip() {
+                guideViewModel.pendingSponsorPrompt = nil
                 handleSponsorDecision(decision)
             }
         case .undoSponsorSkip:
@@ -2571,15 +2965,18 @@ private final class AppContainerRemoteAPIHandler: RemoteAPIControlHandler {
         }
         let gm = container.guideViewModel
         if let mode {
-            var latest = try await container.store.fetchCurationSettings()
-            if let activeThemeId = gm.activeThemeId, latest.perThemeAudioOverrides[activeThemeId] != nil {
-                latest.perThemeAudioOverrides[activeThemeId] = mode
-            } else {
-                latest.audioNormalizationMode = mode
+            let targetThemeId = gm.activeThemeId
+            let latest = try await container.store.updateCurationSettings(now: Int(Date().timeIntervalSince1970)) { settings in
+                var updated = settings
+                if let targetThemeId, updated.perThemeAudioOverrides[targetThemeId] != nil {
+                    updated.perThemeAudioOverrides[targetThemeId] = mode
+                } else {
+                    updated.audioNormalizationMode = mode
+                }
+                return updated
             }
-            try await container.store.saveCurationSettings(latest, updatedAt: Int(Date().timeIntervalSince1970))
             gm.settings = latest
-            container.settingsViewModel.settings = latest
+            container.settingsViewModel.applyExternalSettingsSync(latest)
             container.playerDispatcher.send(.setAudioMode(gm.activeAudioMode))
             container.syncNativeAudioEngineState()
         } else {

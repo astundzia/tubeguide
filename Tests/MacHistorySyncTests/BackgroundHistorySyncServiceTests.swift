@@ -507,11 +507,12 @@ struct BackgroundHistorySyncServiceTests {
         #expect(kept.title == "Original Enriched Title")
         #expect(kept.rawDurationSec == 1800)
 
-        // Newly scraped video & channel are stored locally
+        // Newly scraped video & channel are stored locally as rawDurationSec == 0 stubs so
+        // YouTubeDataAPIClient enrichment and channel medianViews are never poisoned.
         let scraped = try #require(try await store.fetchVideo(id: "vid_new_002"))
         #expect(scraped.title == "Building Swift 6 Concurrency Apps")
         #expect(scraped.channelId == "UC_SWIFTLAB")
-        #expect(scraped.rawDurationSec == 1125)
+        #expect(scraped.rawDurationSec == 0)
 
         let channel = try #require(try await store.fetchChannel(id: "UC_SWIFTLAB"))
         #expect(channel.title == "Swift Lab")
@@ -744,6 +745,93 @@ struct BackgroundHistorySyncServiceTests {
         let phoneWatch = try #require(try await store.fetchWatchHistory(videoId: "phone_watch_02"))
         #expect(phoneWatch.percentWatched == 80)
         #expect(phoneWatch.source == .ytHistorySync)
+    }
+
+    @Test("Enforces pausedIgnoredVideoIds unconditionally, guards recordWatchHistory=false, skips no-op callbacks, and unwinds cancelled waiters promptly")
+    func pausedPrivacyGuardsNoOpSuppressionAndWaiterCancellation() async throws {
+        let store = try SQLiteDatabaseStore(inMemory: true)
+        let clock = FixedClock(nowUnix: 1_765_980_000)
+
+        // Pre-seed a partial (5%) row for a video later played while paused
+        try await store.upsertWatchHistory(WatchHistoryEntry(
+            videoId: "partial_ign",
+            watchedAt: clock.nowUnix - 500,
+            progressSec: 30,
+            percentWatched: 5,
+            allowReplay: false,
+            source: .local
+        ))
+        _ = await PausedWatchHistoryRegistry.add(videoId: "partial_ign", in: store, now: clock.nowUnix)
+
+        let callbackRecorder = CallbackRecorder()
+        let html = Self.makeHistoryHTML(entries: [
+            (videoId: "partial_ign", length: "10:00", percent: 100),
+            (videoId: "normal_vid1", length: "10:00", percent: 80)
+        ])
+        let service = BackgroundHistorySyncService(
+            store: store,
+            pageLoader: StaticHistoryPageLoader(html: html),
+            clock: clock,
+            onHistorySynced: { count in await callbackRecorder.record(count: count) }
+        )
+
+        // 1. When recordWatchHistory == false, syncWatchHistoryNow returns 0 without writing
+        try await store.saveCurationSettings(CurationSettings(recordWatchHistory: false), updatedAt: clock.nowUnix)
+        let pausedCount = try await service.syncWatchHistoryNow()
+        #expect(pausedCount == 0)
+        #expect(try await store.fetchWatchHistory(videoId: "normal_vid1") == nil)
+
+        // 2. Re-enable recordWatchHistory: partial_ign MUST remain 5% (never upgraded to 100%)
+        try await store.saveCurationSettings(CurationSettings(recordWatchHistory: true), updatedAt: clock.nowUnix + 1)
+        let synced1 = try await service.syncWatchHistoryNow()
+        #expect(synced1 == 1)
+        #expect(try await store.fetchWatchHistory(videoId: "partial_ign")?.percentWatched == 5)
+        #expect(try await store.fetchWatchHistory(videoId: "normal_vid1")?.percentWatched == 80)
+        #expect(await callbackRecorder.counts() == [1])
+
+        // 3. No-op re-poll with identical data must NOT fire onHistorySynced again
+        _ = try await service.syncWatchHistoryNow()
+        #expect(await callbackRecorder.counts() == [1])
+
+        // 4. DOM fallback missing progress sentinel parses as 0% (never 100%)
+        let domPayload = """
+        {
+          "contents": null,
+          "onResponseReceivedActions": [{
+            "appendContinuationItemsAction": {
+              "continuationItems": [{
+                "videoRenderer": {
+                  "videoId": "dom_miss_01",
+                  "title": { "simpleText": "DOM Fallback Card" },
+                  "tgDomFallbackMissingProgress": true
+                }
+              }]
+            }
+          }]
+        }
+        """
+        let parsedDom = try YouTubeInitialDataParser().parseHistoryItems(from: domPayload, syncedAt: clock.nowUnix)
+        #expect(parsedDom.first?.entry.percentWatched == 0)
+
+        // 5. Cancelling one coalesced waiter unwinds immediately without blocking on sibling waiter
+        let slowLoader = StaticHistoryPageLoader {
+            try await Task.sleep(for: .milliseconds(250))
+            return html
+        }
+        let coalescedService = BackgroundHistorySyncService(store: store, pageLoader: slowLoader, clock: clock)
+        let waiterA = Task { try await coalescedService.syncWatchHistoryNow() }
+        let waiterB = Task { try await coalescedService.syncWatchHistoryNow() }
+        try await Task.sleep(for: .milliseconds(20))
+        waiterA.cancel()
+        let startCancel = ContinuousClock.now
+        do {
+            _ = try await waiterA.value
+            Issue.record("Expected CancellationError for cancelled waiterA")
+        } catch is CancellationError {
+            #expect(ContinuousClock.now - startCancel < .milliseconds(120))
+        }
+        let bResult = try await waiterB.value
+        #expect(bResult == 1)
     }
 }
 

@@ -65,8 +65,13 @@ let package = Package(
             path: "Packages/TubeGuideCore/Sources/IngestionRSS"
         ),
         .target(
+            name: "TubeGuideAtomics",
+            path: "Packages/TubeGuideCore/Sources/Atomics",
+            publicHeadersPath: "include"
+        ),
+        .target(
             name: "TubeGuideAudioDSP",
-            dependencies: ["TubeGuideDomain"],
+            dependencies: ["TubeGuideDomain", "TubeGuideAtomics"],
             path: "Packages/TubeGuideCore/Sources/AudioDSP"
         ),
         .target(
@@ -119,7 +124,10 @@ let package = Package(
             dependencies: [
                 "TubeGuideDomain"
             ],
-            path: "Apps/SharedUI/Sources"
+            path: "Apps/SharedUI/Sources",
+            resources: [
+                .process("Resources")
+            ]
         ),
         .target(
             name: "TubeGuideTVPlayerEngine",

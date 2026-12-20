@@ -482,11 +482,11 @@ struct GoogleTakeoutImporterTests {
         #expect(batchSizes.count >= 8) // 4,001 entries across batchSize 500 => >= 9 batches
         #expect(batchSizes.allSatisfy { $0 > 0 && $0 <= batchSize })
 
-        // Verify O(N^2) channel scans and N+1 watch_history queries are eliminated:
-        // fetchAllChannels and fetchAllWatchHistory are called ONCE total, and per-video
-        // fetchWatchHistory(videoId:) is never called in a loop.
-        #expect(await spyStore.recordedFetchAllChannelsCount() == 1)
-        #expect(await spyStore.recordedFetchAllWatchHistoryCount() == 1)
+        // Verify O(N^2) full-table scans and N+1 watch_history queries are eliminated:
+        // per-batch `fetchWatchHistory(videoIds:)` and `insert*IfAbsent` avoid full-table
+        // `fetchAllChannels` / `fetchAllWatchHistory` scans and per-video loops entirely.
+        #expect(await spyStore.recordedFetchAllChannelsCount() == 0)
+        #expect(await spyStore.recordedFetchAllWatchHistoryCount() == 0)
         #expect(await spyStore.recordedSingleWatchHistoryFetchCount() == 0)
 
         // Fast completion check (< 5 seconds; typically well under 250ms).
@@ -718,6 +718,9 @@ private actor BatchTrackingDatabaseStore: DatabaseStore {
     // ChannelRepository
     func upsertChannel(_ channel: Channel) async throws { try await wrapped.upsertChannel(channel) }
     func upsertChannels(_ channels: [Channel]) async throws { try await wrapped.upsertChannels(channels) }
+    func insertChannelsIfAbsent(_ channels: [Channel]) async throws {
+        try await wrapped.insertChannelsIfAbsent(channels)
+    }
     func fetchChannel(id: String) async throws -> Channel? { try await wrapped.fetchChannel(id: id) }
     func fetchAllChannels() async throws -> [Channel] {
         fetchAllChannelsCount += 1
@@ -753,6 +756,12 @@ private actor BatchTrackingDatabaseStore: DatabaseStore {
     // VideoRepository
     func upsertVideo(_ video: Video) async throws { try await wrapped.upsertVideo(video) }
     func upsertVideos(_ videos: [Video]) async throws { try await wrapped.upsertVideos(videos) }
+    func insertVideosIfAbsent(_ videos: [Video]) async throws {
+        try await wrapped.insertVideosIfAbsent(videos)
+    }
+    func updateVideoDiscoveryThemeIfNil(videoIds: [String], themeId: String) async throws {
+        try await wrapped.updateVideoDiscoveryThemeIfNil(videoIds: videoIds, themeId: themeId)
+    }
     func fetchVideo(id: String) async throws -> Video? { try await wrapped.fetchVideo(id: id) }
     func fetchVideos(ids: [String]) async throws -> [Video] { try await wrapped.fetchVideos(ids: ids) }
     func fetchAllVideos() async throws -> [Video] { try await wrapped.fetchAllVideos() }
@@ -778,6 +787,12 @@ private actor BatchTrackingDatabaseStore: DatabaseStore {
     func fetchWatchHistory(videoId: String) async throws -> WatchHistoryEntry? {
         singleWatchHistoryFetchCount += 1
         return try await wrapped.fetchWatchHistory(videoId: videoId)
+    }
+    func fetchWatchHistory(videoIds: [String]) async throws -> [String: WatchHistoryEntry] {
+        try await wrapped.fetchWatchHistory(videoIds: videoIds)
+    }
+    func fetchRecentWatchHistory(limit: Int) async throws -> [WatchHistoryEntry] {
+        try await wrapped.fetchRecentWatchHistory(limit: limit)
     }
     func fetchAllWatchHistory() async throws -> [WatchHistoryEntry] {
         fetchAllWatchHistoryCount += 1

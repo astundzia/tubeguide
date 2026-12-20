@@ -127,7 +127,7 @@ public final class WebPlayerSessionStore {
         var result: [SyncedHTTPCookie] = []
         result.reserveCapacity(cookies.count)
         for cookie in cookies {
-            guard SyncedHTTPCookie.isAllowedYouTubeSessionDomain(cookie.domain) else { continue }
+            guard let normalizedDomain = SyncedHTTPCookie.normalizedAllowedYouTubeDomain(cookie.domain) else { continue }
             guard !cookie.name.isEmpty, !cookie.value.isEmpty else { continue }
             if let expires = cookie.expiresDate, expires <= now {
                 continue
@@ -136,7 +136,7 @@ public final class WebPlayerSessionStore {
                 SyncedHTTPCookie(
                     name: cookie.name,
                     value: cookie.value,
-                    domain: cookie.domain,
+                    domain: normalizedDomain,
                     path: cookie.path.isEmpty ? "/" : cookie.path,
                     expiresAt: cookie.expiresDate?.timeIntervalSince1970,
                     isSecure: cookie.isSecure,
@@ -157,14 +157,14 @@ public final class WebPlayerSessionStore {
         from synced: SyncedHTTPCookie,
         now: Date = Date()
     ) -> HTTPCookie? {
-        guard SyncedHTTPCookie.isAllowedYouTubeSessionDomain(synced.domain) else { return nil }
+        guard let normalizedDomain = SyncedHTTPCookie.normalizedAllowedYouTubeDomain(synced.domain) else { return nil }
         guard !synced.name.isEmpty, !synced.value.isEmpty else { return nil }
         guard !synced.isExpired(at: now) else { return nil }
 
         var properties: [HTTPCookiePropertyKey: Any] = [
             .name: synced.name,
             .value: synced.value,
-            .domain: synced.domain,
+            .domain: normalizedDomain,
             .path: synced.path.isEmpty ? "/" : synced.path
         ]
         if let expiresAt = synced.expiresAt {

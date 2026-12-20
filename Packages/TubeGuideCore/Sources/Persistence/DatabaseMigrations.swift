@@ -190,13 +190,58 @@ internal enum DatabaseMigrator {
                 "DROP INDEX IF EXISTS idx_epg_schedule_theme_start;",
                 "DROP INDEX IF EXISTS idx_videos_published_at;"
             ]
+        ),
+        DatabaseMigration(
+            version: 4,
+            name: "sponsor_fetch_metadata_v4",
+            statements: [
+                """
+                CREATE TABLE IF NOT EXISTS sponsor_fetch_metadata (
+                    video_id                TEXT PRIMARY KEY REFERENCES videos(video_id) ON DELETE CASCADE,
+                    fetched_at              INTEGER NOT NULL,
+                    segment_count           INTEGER NOT NULL DEFAULT 0,
+                    queried_all_categories  INTEGER NOT NULL DEFAULT 1
+                );
+                """,
+                "CREATE INDEX IF NOT EXISTS idx_sponsor_fetch_metadata_fetched_at ON sponsor_fetch_metadata(fetched_at);"
+            ]
+        ),
+        DatabaseMigration(
+            version: 5,
+            name: "sync_dirty_timestamps_and_index_cleanup_v5",
+            statements: [
+                """
+                CREATE TABLE IF NOT EXISTS sync_dirty_timestamps (
+                    record_name             TEXT PRIMARY KEY,
+                    mutated_at              INTEGER NOT NULL
+                );
+                """,
+                "DROP INDEX IF EXISTS idx_watch_history_source_pct;",
+                "DROP INDEX IF EXISTS idx_videos_channel_id;"
+            ]
         )
     ]
 
     internal static func migrate(_ connection: SQLiteConnection) throws {
-        let currentVersion = try connection.queryScalarInt("PRAGMA user_version;") ?? 0
-        for migration in migrations where migration.version > currentVersion {
-            try connection.inTransaction {
+        let initialVersion = try connection.queryScalarInt("PRAGMA user_version;") ?? 0
+        if initialVersion > latestVersion {
+            throw DomainError.persistenceError(
+                "Database schema version \(initialVersion) is newer than supported version \(latestVersion)."
+            )
+        }
+        guard initialVersion < latestVersion else { return }
+
+        let orderedMigrations = migrations.sorted { $0.version < $1.version }
+        try connection.inTransaction {
+            // Re-read PRAGMA user_version inside BEGIN IMMEDIATE to prevent concurrent openers
+            // from racing and downgrading user_version or re-running non-idempotent DDL.
+            let liveVersion = try connection.queryScalarInt("PRAGMA user_version;") ?? 0
+            if liveVersion > latestVersion {
+                throw DomainError.persistenceError(
+                    "Database schema version \(liveVersion) is newer than supported version \(latestVersion)."
+                )
+            }
+            for migration in orderedMigrations where migration.version > liveVersion {
                 for sql in migration.statements {
                     try connection.execute(sql)
                 }

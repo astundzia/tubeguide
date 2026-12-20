@@ -332,6 +332,36 @@ struct SQLiteRepositoryTests {
         #expect(stats[0].statId != nil)
         #expect(stats[1].videoId == "vid_1")
         #expect(abs((try await store.totalTimeSavedSeconds()) - 82.75) < 0.0001)
+
+        // Atomic replaceSegments with fetch metadata + batched metadata queries
+        try await store.replaceSegments(
+            forVideo: "vid_1",
+            segments: initialSegments,
+            fetchedAt: 1_765_900_500,
+            queriedAllCategories: true
+        )
+        try await store.replaceSegments(
+            forVideo: "vid_2",
+            segments: [],
+            fetchedAt: 1_765_900_600,
+            queriedAllCategories: false
+        )
+        let meta1 = try #require(try await store.fetchSponsorFetchMetadata(forVideo: "vid_1"))
+        #expect(meta1 == SponsorSegmentFetchMetadata(
+            videoId: "vid_1",
+            fetchedAt: 1_765_900_500,
+            segmentCount: 3,
+            queriedAllCategories: true
+        ))
+        let batchMeta = try await store.fetchSponsorFetchMetadata(forVideos: ["vid_1", "vid_2", "vid_missing"])
+        #expect(batchMeta.count == 2)
+        #expect(batchMeta["vid_2"] == SponsorSegmentFetchMetadata(
+            videoId: "vid_2",
+            fetchedAt: 1_765_900_600,
+            segmentCount: 0,
+            queriedAllCategories: false
+        ))
+        #expect(batchMeta["vid_missing"] == nil)
     }
 
     // MARK: - WatchHistoryRepository

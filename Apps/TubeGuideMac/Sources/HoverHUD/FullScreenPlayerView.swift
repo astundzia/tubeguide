@@ -176,7 +176,7 @@ public struct FullScreenPlayerView<PlayerSurface: View>: View {
             HStack(alignment: .top, spacing: 12) {
                 if controller.isChannelBannerVisible, let bannerTheme = controller.channelBannerTheme {
                     channelSurfBanner(for: bannerTheme)
-                        .transition(.move(edge: .top).combined(with: .opacity))
+                        .transition(.scale(scale: 0.90, anchor: .topLeading).combined(with: .opacity))
                 }
 
                 if !guideViewModel.numericTuneBuffer.isEmpty {
@@ -212,49 +212,22 @@ public struct FullScreenPlayerView<PlayerSurface: View>: View {
             Spacer()
         }
         .allowsHitTesting(false)
-        .animation(.easeInOut(duration: 0.2), value: controller.isChannelBannerVisible)
+        .animation(.spring(response: 0.26, dampingFraction: 0.82), value: controller.isChannelBannerVisible)
+        .animation(.spring(response: 0.26, dampingFraction: 0.82), value: controller.channelBannerTheme?.themeId)
         .animation(.easeInOut(duration: controller.fadeInDurationSec), value: controller.isHUDVisible)
     }
 
     private func channelSurfBanner(for theme: Theme) -> some View {
-        let accentColor = Color(hex: theme.colorHex)
-
-        return HStack(spacing: 12) {
-            RoundedRectangle(cornerRadius: 2, style: .continuous)
-                .fill(accentColor)
-                .frame(width: 4, height: 42)
-
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 8) {
-                    Image(systemName: theme.iconName)
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundStyle(accentColor)
-
-                    Text(Self.channelBannerHeadline(for: theme))
-                        .font(.system(size: 15, weight: .heavy, design: .monospaced))
-                        .foregroundStyle(BroadcastTheme.textPrimary)
-                        .tracking(0.6)
-                }
-
-                if let activeSlot = guideViewModel.activeSlot, activeSlot.slot.themeId == theme.themeId {
-                    Text("\(activeSlot.video.title) • \(activeSlot.channel.title)")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(BroadcastTheme.textSecondary)
-                        .lineLimit(1)
-                }
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color.black.opacity(0.84))
+        let matchingSlot = (guideViewModel.activeSlot?.slot.themeId == theme.themeId)
+            ? guideViewModel.activeSlot
+            : nil
+        return ChannelTuneBannerView(
+            theme: theme,
+            headline: Self.channelBannerHeadline(for: theme),
+            videoTitle: matchingSlot?.video.title,
+            channelTitle: matchingSlot?.channel.title,
+            style: .fullScreen
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(accentColor.opacity(0.65), lineWidth: 1)
-        )
-        .shadow(color: Color.black.opacity(0.6), radius: 14, y: 4)
     }
 
     private func numericTuneOverlay(buffer: String) -> some View {
@@ -316,17 +289,48 @@ public struct FullScreenPlayerView<PlayerSurface: View>: View {
                 .padding(.bottom, 20)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             } else {
-                bottomScrubBarChrome
-                    .opacity(controller.isHUDVisible ? 1.0 : 0.0)
-                    .allowsHitTesting(controller.isHUDVisible)
-                    .animation(.easeInOut(duration: controller.fadeInDurationSec), value: controller.isHUDVisible)
+                FullScreenBottomScrubBarChromeView(
+                    guideViewModel: guideViewModel,
+                    controller: controller,
+                    onTogglePlayPause: onTogglePlayPause,
+                    onSetVolume: onSetVolume,
+                    onToggleMute: onToggleMute,
+                    onSeek: onSeek,
+                    onToggleCaptions: onToggleCaptions,
+                    onToggleSubscribe: onToggleSubscribe,
+                    onRateVideo: onRateVideo
+                )
             }
         }
         .animation(.easeInOut(duration: 0.22), value: guideViewModel.isMiniGuideVisible)
         .animation(.easeInOut(duration: 0.18), value: guideViewModel.activeUndoAction?.id)
     }
+}
 
-    private var bottomScrubBarChrome: some View {
+/// Dedicated child view isolating 1-4 Hz playback telemetry reads strictly behind `controller.isHUDVisible`
+/// so Full Screen playback triggers zero `FullScreenPlayerView` / `playerSurface()` rebuilds while HUD is hidden.
+private struct FullScreenBottomScrubBarChromeView: View {
+    let guideViewModel: GuideViewModel
+    let controller: HoverHUDController
+    let onTogglePlayPause: (() -> Void)?
+    let onSetVolume: ((Double) -> Void)?
+    let onToggleMute: (() -> Void)?
+    let onSeek: ((Double) -> Void)?
+    let onToggleCaptions: (() -> Void)?
+    let onToggleSubscribe: (() -> Void)?
+    let onRateVideo: ((VideoRating) -> Void)?
+
+    var body: some View {
+        Group {
+            if controller.isHUDVisible {
+                visibleChrome
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeInOut(duration: controller.fadeInDurationSec), value: controller.isHUDVisible)
+    }
+
+    private var visibleChrome: some View {
         let durationSec: Double = {
             if guideViewModel.telemetry.durationSec > 0 {
                 return guideViewModel.telemetry.durationSec
@@ -473,6 +477,9 @@ public struct FullScreenPlayerView<PlayerSurface: View>: View {
                 showTimeLabels: true,
                 onSeek: { targetSec in
                     onSeek?(targetSec)
+                },
+                onDraggingChanged: { dragging in
+                    controller.setScrubDragging(dragging)
                 }
             )
         }

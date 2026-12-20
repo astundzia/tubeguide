@@ -214,11 +214,46 @@ public struct ThemesAndChannelsView: View {
             }
             uiState.hydrate(from: viewModel.selectedTheme)
         }
-        .onChange(of: viewModel.selectedTheme) { _, newTheme in
-            uiState.hydrate(from: newTheme)
+        .onChange(of: viewModel.selectedTheme) { oldTheme, newTheme in
+            guard let newTheme else {
+                uiState.hydrate(from: nil)
+                return
+            }
+            if uiState.loadedThemeId != newTheme.themeId {
+                uiState.hydrate(from: newTheme)
+            } else if let oldTheme, !uiState.hasUnsavedChanges(comparedTo: oldTheme) {
+                uiState.hydrate(from: newTheme)
+            } else if let oldTheme, oldTheme.discoveryQueries != newTheme.discoveryQueries {
+                uiState.draftDiscoveryQueries = newTheme.discoveryQueries
+            }
         }
         .sheet(isPresented: $uiState.isPresentingNewThemeSheet) {
             newThemeSheet
+        }
+        .confirmationDialog(
+            "Delete Channel Theme?",
+            isPresented: Binding(
+                get: { uiState.themeIdPendingDelete != nil },
+                set: { presented in
+                    if !presented {
+                        uiState.themeIdPendingDelete = nil
+                    }
+                }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("Delete Theme", role: .destructive) {
+                if let idToDelete = uiState.themeIdPendingDelete {
+                    uiState.themeIdPendingDelete = nil
+                    Task { await viewModel.deleteTheme(idToDelete) }
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                uiState.themeIdPendingDelete = nil
+            }
+        } message: {
+            let pendingName = viewModel.themes.first { $0.themeId == uiState.themeIdPendingDelete }?.name ?? "this theme"
+            Text("This removes \"\(pendingName)\", its keyword rules, channel assignments, and scheduled EPG slots. This cannot be undone.")
         }
     }
 
@@ -318,8 +353,7 @@ public struct ThemesAndChannelsView: View {
             HStack {
                 if let selected = viewModel.selectedTheme {
                     Button(role: .destructive) {
-                        let idToDelete = selected.themeId
-                        Task { await viewModel.deleteTheme(idToDelete) }
+                        uiState.themeIdPendingDelete = selected.themeId
                     } label: {
                         Label("Delete Theme", systemImage: "trash")
                             .font(.system(size: 12, weight: .medium))
@@ -440,7 +474,8 @@ public struct ThemesAndChannelsView: View {
                 colorHex: uiState.isCustomHexValid ? uiState.draftColorHex : theme.colorHex,
                 iconName: uiState.draftIconName,
                 title: uiState.draftName.isEmpty ? theme.name : uiState.draftName,
-                size: .standard
+                size: .standard,
+                themeId: theme.themeId
             )
 
             Spacer()
@@ -880,6 +915,7 @@ public struct ThemesAndChannelsView: View {
                     LazyVStack(spacing: 6) {
                         ForEach(displayedChannels) { channel in
                             let isAssigned = viewModel.assignedChannelIds.contains(channel.channelId)
+                            let isToggleInFlight = viewModel.inFlightChannelToggleIds.contains(channel.channelId)
                             let toggleBinding = Binding<Bool>(
                                 get: { isAssigned },
                                 set: { _ in
@@ -891,6 +927,7 @@ public struct ThemesAndChannelsView: View {
                                 Toggle("", isOn: toggleBinding)
                                     .toggleStyle(.checkbox)
                                     .labelsHidden()
+                                    .disabled(isToggleInFlight)
 
                                 VStack(alignment: .leading, spacing: 2) {
                                     HStack(spacing: 6) {
@@ -1050,15 +1087,15 @@ public struct ThemesAndChannelsView: View {
             uiState.draftDiscoveryQueries.append(trimmed)
         }
         uiState.newDiscoveryQuery = ""
-        let updated = uiState.buildTheme(updating: theme)
-        Task { await viewModel.saveTheme(updated) }
+        let queries = uiState.draftDiscoveryQueries
+        Task { await viewModel.updateDiscoveryQueries(forTheme: theme.themeId, queries: queries) }
     }
 
     private func removeDiscoveryQuery(at index: Int, for theme: Theme) {
         guard uiState.draftDiscoveryQueries.indices.contains(index) else { return }
         uiState.draftDiscoveryQueries.remove(at: index)
-        let updated = uiState.buildTheme(updating: theme)
-        Task { await viewModel.saveTheme(updated) }
+        let queries = uiState.draftDiscoveryQueries
+        Task { await viewModel.updateDiscoveryQueries(forTheme: theme.themeId, queries: queries) }
     }
 
     private func submitKeywordRule() {

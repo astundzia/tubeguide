@@ -477,6 +477,76 @@ struct WebPlayerSessionAndViewsTests {
         #expect(decisions.count == 1)
     }
 
+    @Test("Mid-playback updateSponsorSegments skips immediately and explicit unmute clears sponsor mute cleanly")
+    @MainActor
+    func lateSponsorSegmentsAndExplicitUnmuteDuringMuteSegment() throws {
+        let clock = FixedClock(nowUnix: 1_765_900_000)
+        let dispatcher = WebPlayerCommandDispatcher()
+        var decisions: [SponsorBlockDecision] = []
+
+        let view = YouTubeWebPlayerView(
+            videoId: "vid_dynamic",
+            sponsorSegments: [],
+            dispatcher: dispatcher,
+            sessionStore: WebPlayerSessionStore(dataStore: .nonPersistent()),
+            clock: clock,
+            onSponsorDecision: { decisions.append($0) }
+        )
+        let coordinator = view.makeCoordinator()
+        dispatcher.attach(to: coordinator)
+
+        // Video is already playing at 45s with no segments yet.
+        coordinator.handleBridgeEvent(.telemetry(PlayerTelemetry(
+            videoId: "vid_dynamic",
+            currentTimeSec: 45.0,
+            durationSec: 300.0,
+            isPlaying: true,
+            isMuted: false
+        )))
+        #expect(decisions.isEmpty)
+
+        // Segments finish downloading while already inside [40, 80] -> immediate skip!
+        let sponsor = SponsorSegment(
+            segmentUUID: "seg-dynamic-skip",
+            videoId: "vid_dynamic",
+            category: .sponsor,
+            actionType: .skip,
+            startSec: 40.0,
+            endSec: 80.0
+        )
+        let muteSeg = SponsorSegment(
+            segmentUUID: "seg-dynamic-mute",
+            videoId: "vid_dynamic",
+            category: .selfpromo,
+            actionType: .mute,
+            startSec: 120.0,
+            endSec: 140.0
+        )
+        coordinator.updateSponsorSegments([sponsor, muteSeg])
+        guard case .seekTo(let target, _) = try #require(decisions.first) else {
+            Issue.record("Expected immediate .seekTo when late segments arrive mid-segment")
+            return
+        }
+        #expect(target == 80.0)
+
+        // Later enter mute segment, then explicit setMuted(false) MUST emit .setMuted(false, segment: nil)
+        // so native audio engine sponsor mute is never stranded.
+        decisions.removeAll()
+        coordinator.handleBridgeEvent(.telemetry(PlayerTelemetry(
+            videoId: "vid_dynamic",
+            currentTimeSec: 125.0,
+            durationSec: 300.0,
+            isPlaying: true,
+            isMuted: false
+        )))
+        #expect(decisions == [.setMuted(true, segment: muteSeg)])
+        #expect(coordinator.skipController.didInitiateMute == true)
+
+        dispatcher.send(.setMuted(false))
+        #expect(coordinator.skipController.didInitiateMute == false)
+        #expect(decisions.last == .setMuted(false, segment: nil))
+    }
+
     // MARK: - Google Sign-In & AirPlay Picker Configuration
 
     @Test("GoogleSignInSheetView targets Google YouTube ServiceLogin URL and AirPlayRoutePickerView configures dark broadcast tint")
@@ -533,18 +603,21 @@ struct WebPlayerSessionAndViewsTests {
             [validYouTube, validGoogle, expiredCookie, thirdPartyCookie],
             now: now
         )
-        #expect(serialized.count == 2)
-        #expect(Set(serialized.map(\.name)) == ["LOGIN_INFO", "SID"])
+        // Strictly `.youtube.com` cookies are synced; `.google.com`, expired, and third-party cookies are rejected.
+        #expect(serialized.count == 1)
+        #expect(Set(serialized.map(\.name)) == ["LOGIN_INFO"])
 
         let reconstructed = serialized.compactMap { WebPlayerSessionStore.makeHTTPCookie(from: $0, now: now) }
-        #expect(reconstructed.count == 2)
+        #expect(reconstructed.count == 1)
         let loginCookie = try #require(reconstructed.first { $0.name == "LOGIN_INFO" })
         #expect(loginCookie.isSecure == true)
         #expect(loginCookie.isHTTPOnly == true)
         #expect(loginCookie.domain == ".youtube.com")
 
-        // Reject untrusted domain on import directly
+        // Reject untrusted and `.google.com` domains on import directly
         let untrusted = SyncedHTTPCookie(name: "SID", value: "evil", domain: ".attacker.example", expiresAt: now.timeIntervalSince1970 + 3600)
         #expect(WebPlayerSessionStore.makeHTTPCookie(from: untrusted, now: now) == nil)
+        let googleDomain = SyncedHTTPCookie(name: "SID", value: "g", domain: ".google.com", expiresAt: now.timeIntervalSince1970 + 3600)
+        #expect(WebPlayerSessionStore.makeHTTPCookie(from: googleDomain, now: now) == nil)
     }
 }

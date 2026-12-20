@@ -9,10 +9,37 @@ import TubeGuideSharedUI
 
 @MainActor
 final class TubeGuideAppDelegate: NSObject, NSApplicationDelegate {
-    var onWillTerminate: (@MainActor () -> Void)?
+    var onShouldTerminate: (@MainActor () async -> Void)?
+    private var isTerminating = false
+    private var didReplyToTermination = false
+    private var terminationFlushTask: Task<Void, Never>?
+    private var terminationTimeoutTask: Task<Void, Never>?
 
-    func applicationWillTerminate(_ notification: Notification) {
-        onWillTerminate?()
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !isTerminating else { return .terminateNow }
+        guard let onShouldTerminate else { return .terminateNow }
+        isTerminating = true
+        didReplyToTermination = false
+
+        terminationFlushTask = Task { @MainActor [weak self] in
+            await onShouldTerminate()
+            self?.finishTermination(sender)
+        }
+        terminationTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            self?.finishTermination(sender)
+        }
+        return .terminateLater
+    }
+
+    private func finishTermination(_ sender: NSApplication) {
+        guard !didReplyToTermination else { return }
+        didReplyToTermination = true
+        terminationFlushTask?.cancel()
+        terminationFlushTask = nil
+        terminationTimeoutTask?.cancel()
+        terminationTimeoutTask = nil
+        sender.reply(toApplicationShouldTerminate: true)
     }
 }
 
@@ -156,8 +183,7 @@ struct TubeGuideRootView: View {
                             container.rateCurrentVideo(rating)
                         },
                         onRestartFromBeginning: {
-                            container.guideViewModel.restartCurrentVideoFromBeginning()
-                            container.playerDispatcher.send(.restartFromBeginning)
+                            container.handleRestartCurrentVideoFromBeginning()
                         },
                         onMarkAsWatched: {
                             Task {
@@ -174,6 +200,7 @@ struct TubeGuideRootView: View {
                         },
                         onConfirmSponsorSkip: { _ in
                             if let decision = container.playerDispatcher.confirmPromptedSponsorSkip() {
+                                container.guideViewModel.pendingSponsorPrompt = nil
                                 container.handleSponsorDecision(decision)
                             }
                         },
@@ -205,6 +232,7 @@ struct TubeGuideRootView: View {
                             Task { await container.toggleRecordWatchHistory() }
                         },
                         onSelectSearchSlot: { slot in
+                            container.selectedDestination = .liveGuide
                             Task { await container.guideViewModel.selectSlot(slot) }
                         },
                         onSelectActiveTheme: { theme in
@@ -300,20 +328,17 @@ struct TubeGuideRootView: View {
         }
         .onAppear {
             let capturedContainer = container
-            appDelegate.onWillTerminate = { [weak capturedContainer] in
-                capturedContainer?.shutdown()
+            appDelegate.onShouldTerminate = { [weak capturedContainer] in
+                await capturedContainer?.shutdownAndFlushForTermination()
             }
+            container.startBootstrapIfNeeded()
             container.ensureActiveOnAppear()
         }
         .onDisappear {
             container.handleMainWindowDisappear()
         }
-        .task {
-            await container.bootstrap()
-        }
         .onChange(of: container.guideViewModel.isFullScreen) { _, isFullScreen in
             container.hoverHUDController.dismissAllMenus()
-            container.hoverHUDController.hideChannelSurfBanner()
             if !isFullScreen {
                 container.guideViewModel.isMiniGuideVisible = false
             }
@@ -342,9 +367,16 @@ struct TubeGuideRootView: View {
             container.syncNativeAudioEngineState()
         }
         .onChange(of: container.guideViewModel.activeSlot?.video.videoId) { _, _ in
-            container.syncNativeAudioEngineState()
+            container.handleActiveVideoChanged()
         }
-        .onChange(of: container.guideViewModel.activeThemeId) { _, _ in
+        .onChange(of: container.guideViewModel.playbackRequestId) { _, _ in
+            container.hasUndoableSponsorSkip = false
+        }
+        .onChange(of: container.guideViewModel.activeThemeId) { oldThemeId, newThemeId in
+            if let newThemeId, newThemeId != oldThemeId,
+               let activeTheme = container.guideViewModel.activeTheme {
+                container.hoverHUDController.showChannelSurfBanner(for: activeTheme)
+            }
             container.syncNativeAudioEngineState()
         }
         .onChange(of: container.guideViewModel.activeAudioMode) { _, _ in
@@ -468,8 +500,7 @@ struct TubeGuideRootView: View {
                         container.rateCurrentVideo(rating)
                     },
                     onRestartFromBeginning: {
-                        container.guideViewModel.restartCurrentVideoFromBeginning()
-                        container.playerDispatcher.send(.restartFromBeginning)
+                        container.handleRestartCurrentVideoFromBeginning()
                     },
                     onMarkAsWatched: {
                         Task {
@@ -486,12 +517,33 @@ struct TubeGuideRootView: View {
                     },
                     onConfirmSponsorSkip: { _ in
                         if let decision = container.playerDispatcher.confirmPromptedSponsorSkip() {
+                            container.guideViewModel.pendingSponsorPrompt = nil
                             container.handleSponsorDecision(decision)
                         }
                     }
                 )
             }
         }
+        .overlay(alignment: .topLeading) {
+            if container.hoverHUDController.isChannelBannerVisible,
+               let bannerTheme = container.hoverHUDController.channelBannerTheme {
+                let matchingSlot = (container.guideViewModel.activeSlot?.slot.themeId == bannerTheme.themeId)
+                    ? container.guideViewModel.activeSlot
+                    : nil
+                ChannelTuneBannerView(
+                    theme: bannerTheme,
+                    videoTitle: matchingSlot?.video.title,
+                    channelTitle: matchingSlot?.channel.title,
+                    style: .splitDeck
+                )
+                .padding(.top, container.hoverHUDController.isHUDVisible ? 52 : 14)
+                .padding(.leading, 14)
+                .allowsHitTesting(false)
+                .transition(.scale(scale: 0.90, anchor: .topLeading).combined(with: .opacity))
+            }
+        }
+        .animation(.spring(response: 0.26, dampingFraction: 0.82), value: container.hoverHUDController.isChannelBannerVisible)
+        .animation(.spring(response: 0.26, dampingFraction: 0.82), value: container.hoverHUDController.channelBannerTheme?.themeId)
         .overlay(alignment: .bottom) {
             if let undoAction = container.guideViewModel.activeUndoAction {
                 UndoToastBanner(
@@ -518,6 +570,9 @@ struct TubeGuideRootView: View {
 
     private func effectiveStartSeconds(for activeSlot: EnrichedEPGSlot) -> Double {
         let videoId = activeSlot.video.videoId
+        if container.guideViewModel.isRestartPending(for: videoId) {
+            return 0
+        }
         let live = container.guideViewModel.livePlaybackTimeSec
         if container.guideViewModel.telemetry.videoId == videoId,
            live.isFinite,
@@ -563,7 +618,14 @@ struct TubeGuideRootView: View {
                     container.handleSponsorDecision(decision)
                 },
                 onVideoEnded: {
-                    Task { await container.guideViewModel.handleVideoEnded() }
+                    let endedVideoId = container.guideViewModel.activeSlot?.video.videoId
+                    let endedRequestId = container.guideViewModel.playbackRequestId
+                    Task {
+                        await container.guideViewModel.handleVideoEnded(
+                            expectedVideoId: endedVideoId,
+                            expectedPlaybackRequestId: endedRequestId
+                        )
+                    }
                 },
                 onError: { message in
                     container.guideViewModel.errorMessage = "Playback error: \(message)"

@@ -82,7 +82,7 @@ public actor TVDeviceAuthService: AuthProviding {
         config.urlCache = nil
         config.httpCookieStorage = nil
         config.httpShouldSetCookies = false
-        return URLSession(configuration: config)
+        return URLSession(configuration: config, delegate: OAuthNoRedirectDelegate.shared, delegateQueue: nil)
     }()
 
     public static let defaultScopes: [String] = [
@@ -111,6 +111,7 @@ public actor TVDeviceAuthService: AuthProviding {
     private var cachedTokens: OAuthTokenSet?
     private var hasLoadedFromStore: Bool = false
     private var inFlightRefreshTask: Task<OAuthTokenSet, Error>?
+    private var refreshWaiters: [UUID: CheckedContinuation<OAuthTokenSet, Error>] = [:]
     private var stateGeneration: UInt64 = 0
 
     public init(
@@ -156,13 +157,20 @@ public actor TVDeviceAuthService: AuthProviding {
         stateGeneration &+= 1
         inFlightRefreshTask?.cancel()
         inFlightRefreshTask = nil
-        try persistTokens(tokens)
+        do {
+            try persistTokens(tokens)
+            resumeAllRefreshWaiters(with: .success(tokens))
+        } catch {
+            resumeAllRefreshWaiters(with: .failure(error))
+            throw error
+        }
     }
 
     public func signOut() async throws {
         stateGeneration &+= 1
         inFlightRefreshTask?.cancel()
         inFlightRefreshTask = nil
+        resumeAllRefreshWaiters(with: .failure(DomainError.authenticationRequired))
         cachedTokens = nil
         hasLoadedFromStore = true
         try credentialStore.deleteData(forKey: Self.tokenStorageKey)
@@ -220,6 +228,7 @@ public actor TVDeviceAuthService: AuthProviding {
         }
         try Self.validateDeviceEndpoint(config.tokenEndpoint, label: "OAuth token endpoint")
 
+        let generationBeforeAwait = stateGeneration
         var parameters: [(String, String)] = [
             ("client_id", clientId),
             ("device_code", trimmedDeviceCode),
@@ -239,6 +248,10 @@ public actor TVDeviceAuthService: AuthProviding {
         )
 
         if (200..<300).contains(httpResponse.statusCode) {
+            try Task.checkCancellation()
+            guard stateGeneration == generationBeforeAwait else {
+                throw DomainError.authenticationRequired
+            }
             let response = try Self.decodeTokenResponse(from: data, failureContext: "Device token poll")
             let defaultScope = Self.resolveScopes(explicit: nil, configuration: config).joined(separator: " ")
             let tokenSet = OAuthTokenSet(
@@ -252,7 +265,13 @@ public actor TVDeviceAuthService: AuthProviding {
             stateGeneration &+= 1
             inFlightRefreshTask?.cancel()
             inFlightRefreshTask = nil
-            try persistTokens(tokenSet)
+            do {
+                try persistTokens(tokenSet)
+                resumeAllRefreshWaiters(with: .success(tokenSet))
+            } catch {
+                resumeAllRefreshWaiters(with: .failure(error))
+                throw error
+            }
             return .authorized(tokenSet)
         }
 
@@ -333,8 +352,21 @@ public actor TVDeviceAuthService: AuthProviding {
     /// Forces a single-flight OAuth token refresh using the stored `refresh_token`, even if the
     /// cached access token has not reached its local expiration timestamp (e.g., after an HTTP 401).
     public func forceRefreshAccessToken() async throws -> String {
+        try await forceRefreshAccessToken(ifMatching: nil)
+    }
+
+    /// Forces a single-flight OAuth token refresh only if the current stored token still matches
+    /// `failedAccessToken` (or if `failedAccessToken` is nil), avoiding post-401 refresh cascades
+    /// when another concurrent caller already refreshed the token.
+    public func forceRefreshAccessToken(ifMatching failedAccessToken: String?) async throws -> String {
         guard let tokens = try loadTokensIfNeeded() else {
             throw DomainError.authenticationRequired
+        }
+        if let failedAccessToken,
+           !failedAccessToken.isEmpty,
+           tokens.accessToken != failedAccessToken,
+           !tokens.isExpired(at: clock.nowUnix, leewaySec: expiryLeewaySec) {
+            return tokens.accessToken
         }
         return try await refreshTokensSingleFlight(existingTokens: tokens).accessToken
     }
@@ -342,8 +374,8 @@ public actor TVDeviceAuthService: AuthProviding {
     // MARK: - Private Refresh & Persistence Helpers
 
     private func refreshTokensSingleFlight(existingTokens: OAuthTokenSet) async throws -> OAuthTokenSet {
-        if let existingRefreshTask = inFlightRefreshTask {
-            return try await existingRefreshTask.value
+        if inFlightRefreshTask != nil {
+            return try await awaitInFlightRefresh()
         }
         guard let refreshToken = existingTokens.refreshToken, !refreshToken.isEmpty else {
             throw DomainError.authenticationRequired
@@ -367,13 +399,51 @@ public actor TVDeviceAuthService: AuthProviding {
                 )
                 return try self.commitRefreshedTokens(refreshed, generation: generation)
             } catch {
-                self.clearInFlightRefreshIfMatching(generation: generation)
+                self.failInFlightRefreshIfMatching(error: error, generation: generation)
                 throw error
             }
         }
 
         inFlightRefreshTask = refreshTask
-        return try await refreshTask.value
+        return try await awaitInFlightRefresh()
+    }
+
+    private func awaitInFlightRefresh() async throws -> OAuthTokenSet {
+        let waiterId = UUID()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                if inFlightRefreshTask == nil {
+                    if let tokens = cachedTokens,
+                       !tokens.isExpired(at: clock.nowUnix, leewaySec: expiryLeewaySec) {
+                        continuation.resume(returning: tokens)
+                    } else {
+                        continuation.resume(throwing: DomainError.authenticationRequired)
+                    }
+                    return
+                }
+                refreshWaiters[waiterId] = continuation
+            }
+        } onCancel: {
+            Task { await self.cancelRefreshWaiter(id: waiterId) }
+        }
+    }
+
+    private func cancelRefreshWaiter(id: UUID) {
+        if let continuation = refreshWaiters.removeValue(forKey: id) {
+            continuation.resume(throwing: CancellationError())
+        }
+    }
+
+    private func resumeAllRefreshWaiters(with result: Result<OAuthTokenSet, Error>) {
+        let waiters = Array(refreshWaiters.values)
+        refreshWaiters.removeAll()
+        for continuation in waiters {
+            continuation.resume(with: result)
+        }
     }
 
     private func loadTokensIfNeeded() throws -> OAuthTokenSet? {
@@ -408,12 +478,21 @@ public actor TVDeviceAuthService: AuthProviding {
     private func commitRefreshedTokens(_ refreshed: OAuthTokenSet, generation: UInt64) throws -> OAuthTokenSet {
         guard stateGeneration == generation else { throw DomainError.authenticationRequired }
         inFlightRefreshTask = nil
-        try persistTokens(refreshed)
+        do {
+            try persistTokens(refreshed)
+        } catch {
+            resumeAllRefreshWaiters(with: .failure(error))
+            throw error
+        }
+        resumeAllRefreshWaiters(with: .success(refreshed))
         return refreshed
     }
 
-    private func clearInFlightRefreshIfMatching(generation: UInt64) {
-        if stateGeneration == generation { inFlightRefreshTask = nil }
+    private func failInFlightRefreshIfMatching(error: Error, generation: UInt64) {
+        if stateGeneration == generation {
+            inFlightRefreshTask = nil
+            resumeAllRefreshWaiters(with: .failure(error))
+        }
     }
 }
 
@@ -481,7 +560,8 @@ extension TVDeviceAuthService {
         return allowed
     }()
 
-    /// Validates an OAuth device or token endpoint against HTTPS and the strict Google OAuth host allowlist.
+    /// Validates an OAuth device or token endpoint against HTTPS, strict Google OAuth hosts,
+    /// exact allowed OAuth paths (`/device/code`, `/token`, `/oauth2/v4/token`), and no query/fragment.
     @discardableResult
     public static func validateDeviceEndpoint(_ url: URL, label: String = "OAuth endpoint") throws -> URL {
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
@@ -502,8 +582,22 @@ extension TVDeviceAuthService {
         guard allowedGoogleOAuthHosts.contains(host) else {
             throw DomainError.invalidInput("\(label) host '\(host)' is not an allowed Google OAuth host.")
         }
-        guard !components.path.isEmpty, components.path.hasPrefix("/") else {
-            throw DomainError.invalidInput("\(label) must specify a valid HTTPS path.")
+        guard components.query == nil, components.percentEncodedQuery == nil else {
+            throw DomainError.invalidInput("\(label) must not contain query parameters.")
+        }
+        guard components.fragment == nil, components.percentEncodedFragment == nil else {
+            throw DomainError.invalidInput("\(label) must not contain a URL fragment.")
+        }
+        let allowedPaths = OAuthClientConfigurationStore.allowedTokenPaths
+            .union(OAuthClientConfigurationStore.allowedDeviceCodePaths)
+        let rawPath = components.percentEncodedPath
+        guard !rawPath.isEmpty,
+              rawPath.hasPrefix("/"),
+              !rawPath.split(separator: "/").contains(".."),
+              allowedPaths.contains(rawPath) else {
+            throw DomainError.invalidInput(
+                "\(label) path '\(rawPath)' is not an allowed Google OAuth endpoint path."
+            )
         }
         return url
     }
@@ -654,7 +748,7 @@ extension TVDeviceAuthService {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await session.data(for: request)
+            (data, response) = try await session.data(for: request, delegate: OAuthNoRedirectDelegate.shared)
         } catch is CancellationError {
             throw CancellationError()
         } catch let urlError as URLError where urlError.code == .cancelled {

@@ -11,20 +11,27 @@ public struct SponsorBlockScrubBar: View {
     public let isInteractive: Bool
     public let showTimeLabels: Bool
     public let onSeek: (Double) -> Void
+    public let onDraggingChanged: (Bool) -> Void
 
-    // Uses explicit `State<Value>` storage (a `DynamicProperty`) so this module compiles
-    // cleanly under both Xcode and Swift CommandLineTools without requiring SwiftUIMacros.
-    private var dragRatioState = State<Double?>(initialValue: nil)
+    // Uses explicit `GestureState` / `State` storage (a `DynamicProperty`) so this module compiles
+    // cleanly under both Xcode and Swift CommandLineTools without requiring SwiftUIMacros, AND
+    // automatically resets cancelled drags when HUD auto-hides or focus/window changes.
+    private var dragRatioState = GestureState<Double?>(initialValue: nil)
     private var isHoveringState = State<Bool>(initialValue: false)
+    private var wasDraggingState = State<Bool>(initialValue: false)
 
     private var dragRatio: Double? {
-        get { dragRatioState.wrappedValue }
-        nonmutating set { dragRatioState.wrappedValue = newValue }
+        dragRatioState.wrappedValue
     }
 
     private var isHovering: Bool {
         get { isHoveringState.wrappedValue }
         nonmutating set { isHoveringState.wrappedValue = newValue }
+    }
+
+    private var wasDragging: Bool {
+        get { wasDraggingState.wrappedValue }
+        nonmutating set { wasDraggingState.wrappedValue = newValue }
     }
 
     public init(
@@ -34,7 +41,8 @@ public struct SponsorBlockScrubBar: View {
         settings: CurationSettings,
         isInteractive: Bool = true,
         showTimeLabels: Bool = true,
-        onSeek: @escaping (Double) -> Void = { _ in }
+        onSeek: @escaping (Double) -> Void = { _ in },
+        onDraggingChanged: @escaping (Bool) -> Void = { _ in }
     ) {
         self.currentTimeSec = currentTimeSec
         self.durationSec = durationSec
@@ -43,21 +51,15 @@ public struct SponsorBlockScrubBar: View {
         self.isInteractive = isInteractive
         self.showTimeLabels = showTimeLabels
         self.onSeek = onSeek
+        self.onDraggingChanged = onDraggingChanged
     }
 
-    /// Filters segments to those visible on the scrub bar (SponsorBlock enabled and category rule != `.off`).
+    /// Filters segments to those visible on the scrub bar (SponsorBlock enabled, actionable range, and category rule != `.off`).
     nonisolated public static func visibleSegments(
         from segments: [SponsorSegment],
         settings: CurationSettings
     ) -> [SponsorSegment] {
-        guard settings.sponsorBlockEnabled else { return [] }
-        return segments.filter { segment in
-            let rule = settings.sponsorBlockCategoryRules[segment.category] ?? .off
-            return rule != .off
-                && segment.startSec.isFinite
-                && segment.endSec.isFinite
-                && segment.endSec > segment.startSec
-        }
+        settings.visibleSponsorSegments(in: segments)
     }
 
     /// Projects a segment onto normalized `[0.0, 1.0]` track coordinates for rendering.
@@ -132,17 +134,21 @@ public struct SponsorBlockScrubBar: View {
                         .fill(BroadcastTheme.accentBlue)
                         .frame(width: trackWidth * displayedProgress, height: barHeight)
 
-                    // SponsorBlock colored category overlays
-                    ForEach(activeSegments) { segment in
-                        if let range = Self.normalizedRange(for: segment, duration: safeDuration) {
-                            let segX = trackWidth * range.lowerBound
-                            let segWidth = max(2, trackWidth * (range.upperBound - range.lowerBound))
-                            RoundedRectangle(cornerRadius: 2, style: .continuous)
-                                .fill(BroadcastTheme.sponsorColor(for: segment.category).opacity(0.92))
-                                .frame(width: segWidth, height: barHeight)
-                                .offset(x: segX)
+                    // SponsorBlock colored category overlays (clamped & clipped to capsule bounds)
+                    ZStack(alignment: .leading) {
+                        ForEach(activeSegments) { segment in
+                            if let range = Self.normalizedRange(for: segment, duration: safeDuration) {
+                                let segWidth = max(2, trackWidth * (range.upperBound - range.lowerBound))
+                                let segX = min(max(0, trackWidth - segWidth), trackWidth * range.lowerBound)
+                                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                                    .fill(BroadcastTheme.sponsorColor(for: segment.category).opacity(0.92))
+                                    .frame(width: segWidth, height: barHeight)
+                                    .offset(x: segX)
+                            }
                         }
                     }
+                    .frame(width: trackWidth, height: barHeight, alignment: .leading)
+                    .clipShape(Capsule())
 
                     // Interactive playhead thumb
                     if safeDuration > 0 && (isHovering || dragRatio != nil) {
@@ -159,14 +165,12 @@ public struct SponsorBlockScrubBar: View {
                 #if !os(tvOS)
                 track.gesture(
                     DragGesture(minimumDistance: 0)
-                        .onChanged { value in
+                        .updating(dragRatioState) { value, state, _ in
                             guard isInteractive, safeDuration > 0 else { return }
-                            let ratio = min(1.0, max(0.0, value.location.x / trackWidth))
-                            dragRatio = ratio
+                            state = min(1.0, max(0.0, value.location.x / trackWidth))
                         }
                         .onEnded { value in
                             guard isInteractive, safeDuration > 0 else {
-                                dragRatio = nil
                                 return
                             }
                             let targetSec = Self.seekTime(
@@ -174,10 +178,21 @@ public struct SponsorBlockScrubBar: View {
                                 trackWidth: trackWidth,
                                 duration: safeDuration
                             )
-                            dragRatio = nil
                             onSeek(targetSec)
                         }
                 )
+                .onChange(of: dragRatio != nil) { _, dragging in
+                    if wasDragging != dragging {
+                        wasDragging = dragging
+                        onDraggingChanged(dragging)
+                    }
+                }
+                .onDisappear {
+                    if wasDragging {
+                        wasDragging = false
+                        onDraggingChanged(false)
+                    }
+                }
                 #else
                 track
                 #endif

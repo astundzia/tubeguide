@@ -531,4 +531,229 @@ struct PlaybackAndSyncUXTests {
         let recordedAfterResume = try #require(try await store.fetchWatchHistory(videoId: nextActive.video.videoId))
         #expect(recordedAfterResume.percentWatched == 40)
     }
+
+    @MainActor
+    @Test("GuideViewModel downloads SponsorBlock segments on play & auto-advance, handles settings toggle, expired active slots, and stat dedup")
+    func onPlaySponsorBlockHydrationExpiredSlotsAndDedup() async throws {
+        let store = try SQLiteDatabaseStore(inMemory: true)
+        let now = 1_766_200_000
+        let clock = FixedClock(nowUnix: now)
+
+        let theme = TestFixtures.theme(id: "t-sb-live", channelNumber: 9, name: "Tech Live")
+        let channel = TestFixtures.channel(id: "UC_SB_1", title: "Sponsor Creator", isSubscribed: true)
+        try await store.upsertTheme(theme)
+        try await store.upsertChannel(channel)
+        try await store.assignChannel(channel.channelId, toTheme: theme.themeId)
+
+        let v1 = TestFixtures.video(
+            id: "v_play_1",
+            channelId: channel.channelId,
+            title: "First Video",
+            publishedAt: now - 10 * 86_400,
+            rawDurationSec: 900,
+            viewCount: 500_000
+        )
+        let v2 = TestFixtures.video(
+            id: "v_play_2",
+            channelId: channel.channelId,
+            title: "Second Video",
+            publishedAt: now - 10 * 86_400,
+            rawDurationSec: 900,
+            viewCount: 400_000
+        )
+        try await store.upsertVideos([v1, v2])
+
+        let seg1 = SponsorSegment(
+            segmentUUID: "sb-v1-sponsor",
+            videoId: "v_play_1",
+            category: .sponsor,
+            actionType: .skip,
+            startSec: 30.0,
+            endSec: 90.0
+        )
+        let seg2 = SponsorSegment(
+            segmentUUID: "sb-v2-intro",
+            videoId: "v_play_2",
+            category: .intro,
+            actionType: .skip,
+            startSec: 0.0,
+            endSec: 20.0
+        )
+        let provider = MockSegmentProvider(segmentsByVideo: [
+            "v_play_1": [seg1],
+            "v_play_2": [seg2]
+        ])
+
+        // Production config: prefetchSponsorBlockOnSchedule == false!
+        let scheduler = EPGScheduler(store: store, segmentProvider: provider, prefetchSponsorBlockOnSchedule: false)
+        try await scheduler.rebuildSchedule(now: now)
+
+        // Start with SponsorBlock disabled so nothing fetches initially.
+        var disabledSettings = CurationSettings()
+        disabledSettings.sponsorBlockEnabled = false
+        try await store.saveCurationSettings(disabledSettings, updatedAt: now)
+
+        let vm = GuideViewModel(
+            store: store,
+            scheduler: scheduler,
+            segmentProvider: provider,
+            clock: clock,
+            autoTuneOnLoad: true
+        )
+        var callbackUpdates: [(String, [SponsorSegment])] = []
+        vm.onActiveSponsorSegmentsUpdated = { videoId, segs in
+            callbackUpdates.append((videoId, segs))
+        }
+
+        await vm.loadGuide(ensureSchedule: false)
+        await vm.waitForPendingSponsorFetches()
+        #expect(vm.activeSlot?.video.videoId == "v_play_1")
+        #expect(vm.activeSlot?.segments.isEmpty == true)
+
+        // 1. Enabling SponsorBlock in Settings immediately triggers on-play download for active + nextSlot!
+        var enabledSettings = disabledSettings
+        enabledSettings.sponsorBlockEnabled = true
+        try await store.saveCurationSettings(enabledSettings, updatedAt: now + 1)
+        vm.applyUpdatedSettings(enabledSettings)
+        await vm.waitForPendingSponsorFetches()
+
+        #expect(vm.activeSlot?.segments == [seg1])
+        #expect(vm.nextSlot?.segments == [seg2])
+        #expect(callbackUpdates.last?.0 == "v_play_1")
+        #expect(callbackUpdates.last?.1 == [seg1])
+        #expect(try await store.fetchSponsorFetchMetadata(forVideo: "v_play_1")?.queriedAllCategories == true)
+        #expect(try await store.fetchSponsorFetchMetadata(forVideo: "v_play_2")?.queriedAllCategories == true)
+
+        // 2. Restart from beginning resets livePlaybackTimeSec cleanly (never stale latestTelemetrySnapshot).
+        await vm.handleTelemetry(PlayerTelemetry(videoId: "v_play_1", currentTimeSec: 240.0, durationSec: 900.0, isPlaying: true))
+        #expect(vm.livePlaybackTimeSec == 240.0)
+        vm.restartCurrentVideoFromBeginning()
+        #expect(vm.livePlaybackTimeSec == 0.0)
+
+        // 3. Stat deduplication within the same playbackRequestId prevents double-counting retried seeks.
+        let skipEvent = SponsorSkipEvent(
+            videoId: "v_play_1",
+            segmentUUID: "sb-v1-sponsor",
+            category: .sponsor,
+            startSec: 30.0,
+            endSec: 90.0,
+            savedSec: 60.0,
+            skippedAt: now + 10
+        )
+        await vm.recordSponsorSkip(skipEvent)
+        await vm.recordSponsorSkip(skipEvent)
+        #expect(try await store.fetchSponsorStats().count == 1)
+
+        // 4. Paused active slot whose EPG endTime <= now still pulls freshly written SQLite segments on loadGuide!
+        let newSeg1 = SponsorSegment(
+            segmentUUID: "sb-v1-outro",
+            videoId: "v_play_1",
+            category: .outro,
+            actionType: .skip,
+            startSec: 840.0,
+            endSec: 890.0
+        )
+        try await store.replaceSegments(
+            forVideo: "v_play_1",
+            segments: [seg1, newSeg1],
+            fetchedAt: now + 2000,
+            queriedAllCategories: true
+        )
+        clock.advance(by: 1200) // Advance past v_play_1's 900s slot endTime!
+        await vm.loadGuide(ensureSchedule: false)
+        #expect(vm.activeSlot?.video.videoId == "v_play_1")
+        #expect(vm.activeSlot?.segments == [seg1, newSeg1])
+    }
+
+    @MainActor
+    @Test("GuideViewModel refreshes legacy partial-category caches with all categories and cancels stale channel-surf fetches")
+    func partialCategoryLegacyRefreshAndChannelSurfCancellation() async throws {
+        final class RecordingChannelSurfProvider: SegmentProviding, @unchecked Sendable {
+            private let lock = NSLock()
+            private var queriedCategoriesByVideo: [String: [SponsorCategory]] = [:]
+            private var segmentsByVideo: [String: [SponsorSegment]]
+            private var delayVideoId: String?
+
+            init(segmentsByVideo: [String: [SponsorSegment]], delayVideoId: String? = nil) {
+                self.segmentsByVideo = segmentsByVideo
+                self.delayVideoId = delayVideoId
+            }
+
+            func recordedCategories(for videoId: String) -> [SponsorCategory]? {
+                lock.withLock { queriedCategoriesByVideo[videoId] }
+            }
+
+            func fetchSegments(videoId: String, categories: [SponsorCategory]) async throws -> [SponsorSegment] {
+                lock.withLock { queriedCategoriesByVideo[videoId] = categories }
+                let shouldDelay = lock.withLock { delayVideoId == videoId }
+                if shouldDelay {
+                    try await Task.sleep(nanoseconds: 500_000_000)
+                }
+                let allowed = Set(categories)
+                let all = lock.withLock { segmentsByVideo[videoId] ?? [] }
+                return all.filter { allowed.contains($0.category) }
+            }
+
+            func mergeOverlappingIntervals(segments: [SponsorSegment], autoSkipCategories: Set<SponsorCategory>) -> [TimeIntervalRange] {
+                []
+            }
+
+            func effectiveDuration(rawDurationSec: Int, segments: [SponsorSegment], autoSkipCategories: Set<SponsorCategory>) -> Int {
+                max(ConfigConstants.minEffectiveDurationSec, rawDurationSec)
+            }
+        }
+
+        let store = try SQLiteDatabaseStore(inMemory: true)
+        let now = 1_766_300_000
+        let clock = FixedClock(nowUnix: now)
+
+        let t1 = TestFixtures.theme(id: "t-surf-1", channelNumber: 2, name: "Channel A")
+        let t2 = TestFixtures.theme(id: "t-surf-2", channelNumber: 3, name: "Channel B")
+        let c1 = TestFixtures.channel(id: "UC_SURF_1", title: "Creator A", isSubscribed: true)
+        let c2 = TestFixtures.channel(id: "UC_SURF_2", title: "Creator B", isSubscribed: true)
+        try await store.upsertTheme(t1)
+        try await store.upsertTheme(t2)
+        try await store.upsertChannels([c1, c2])
+        try await store.assignChannel(c1.channelId, toTheme: t1.themeId)
+        try await store.assignChannel(c2.channelId, toTheme: t2.themeId)
+
+        let vA = TestFixtures.video(id: "vid_surf_A", channelId: c1.channelId, title: "Slow A", publishedAt: now - 10 * 86_400, rawDurationSec: 900)
+        let vB = TestFixtures.video(id: "vid_surf_B", channelId: c2.channelId, title: "Fast B", publishedAt: now - 10 * 86_400, rawDurationSec: 900)
+        try await store.upsertVideos([vA, vB])
+
+        // Seed legacy pre-v4 partial cache (only 1 sponsor segment, NO sponsor_fetch_metadata row!)
+        let partialSegB = SponsorSegment(segmentUUID: "b-sponsor", videoId: "vid_surf_B", category: .sponsor, actionType: .skip, startSec: 20, endSec: 50)
+        let missingIntroB = SponsorSegment(segmentUUID: "b-intro", videoId: "vid_surf_B", category: .intro, actionType: .skip, startSec: 0, endSec: 12)
+        try await store.replaceSegments(forVideo: "vid_surf_B", segments: [partialSegB])
+
+        let provider = RecordingChannelSurfProvider(
+            segmentsByVideo: [
+                "vid_surf_A": [SponsorSegment(segmentUUID: "a-s", videoId: "vid_surf_A", category: .sponsor, actionType: .skip, startSec: 10, endSec: 40)],
+                "vid_surf_B": [missingIntroB, partialSegB]
+            ],
+            delayVideoId: "vid_surf_A"
+        )
+        let scheduler = EPGScheduler(store: store, segmentProvider: provider, prefetchSponsorBlockOnSchedule: false)
+        try await scheduler.rebuildSchedule(now: now)
+
+        let vm = GuideViewModel(
+            store: store,
+            scheduler: scheduler,
+            segmentProvider: provider,
+            clock: clock,
+            autoTuneOnLoad: false
+        )
+        await vm.loadGuide(ensureSchedule: false)
+
+        // Tune Channel A (slow network fetch starts), then immediately surf to Channel B!
+        await vm.selectTheme(t1.themeId)
+        await vm.selectTheme(t2.themeId)
+        await vm.waitForPendingSponsorFetches()
+
+        // Channel B MUST be active, refreshed with ALL categories (discovering missingIntroB despite legacy partial row!).
+        #expect(vm.activeSlot?.video.videoId == "vid_surf_B")
+        #expect(provider.recordedCategories(for: "vid_surf_B") == SponsorCategory.allCases)
+        #expect(vm.activeSlot?.segments.map(\.segmentUUID) == ["b-intro", "b-sponsor"])
+        #expect(try await store.fetchSponsorFetchMetadata(forVideo: "vid_surf_B")?.queriedAllCategories == true)
+    }
 }

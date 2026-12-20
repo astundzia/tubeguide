@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 import TubeGuideDomain
 
 /// Privacy-preserving SponsorBlock client implementing SHA-256 4-hex-character prefix lookup,
@@ -7,7 +8,10 @@ import TubeGuideDomain
 public final class SponsorBlockClient: SegmentProviding, Sendable {
     public static let defaultBaseURL = URL(string: "https://sponsor.ajay.app/api/skipSegments")!
     public static let defaultTimeoutInterval: TimeInterval = TimeInterval(ConfigConstants.sponsorBlockTimeoutMs) / 1000.0
-    public static let defaultResourceTimeoutInterval: TimeInterval = max(5.0, defaultTimeoutInterval * 2.5)
+    public static let defaultResourceTimeoutInterval: TimeInterval = max(12.0, defaultTimeoutInterval * 2.5)
+    public static let defaultMaxRetries: Int = ConfigConstants.sponsorBlockMaxRetries
+    private static let minRetryDelaySec: TimeInterval = 0.25
+    private static let maxRetryAfterDelaySec: TimeInterval = 8.0
 
     public static let defaultURLSession: URLSession = {
         let config = URLSessionConfiguration.ephemeral
@@ -35,16 +39,23 @@ public final class SponsorBlockClient: SegmentProviding, Sendable {
 
     public let baseURL: URL
     public let timeoutInterval: TimeInterval
+    public let maxRetries: Int
     private let session: URLSession
+    private let retryDelay: @Sendable (Int, TimeInterval?) async throws -> Void
+    private let rateLimitedUntilLock = OSAllocatedUnfairLock<Date?>(initialState: nil)
 
     public init(
         session: URLSession = SponsorBlockClient.defaultURLSession,
         baseURL: URL = SponsorBlockClient.defaultBaseURL,
-        timeoutInterval: TimeInterval = SponsorBlockClient.defaultTimeoutInterval
+        timeoutInterval: TimeInterval = SponsorBlockClient.defaultTimeoutInterval,
+        maxRetries: Int = SponsorBlockClient.defaultMaxRetries,
+        retryDelay: (@Sendable (Int, TimeInterval?) async throws -> Void)? = nil
     ) {
         self.session = session
         self.baseURL = baseURL
         self.timeoutInterval = timeoutInterval
+        self.maxRetries = max(0, maxRetries)
+        self.retryDelay = retryDelay ?? Self.defaultRetryDelay
     }
 
     /// Computes the lowercase 4-hex-character prefix of `SHA256(videoId)` for privacy-preserving lookup.
@@ -58,39 +69,87 @@ public final class SponsorBlockClient: SegmentProviding, Sendable {
             return []
         }
 
+        if let deadline = rateLimitedUntilLock.withLock({ $0 }) {
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining > Self.maxRetryAfterDelaySec {
+                throw DomainError.networkError(
+                    "SponsorBlock API rate-limited for \(Int(ceil(remaining)))s; skipping retry."
+                )
+            } else if remaining <= 0 {
+                rateLimitedUntilLock.withLock { $0 = nil }
+            }
+        }
+
         let requestURL = try buildRequestURL(for: videoId, categories: categories)
         var request = URLRequest(url: requestURL)
         request.httpMethod = "GET"
         request.timeoutInterval = timeoutInterval
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await session.data(for: request)
-        } catch let error as DomainError {
-            throw error
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch let urlError as URLError where urlError.code == .cancelled {
-            throw CancellationError()
-        } catch {
-            throw DomainError.networkError("SponsorBlock request failed: \(error.localizedDescription)")
-        }
+        for attempt in 0...maxRetries {
+            try Task.checkCancellation()
 
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw DomainError.networkError("SponsorBlock returned a non-HTTP response.")
-        }
+            let data: Data
+            let response: URLResponse
+            do {
+                (data, response) = try await session.data(for: request)
+            } catch let error as DomainError {
+                throw error
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let urlError as URLError where urlError.code == .cancelled {
+                throw CancellationError()
+            } catch let urlError as URLError {
+                if attempt < maxRetries && Self.isTransientURLError(urlError) {
+                    try await retryDelay(attempt, nil)
+                    continue
+                }
+                throw DomainError.networkError("SponsorBlock request failed: \(urlError.localizedDescription)")
+            } catch {
+                throw DomainError.networkError("SponsorBlock request failed: \(error.localizedDescription)")
+            }
 
-        if httpResponse.statusCode == 404 {
-            return []
-        }
+            guard let httpResponse = response as? HTTPURLResponse else {
+                throw DomainError.networkError("SponsorBlock returned a non-HTTP response.")
+            }
 
-        guard (200...299).contains(httpResponse.statusCode) else {
+            if httpResponse.statusCode == 404 {
+                return []
+            }
+
+            if (200...299).contains(httpResponse.statusCode) {
+                return try parseSegments(from: data, targetVideoId: videoId)
+            }
+
+            if httpResponse.statusCode == 429 {
+                let rawRetryAfter = Self.parseRetryAfter(from: httpResponse)
+                let serverWait = max(Self.minRetryDelaySec, rawRetryAfter ?? Self.minRetryDelaySec)
+                let cooldownDeadline = Date().addingTimeInterval(min(300.0, serverWait))
+                rateLimitedUntilLock.withLock { current in
+                    if let current, current > cooldownDeadline { return }
+                    current = cooldownDeadline
+                }
+                // Fail fast if the server asks for a long cooldown (> maxRetryAfterDelaySec)
+                // instead of hammering the rate-limited endpoint every 8 seconds.
+                if let rawRetryAfter, rawRetryAfter > Self.maxRetryAfterDelaySec {
+                    throw DomainError.networkError(
+                        "SponsorBlock API returned HTTP 429 (Retry-After \(Int(ceil(rawRetryAfter)))s)."
+                    )
+                }
+                if attempt < maxRetries {
+                    try await retryDelay(attempt, rawRetryAfter)
+                    continue
+                }
+            } else if (500...599).contains(httpResponse.statusCode) && attempt < maxRetries {
+                let retryAfter = Self.parseRetryAfter(from: httpResponse)
+                try await retryDelay(attempt, retryAfter)
+                continue
+            }
+
             throw DomainError.networkError("SponsorBlock API returned HTTP \(httpResponse.statusCode).")
         }
 
-        return try parseSegments(from: data, targetVideoId: videoId)
+        throw DomainError.networkError("SponsorBlock request exhausted retries.")
     }
 
     public func mergeOverlappingIntervals(
@@ -216,10 +275,62 @@ public final class SponsorBlockClient: SegmentProviding, Sendable {
                     return lhs.startSec < rhs.startSec
                 }
                 if lhs.endSec != rhs.endSec {
-                    return lhs.endSec < rhs.endSec
+                    return lhs.endSec > rhs.endSec
                 }
                 return lhs.segmentUUID < rhs.segmentUUID
             }
+    }
+
+    private static func isTransientURLError(_ error: URLError) -> Bool {
+        switch error.code {
+        case .timedOut,
+             .networkConnectionLost,
+             .cannotConnectToHost,
+             .cannotFindHost,
+             .dnsLookupFailed,
+             .notConnectedToInternet,
+             .internationalRoamingOff,
+             .resourceUnavailable,
+             .badServerResponse:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func parseRetryAfter(from response: HTTPURLResponse, now: Date = Date()) -> TimeInterval? {
+        guard let rawValue = response.value(forHTTPHeaderField: "Retry-After")?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            !rawValue.isEmpty
+        else {
+            return nil
+        }
+        if let seconds = Double(rawValue), seconds.isFinite, seconds >= 0 {
+            return max(minRetryDelaySec, seconds)
+        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "EEE',' dd MMM yyyy HH':'mm':'ss z"
+        if let date = formatter.date(from: rawValue) {
+            let delta = date.timeIntervalSince(now)
+            if delta.isFinite {
+                return max(minRetryDelaySec, delta)
+            }
+        }
+        return nil
+    }
+
+    private static func defaultRetryDelay(attempt: Int, retryAfter: TimeInterval?) async throws {
+        let delay: TimeInterval
+        if let retryAfter, retryAfter.isFinite {
+            delay = min(maxRetryAfterDelaySec, max(minRetryDelaySec, retryAfter))
+        } else {
+            let exponential = 0.35 * pow(2.5, Double(max(0, attempt)))
+            delay = min(4.0, max(minRetryDelaySec, exponential))
+        }
+        let nanos = UInt64((delay * 1_000_000_000.0).rounded())
+        try await Task.sleep(nanoseconds: nanos)
     }
 
     private func mapSegment(_ raw: RawSegment, videoId: String) -> SponsorSegment? {
