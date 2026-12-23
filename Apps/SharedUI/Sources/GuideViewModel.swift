@@ -62,6 +62,7 @@ public final class GuideViewModel {
     // MARK: - Observable State
 
     public var themes: [Theme] = []
+    public var hasAnyActiveThemesInStore: Bool = false
     public var slotsByTheme: [String: [EnrichedEPGSlot]] = [:]
     public var activeThemeId: String?
     public var activeSlot: EnrichedEPGSlot?
@@ -201,6 +202,17 @@ public final class GuideViewModel {
             return latestTelemetrySnapshot.currentTimeSec
         }
         return telemetry.currentTimeSec
+    }
+
+    /// Non-observing read of the latest live playback time for `videoId` so parent views
+    /// constructing the embedded player never subscribe to 1–4 Hz `@Observable` `telemetry` ticks.
+    public func nonObservingLivePlaybackTimeSec(for videoId: String) -> Double? {
+        guard latestTelemetrySnapshot.videoId == videoId,
+              latestTelemetrySnapshot.currentTimeSec.isFinite,
+              latestTelemetrySnapshot.currentTimeSec > 0 else {
+            return nil
+        }
+        return latestTelemetrySnapshot.currentTimeSec
     }
 
     public var searchResults: [EnrichedEPGSlot] {
@@ -392,17 +404,20 @@ public final class GuideViewModel {
     }
 
     /// Active theme IDs whose remaining queued schedule is at or below `thresholdSec` (default: 3 hours).
+    /// Exempts Watch Later because a finite user playlist cannot be topped up via discovery.
     public func themesNeedingQueueTopUp(
         at now: Int? = nil,
         thresholdSec: Int = ConfigConstants.epgLowQueueThresholdSec
     ) -> [String] {
         let refNow = now ?? clock.nowUnix
         return themes.compactMap { theme in
-            remainingQueueSeconds(for: theme.themeId, at: refNow) <= thresholdSec ? theme.themeId : nil
+            guard theme.themeId != SpecialThemeIDs.watchLater else { return nil }
+            return remainingQueueSeconds(for: theme.themeId, at: refNow) <= thresholdSec ? theme.themeId : nil
         }
     }
 
     /// Audits active channels into empty (`<= 0s` queued) vs. low-content (`< thresholdSec` queued).
+    /// Exempts Watch Later because a finite user playlist naturally has < 3 hours queued.
     public func auditChannelQueues(
         at now: Int? = nil,
         thresholdSec: Int = ConfigConstants.epgLowQueueThresholdSec
@@ -411,6 +426,7 @@ public final class GuideViewModel {
         var emptyIds: [String] = []
         var lowIds: [String] = []
         for theme in themes {
+            guard theme.themeId != SpecialThemeIDs.watchLater else { continue }
             let remaining = remainingQueueSeconds(for: theme.themeId, at: refNow)
             if remaining <= 0 {
                 emptyIds.append(theme.themeId)
@@ -427,9 +443,9 @@ public final class GuideViewModel {
     }
 
     /// Returns `true` when either the 30-minute periodic guide refresh interval has elapsed OR
-    /// any active channel has <= 3 hours of queued videos left (bounded by low-queue cooldown).
+    /// any active channel has < 3 hours of queued videos left (bounded by low-queue cooldown).
     public func shouldRefreshRollingSchedule(at now: Int? = nil) -> Bool {
-        guard !themes.isEmpty else { return false }
+        guard !themes.isEmpty || hasAnyActiveThemesInStore else { return false }
         let refNow = now ?? clock.nowUnix
         if let lastFull = lastRollingScheduleRefreshAt {
             if refNow < lastFull || (refNow - lastFull) >= ConfigConstants.epgAutoRefreshIntervalSec {
@@ -446,10 +462,10 @@ public final class GuideViewModel {
     }
 
     /// Auto-refreshes and repopulates the rolling 24-hour TV guide when due (every 30 minutes,
-    /// or faster when any active channel has <= 3 hours of queue remaining) without interrupting playback.
+    /// or faster when any active channel has < 3 hours of queue remaining) without interrupting playback.
     @discardableResult
     public func refreshRollingScheduleIfNeeded(force: Bool = false) async -> Bool {
-        guard !themes.isEmpty, !isRefreshingRollingSchedule else { return false }
+        guard (!themes.isEmpty || hasAnyActiveThemesInStore), !isRefreshingRollingSchedule else { return false }
         let now = clock.nowUnix
         guard force || shouldRefreshRollingSchedule(at: now) else {
             return false
@@ -722,7 +738,8 @@ public final class GuideViewModel {
                             channel: item.channel,
                             segments: item.segments,
                             provenanceBadge: item.provenanceBadge,
-                            provenanceDetail: item.provenanceDetail
+                            provenanceDetail: item.provenanceDetail,
+                            provenanceStyle: item.provenanceStyle
                         )
                     )
                 }
@@ -771,7 +788,8 @@ public final class GuideViewModel {
                         channel: item.channel,
                         segments: item.segments,
                         provenanceBadge: item.provenanceBadge,
-                        provenanceDetail: item.provenanceDetail
+                        provenanceDetail: item.provenanceDetail,
+                        provenanceStyle: item.provenanceStyle
                     )
                 )
                 cursor += dur
@@ -917,7 +935,8 @@ public final class GuideViewModel {
                         channel: item.channel,
                         segments: item.segments,
                         provenanceBadge: item.provenanceBadge,
-                        provenanceDetail: item.provenanceDetail
+                        provenanceDetail: item.provenanceDetail,
+                        provenanceStyle: item.provenanceStyle
                     )
                 )
             }
@@ -968,7 +987,8 @@ public final class GuideViewModel {
                         channel: item.channel,
                         segments: item.segments,
                         provenanceBadge: item.provenanceBadge,
-                        provenanceDetail: item.provenanceDetail
+                        provenanceDetail: item.provenanceDetail,
+                        provenanceStyle: item.provenanceStyle
                     )
                 )
             }
@@ -1105,7 +1125,17 @@ public final class GuideViewModel {
             await LastPlaybackSession.clear(in: store, now: clock.nowUnix)
             return false
         }
-        guard themes.contains(where: { $0.themeId == session.themeId }) else { return false }
+        // Support restoring an unfinished Watch Later session even if Watch Later was hidden due to 0 future slots.
+        var restoredHiddenWatchLater: Theme?
+        if !themes.contains(where: { $0.themeId == session.themeId }) {
+            if session.themeId == SpecialThemeIDs.watchLater,
+               let wlTheme = try? await store.fetchTheme(id: SpecialThemeIDs.watchLater),
+               wlTheme.isActive {
+                restoredHiddenWatchLater = wlTheme
+            } else {
+                return false
+            }
+        }
         guard let video = try? await store.fetchVideo(id: session.videoId),
               !video.isDismissed,
               !video.isUnavailable,
@@ -1164,11 +1194,15 @@ public final class GuideViewModel {
             endTime: headEnd,
             curationScore: existingSlots.first(where: { $0.video.videoId == session.videoId })?.slot.curationScore ?? 1.0
         )
+        let existingHead = existingSlots.first(where: { $0.video.videoId == session.videoId })
         let headEnriched = EnrichedEPGSlot(
             slot: headSlot,
             video: video,
             channel: channel,
-            segments: segments
+            segments: segments,
+            provenanceBadge: existingHead?.provenanceBadge,
+            provenanceDetail: existingHead?.provenanceDetail,
+            provenanceStyle: existingHead?.provenanceStyle
         )
 
         var cursor = max(now + 1, headEnd)
@@ -1210,6 +1244,15 @@ public final class GuideViewModel {
         }
         guard tuningGeneration == generation else { return false }
 
+        if let restoredHiddenWatchLater, !themes.contains(where: { $0.themeId == restoredHiddenWatchLater.themeId }) {
+            var nextThemes = themes
+            nextThemes.append(restoredHiddenWatchLater)
+            nextThemes.sort { lhs, rhs in
+                if lhs.sortOrder != rhs.sortOrder { return lhs.sortOrder < rhs.sortOrder }
+                return lhs.channelNumber < rhs.channelNumber
+            }
+            themes = nextThemes
+        }
         slotsByTheme[session.themeId] = repacked
         activeThemeId = session.themeId
         startedProgressByVideoId[session.videoId] = clampedResume
@@ -1519,7 +1562,8 @@ public final class GuideViewModel {
                         channel: item.channel,
                         segments: item.segments,
                         provenanceBadge: item.provenanceBadge,
-                        provenanceDetail: item.provenanceDetail
+                        provenanceDetail: item.provenanceDetail,
+                        provenanceStyle: item.provenanceStyle
                     )
                 )
             }
@@ -1568,7 +1612,8 @@ public final class GuideViewModel {
                         channel: item.channel,
                         segments: item.segments,
                         provenanceBadge: item.provenanceBadge,
-                        provenanceDetail: item.provenanceDetail
+                        provenanceDetail: item.provenanceDetail,
+                        provenanceStyle: item.provenanceStyle
                     )
                 )
                 cursor += duration
@@ -2165,7 +2210,8 @@ public final class GuideViewModel {
                             channel: target,
                             segments: item.segments,
                             provenanceBadge: item.provenanceBadge,
-                            provenanceDetail: item.provenanceDetail
+                            provenanceDetail: item.provenanceDetail,
+                            provenanceStyle: item.provenanceStyle
                         )
                     }
                     didMutateMap = true
@@ -2849,7 +2895,8 @@ public final class GuideViewModel {
                         channel: item.channel,
                         segments: item.segments,
                         provenanceBadge: item.provenanceBadge,
-                        provenanceDetail: item.provenanceDetail
+                        provenanceDetail: item.provenanceDetail,
+                        provenanceStyle: item.provenanceStyle
                     )
                 }
                 do {
@@ -3084,10 +3131,18 @@ public final class GuideViewModel {
 
         retainedPast.reverse()
 
-        try await store.replaceAllSlots(
-            forTheme: themeId,
-            with: retainedPast + activeAndFutureSlots
+        let combinedSlots = retainedPast + activeAndFutureSlots
+        let handledByScheduler = try await scheduler.persistThemeSlotsPreservingPast(
+            themeId: themeId,
+            newSlots: activeAndFutureSlots,
+            now: now
         )
+        if !handledByScheduler {
+            try await store.replaceAllSlots(
+                forTheme: themeId,
+                with: combinedSlots
+            )
+        }
     }
 
     private func reloadGuideSnapshot(
@@ -3142,11 +3197,15 @@ public final class GuideViewModel {
         }
 
         let segmentsByVideoId = try await store.fetchSegments(forVideos: uniqueVideoIds)
-        let feedSignalsByVideoId = (try? await store.fetchFeedSignals(forVideos: uniqueVideoIds)) ?? [:]
+        let signalCutoff = now - ConfigConstants.feedSignalRetentionSec
+        let feedSignalsByVideoId = (try? await store.fetchFeedSignals(forVideos: uniqueVideoIds, since: signalCutoff)) ?? [:]
         let smartAssignments = (try? await store.fetchAllSmartThemeAssignments()) ?? []
         var smartAssignmentByKey: [String: SmartThemeAssignment] = [:]
         smartAssignmentByKey.reserveCapacity(smartAssignments.count)
         for assignment in smartAssignments {
+            // Suppress Gemini-backed provenance badges when Gemini Decisions or auto-routing is OFF.
+            if !loadedSettings.autoRouteFeedVideosToThemes { continue }
+            if assignment.source.isGeminiBacked && !loadedSettings.geminiDecisionsEnabled { continue }
             smartAssignmentByKey["\(assignment.themeId)|\(assignment.videoId)"] = assignment
         }
 
@@ -3211,7 +3270,24 @@ public final class GuideViewModel {
             refreshedPausedIds.insert(activeVid)
         }
         self.pausedWatchIgnoredVideoIds = refreshedPausedIds
-        if self.themes != activeThemes { self.themes = activeThemes }
+        // Hide the smart Watch Later channel whenever it has no upcoming slots—EXCEPT while
+        // the user is actively watching a paused Watch Later item during a background refresh.
+        self.hasAnyActiveThemesInStore = !activeThemes.isEmpty
+        let activeWatchLaterRetained = !forceRetune
+            && activeSlot?.slot.themeId == SpecialThemeIDs.watchLater
+            && activeSlot.map { slot in
+                let vid = videosById[slot.video.videoId] ?? slot.video
+                let ch = channelsById[slot.channel.channelId] ?? slot.channel
+                return !vid.isDismissed && !vid.isUnavailable && !ch.isBlocked
+            } == true
+        let visibleThemes = activeThemes.filter { theme in
+            if theme.themeId == SpecialThemeIDs.watchLater {
+                return !(grouped[theme.themeId] ?? []).isEmpty || activeWatchLaterRetained
+            }
+            return true
+        }
+        let visibleThemeIds = Set(visibleThemes.map(\.themeId))
+        if self.themes != visibleThemes { self.themes = visibleThemes }
         self.slotsByTheme = grouped
         if self.totalTimeSavedSec != timeSaved { self.totalTimeSavedSec = timeSaved }
         pruneVideoTrackingCaches()
@@ -3243,17 +3319,17 @@ public final class GuideViewModel {
         // Reconcile activeThemeId: never revert a newer user tune/untune performed mid-await.
         let resolvedThemeId: String?
         if tuningChangedDuringAwait {
-            if let liveThemeId = activeThemeId, activeThemeIds.contains(liveThemeId) {
+            if let liveThemeId = activeThemeId, visibleThemeIds.contains(liveThemeId) {
                 resolvedThemeId = liveThemeId
             } else {
                 resolvedThemeId = nil
             }
-        } else if let resolvedPreferredThemeId, activeThemeIds.contains(resolvedPreferredThemeId) {
+        } else if let resolvedPreferredThemeId, visibleThemeIds.contains(resolvedPreferredThemeId) {
             resolvedThemeId = resolvedPreferredThemeId
-        } else if let currentThemeId = activeThemeId, activeThemeIds.contains(currentThemeId) {
+        } else if let currentThemeId = activeThemeId, visibleThemeIds.contains(currentThemeId) {
             resolvedThemeId = currentThemeId
         } else if autoTuneOnLoad {
-            resolvedThemeId = activeThemes.first?.themeId
+            resolvedThemeId = visibleThemes.first?.themeId
         } else {
             resolvedThemeId = nil
         }
@@ -3417,6 +3493,7 @@ public final class GuideViewModel {
         activeSlot = nil
         nextSlot = nil
         pendingSponsorPrompt = nil
+        isFullScreen = false
         requestedStartSeconds = 0
         playbackRequestId = UUID()
         telemetry = PlayerTelemetry()
@@ -3685,7 +3762,8 @@ public final class GuideViewModel {
             let pct = Int((smartAssignment.confidence * 100.0).rounded())
             let badge = "Gemini • \(pct)%"
             let modelSuffix = smartAssignment.modelName.map { " (\($0))" } ?? ""
-            let geminiLine = "Routed by Gemini Decisions (\(pct)% confidence\(modelSuffix))"
+            let scoreLabel = smartAssignment.source == .hybrid ? "hybrid score" : "match"
+            let geminiLine = "Routed by Gemini Decisions (\(pct)% \(scoreLabel)\(modelSuffix))"
             let combinedDetail = feedDetail.map { "\($0) • \(geminiLine)" } ?? geminiLine
             return (badge, combinedDetail, .geminiDecision)
         }
@@ -3700,10 +3778,6 @@ public final class GuideViewModel {
 
         if let smartAssignment, !SpecialThemeIDs.isDedicatedFeedChannel(themeId) {
             return ("Smart Match", smartAssignment.reason, .localSmartMatch)
-        }
-
-        if video.publishedAt > 0 && now >= video.publishedAt && (now - video.publishedAt) <= (48 * 3600) {
-            return ("New", "Uploaded within the last 48 hours", .recentUpload)
         }
 
         return (nil, nil, nil)

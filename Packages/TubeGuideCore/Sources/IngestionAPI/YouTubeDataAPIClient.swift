@@ -39,7 +39,7 @@ public actor YouTubeDataAPIClient: YouTubeDataAPIClienting {
     private static let maxSubscriptionPages = 200
     private static let playlistItemsPageSize = 50
     private static let videosBatchSize = 50
-    private static let searchMaxResults = 25
+    private static let searchMaxResults = 50
 
     private static let subscriptionsQuotaCost = 1
     private static let playlistItemsQuotaCost = 1
@@ -432,6 +432,15 @@ public actor YouTubeDataAPIClient: YouTubeDataAPIClienting {
                     await saveUploadsCursors(cursors, updatedAt: nowUnix)
                 }
                 throw DomainError.authenticationFailed(message)
+            } catch DomainError.networkError(let message) where message.contains("HTTP 400") {
+                // Invalid or expired pageToken: reset cursor so this channel doesn't loop forever.
+                cursors[item.channel.channelId] = UploadsCursor(
+                    nextPageToken: nil,
+                    lastFetchedAt: nowUnix,
+                    exhausted: false
+                )
+                cursorsDirty = true
+                consecutiveErrors = 0
             } catch DomainError.networkError(let message) where message.contains("HTTP 404") {
                 cursors[item.channel.channelId] = UploadsCursor(
                     nextPageToken: nil,
@@ -448,16 +457,19 @@ public actor YouTubeDataAPIClient: YouTubeDataAPIClienting {
             }
         }
 
-        if cursorsDirty {
-            await saveUploadsCursors(cursors, updatedAt: nowUnix)
-        }
-
         guard !collectedVideoIds.isEmpty else {
+            if cursorsDirty {
+                await saveUploadsCursors(cursors, updatedAt: nowUnix)
+            }
             return (channelsFetched, [])
         }
 
         do {
             let enriched = try await enrichUncachedVideos(videoIds: collectedVideoIds)
+            // Persist advanced cursors only AFTER collected IDs are enriched so quotaExhausted never drops pages.
+            if cursorsDirty {
+                await saveUploadsCursors(cursors, updatedAt: nowUnix)
+            }
             return (channelsFetched, enriched.newlyFetched)
         } catch DomainError.quotaExceeded {
             return (channelsFetched, [])
@@ -559,13 +571,27 @@ public actor YouTubeDataAPIClient: YouTubeDataAPIClienting {
             queriesToRun = normalizedQueries
         }
 
+        // Fetch preferred language once before the query loop and include it in cache + cursor keys
+        // so switching language never serves 48h stale wrong-language results or mismatched pageTokens.
+        let preferredLang = (try? await store.fetchCurationSettings())?.preferredVideoLanguage.isoCode
+        let durationHint: String? = {
+            if theme.minDurationSec >= 1200 { return "long" }
+            if !theme.allowShorts && theme.minDurationSec >= 240 && theme.maxDurationSec <= 1200 { return "medium" }
+            return nil
+        }()
+
         var orderedVideoIds: [String] = []
         var seenVideoIds: Set<String> = []
         var idsNeedingEnrichment: [String] = []
         var seenIdsNeedingEnrichment: Set<String> = []
+        var hitQuotaMidLoop = false
 
         for query in queriesToRun {
-            let queryKey = Self.discoveryCacheKey(themeId: theme.themeId, normalizedQuery: query.normalized)
+            let queryKey = Self.discoveryCacheKey(
+                themeId: theme.themeId,
+                normalizedQuery: query.normalized,
+                preferredLanguageCode: preferredLang
+            )
             let foundIds: [String]
 
             if !forceRefresh,
@@ -577,10 +603,15 @@ public actor YouTubeDataAPIClient: YouTubeDataAPIClienting {
                 var queryItems = [
                     URLQueryItem(name: "part", value: "snippet"),
                     URLQueryItem(name: "type", value: "video"),
-                    URLQueryItem(name: "videoEmbeddable", value: "true"),
                     URLQueryItem(name: "maxResults", value: String(Self.searchMaxResults)),
                     URLQueryItem(name: "q", value: query.trimmed)
                 ]
+                if let durationHint {
+                    queryItems.append(URLQueryItem(name: "videoDuration", value: durationHint))
+                }
+                if let preferredLang {
+                    queryItems.append(URLQueryItem(name: "relevanceLanguage", value: preferredLang))
+                }
                 var activeCursor = discoveryCursors[queryKey] ?? DiscoveryCursor(
                     nextPageToken: nil,
                     orderIndex: 0,
@@ -594,13 +625,29 @@ public actor YouTubeDataAPIClient: YouTubeDataAPIClienting {
                     }
                 }
 
-                let data = try await performAuthorizedGET(
-                    pathComponent: "search",
-                    queryItems: queryItems,
-                    operation: "search.list",
-                    quotaCost: Self.searchQuotaCost,
-                    isSearch: true
-                )
+                let data: Data
+                do {
+                    data = try await performAuthorizedGET(
+                        pathComponent: "search",
+                        queryItems: queryItems,
+                        operation: "search.list",
+                        quotaCost: Self.searchQuotaCost,
+                        isSearch: true
+                    )
+                } catch let error as DomainError {
+                    guard case .quotaExceeded = error else {
+                        throw error
+                    }
+                    if orderedVideoIds.isEmpty {
+                        if discoveryCursorsDirty {
+                            await saveDiscoveryCursors(discoveryCursors, updatedAt: clock.nowUnix)
+                        }
+                        throw error
+                    }
+                    // Preserve paid results from earlier queries in this call rather than discarding them.
+                    hitQuotaMidLoop = true
+                    break
+                }
 
                 let response = try decodeResponse(YouTubeSearchListResponse.self, from: data, operation: "search.list")
                 foundIds = Self.deduplicatedStrings(response.items.compactMap { item in
@@ -638,6 +685,7 @@ public actor YouTubeDataAPIClient: YouTubeDataAPIClienting {
         if discoveryCursorsDirty {
             await saveDiscoveryCursors(discoveryCursors, updatedAt: clock.nowUnix)
         }
+        _ = hitQuotaMidLoop
 
         guard !orderedVideoIds.isEmpty else {
             return []
@@ -824,6 +872,9 @@ public actor YouTubeDataAPIClient: YouTubeDataAPIClienting {
                     let thumbnailURL = snippet.thumbnails?.preferredURL ?? existing?.thumbnailURL
                     let tags = snippet.tags ?? existing?.tags ?? []
                     let categoryId = Self.nonEmptyTrimmed(snippet.categoryId) ?? existing?.categoryId
+                    let languageCode = Video.normalizedLanguageCode(snippet.defaultAudioLanguage)
+                        ?? Video.normalizedLanguageCode(snippet.defaultLanguage)
+                        ?? existing?.languageCode
 
                     let isLiveOrUpcoming = Self.detectIsLiveOrUpcoming(
                         liveBroadcastContent: snippet.liveBroadcastContent,
@@ -868,6 +919,7 @@ public actor YouTubeDataAPIClient: YouTubeDataAPIClienting {
                         isUnavailable: isUnavailable,
                         isDismissed: existing?.isDismissed ?? false,
                         discoveryThemeId: discoveryThemeId,
+                        languageCode: languageCode,
                         fetchedAt: fetchedAt
                     )
 
@@ -1079,7 +1131,8 @@ public actor YouTubeDataAPIClient: YouTubeDataAPIClienting {
         case 403:
             switch Self.classifyRemoteQuotaError(from: data) {
             case .dailyQuotaExceeded:
-                remoteQuotaExhaustedUntil = clock.nowUnix + Self.defaultRemoteQuotaCooldownSec
+                // Pause remote calls until next midnight Pacific Time (when YouTube resets daily quota).
+                remoteQuotaExhaustedUntil = nextPacificMidnightUnix(after: clock.nowDate)
                 remoteQuotaExhaustedDateKey = reserveDateKey
                 throw DomainError.quotaExceeded(operation: operation, remaining: 0)
             case .rateLimitExceeded:
@@ -1089,11 +1142,19 @@ public actor YouTubeDataAPIClient: YouTubeDataAPIClienting {
                     "YouTube API '\(operation)' returned HTTP 403 rate limit (retry after \(cooldownSec)s)\(detail)."
                 )
             case .none:
+                // Non-quota HTTP 403 still consumes API quota once processed by Google.
+                reservationHeld = false
+                try? await commitQuotaReservation(dateKey: reserveDateKey, cost: quotaCost, isSearch: isSearch)
                 let detail = Self.parseAPIErrorMessage(from: data).map { ": \($0)" } ?? ""
                 throw DomainError.networkError("YouTube API '\(operation)' returned HTTP 403\(detail).")
             }
 
         default:
+            // Reached HTTP 400/404/5xx endpoints still incur quota on YouTube Data API v3.
+            if (400...599).contains(httpResponse.statusCode) {
+                reservationHeld = false
+                try? await commitQuotaReservation(dateKey: reserveDateKey, cost: quotaCost, isSearch: isSearch)
+            }
             let detail = Self.parseAPIErrorMessage(from: data).map { ": \($0)" } ?? ""
             throw DomainError.networkError("YouTube API '\(operation)' returned HTTP \(httpResponse.statusCode)\(detail).")
         }
@@ -1270,6 +1331,14 @@ public actor YouTubeDataAPIClient: YouTubeDataAPIClienting {
         return String(format: "%04d-%02d-%02d", year, month, day)
     }
 
+    private func nextPacificMidnightUnix(after date: Date) -> Int {
+        let startOfDay = quotaCalendar.startOfDay(for: date)
+        if let nextDay = quotaCalendar.date(byAdding: .day, value: 1, to: startOfDay) {
+            return max(clock.nowUnix + Self.defaultRemoteQuotaCooldownSec, Int(nextDay.timeIntervalSince1970))
+        }
+        return clock.nowUnix + Self.defaultRemoteQuotaCooldownSec
+    }
+
     private func parseISO8601Unix(_ value: String?) -> Int? {
         guard let trimmed = Self.nonEmptyTrimmed(value) else { return nil }
         if let date = fractionalISO8601Formatter.date(from: trimmed) {
@@ -1319,8 +1388,16 @@ public actor YouTubeDataAPIClient: YouTubeDataAPIClienting {
         }
     }
 
-    internal static func discoveryCacheKey(themeId: String, normalizedQuery: String) -> String {
-        "\(themeId)::\(normalizedQuery)"
+    internal static func discoveryCacheKey(
+        themeId: String,
+        normalizedQuery: String,
+        preferredLanguageCode: String? = nil
+    ) -> String {
+        if let lang = preferredLanguageCode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !lang.isEmpty {
+            return "\(themeId)::\(lang)::\(normalizedQuery)"
+        }
+        return "\(themeId)::\(normalizedQuery)"
     }
 
     internal static func computeMedian(of values: [Int]) -> Int {
@@ -1357,6 +1434,11 @@ public actor YouTubeDataAPIClient: YouTubeDataAPIClienting {
     ) -> Bool {
         if !isLiveOrUpcoming && rawDurationSec <= 60 {
             return true
+        }
+        // Only apply tag/#shorts heuristics up to YouTube's maximum Shorts length (180s)
+        // so 30-minute video essays discussing YouTube Shorts are never flagged as Shorts.
+        guard rawDurationSec <= 180 else {
+            return false
         }
         if containsShortsHashtag(in: title) {
             return true

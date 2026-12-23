@@ -121,6 +121,39 @@ public struct FullScreenPlayerView<PlayerSurface: View>: View {
             playerSurface()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
+            if guideViewModel.activeSlot == nil {
+                VStack(spacing: 12) {
+                    Image(systemName: "tv.slash")
+                        .font(.system(size: 32))
+                        .foregroundStyle(BroadcastTheme.textMuted)
+                    Text("Channel Finished")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(BroadcastTheme.textPrimary)
+                    Text("No active video is playing on this channel.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(BroadcastTheme.textSecondary)
+                    Button("Return to Live Guide") {
+                        if let onToggleFullScreen {
+                            onToggleFullScreen()
+                        } else {
+                            guideViewModel.isFullScreen = false
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(BroadcastTheme.accentBlue)
+                    .padding(.top, 4)
+                }
+                .padding(24)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(BroadcastTheme.panelBackground.opacity(0.92))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(BroadcastTheme.hairlineBorder, lineWidth: 1)
+                )
+            }
+
             // 2. Retro upper-left channel banner OSD + numeric tune buffer
             upperLeftOSDLayer
 
@@ -161,8 +194,8 @@ public struct FullScreenPlayerView<PlayerSurface: View>: View {
         .background(Color.black)
         .onContinuousHover { phase in
             switch phase {
-            case .active:
-                controller.handlePointerMoved()
+            case .active(let location):
+                controller.handlePointerMoved(to: location)
             case .ended:
                 controller.handlePointerExited()
             }
@@ -322,7 +355,7 @@ private struct FullScreenBottomScrubBarChromeView: View {
 
     var body: some View {
         Group {
-            if controller.isHUDVisible {
+            if controller.isHUDVisible, guideViewModel.activeSlot != nil {
                 visibleChrome
                     .transition(.opacity)
             }
@@ -366,6 +399,9 @@ private struct FullScreenBottomScrubBarChromeView: View {
                         .lineLimit(1)
 
                     HStack(spacing: 6) {
+                        let creator = guideViewModel.activeSlot?.channel.title
+                            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
                         if let publishedAt = guideViewModel.activeSlot?.video.publishedAt,
                            let age = VideoPublishAgeFormatter.format(
                                publishedAt: publishedAt,
@@ -375,6 +411,8 @@ private struct FullScreenBottomScrubBarChromeView: View {
                                 Text("NEW")
                                     .font(.system(size: 9, weight: .heavy, design: .monospaced))
                                     .foregroundStyle(Color.white)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 1.5)
                                     .background(Color(hex: "#10B981"), in: Capsule())
@@ -386,22 +424,25 @@ private struct FullScreenBottomScrubBarChromeView: View {
                                     .font(.system(size: 9.5, weight: .semibold))
                                 Text(age.label)
                                     .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                    .lineLimit(1)
                             }
+                            .fixedSize(horizontal: true, vertical: false)
                             .foregroundStyle(age.isNew ? Color(hex: "#34D399") : BroadcastTheme.textSecondary)
                             .help("Published \(age.exactDateLabel)")
 
-                            if guideViewModel.activeSlot?.channel.title != nil {
+                            if !creator.isEmpty {
                                 Text("•")
                                     .font(.system(size: 10))
                                     .foregroundStyle(BroadcastTheme.textMuted)
                             }
                         }
 
-                        if let creator = guideViewModel.activeSlot?.channel.title {
+                        if !creator.isEmpty {
                             Text(creator)
                                 .font(.system(size: 11, weight: .medium))
                                 .foregroundStyle(BroadcastTheme.textSecondary)
                                 .lineLimit(1)
+                                .layoutPriority(-1)
                         }
                     }
                 }

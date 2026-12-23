@@ -95,16 +95,29 @@ public struct GeminiAPIKeyStore: GeminiAPIKeyStoring, Sendable {
     }
 
     public func activeStorageSourceLabel() -> String {
-        if (try? credentialStore.loadData(forKey: Self.storageKey)) != nil {
-            if let adaptive = credentialStore as? AdaptiveCredentialStore {
-                switch adaptive.activeBackend {
-                case .keychain:
-                    return "Keychain (This Mac Only)"
-                case .localProtectedFile:
-                    return "Local Encrypted File (0600)"
+        if let data = try? credentialStore.loadData(forKey: Self.storageKey) {
+            let hasValidStoredKey: Bool = {
+                if let decoded = try? JSONDecoder().decode(StoredGeminiAPIKey.self, from: data),
+                   (try? Self.validatedAPIKey(decoded.apiKey)) != nil {
+                    return true
                 }
+                if let rawString = String(data: data, encoding: .utf8),
+                   (try? Self.validatedAPIKey(rawString)) != nil {
+                    return true
+                }
+                return false
+            }()
+            if hasValidStoredKey {
+                if let adaptive = credentialStore as? AdaptiveCredentialStore {
+                    switch adaptive.activeBackend {
+                    case .keychain:
+                        return "Keychain (This Mac Only)"
+                    case .localProtectedFile:
+                        return "Local Encrypted File (0600)"
+                    }
+                }
+                return "Local Secure Store"
             }
-            return "Local Secure Store"
         }
         if let envValue = environmentProvider()[Self.environmentKeyName],
            (try? Self.validatedAPIKey(envValue)) != nil {

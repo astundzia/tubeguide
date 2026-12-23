@@ -586,6 +586,15 @@ public actor GuideSnapshotCoordinator {
             return existing.channelId
         }()
 
+        let resolvedLanguageCode: String? = {
+            let existingLang = Video.normalizedLanguageCode(existing.languageCode)
+            let remoteLang = Video.normalizedLanguageCode(remote.languageCode)
+            if remoteHasRich && !existingHasRich {
+                return remoteLang ?? existingLang
+            }
+            return existingLang ?? remoteLang
+        }()
+
         return Video(
             videoId: existing.videoId,
             channelId: resolvedChannelId,
@@ -604,6 +613,7 @@ public actor GuideSnapshotCoordinator {
             isUnavailable: existing.isUnavailable || remote.isUnavailable,
             isDismissed: existing.isDismissed || remote.isDismissed,
             discoveryThemeId: existingDiscovery ?? remoteDiscovery,
+            languageCode: resolvedLanguageCode,
             fetchedAt: max(existing.fetchedAt, remote.fetchedAt)
         )
     }
@@ -777,11 +787,13 @@ public actor GuideSnapshotCoordinator {
     private static func computeCatalogFingerprint(channels: [Channel], videos: [Video]) -> String {
         var richVideos = 0
         var dismissedVideos = 0
+        var languageTaggedVideos = 0
         var maxFetchedAt = 0
         var videoXOR: UInt64 = 0
         for v in videos {
             if v.rawDurationSec > 0 { richVideos += 1 }
             if v.isDismissed { dismissedVideos += 1 }
+            if v.languageCode != nil { languageTaggedVideos += 1 }
             if v.fetchedAt > maxFetchedAt { maxFetchedAt = v.fetchedAt }
             videoXOR ^= fnv1a64(v.videoId)
         }
@@ -796,7 +808,7 @@ public actor GuideSnapshotCoordinator {
             if !isPlaceholderChannelTitle(ch.title, channelId: ch.channelId) { namedChannels += 1 }
             channelXOR ^= fnv1a64(ch.channelId)
         }
-        return "v1:\(channels.count):\(subscribedChannels):\(blockedChannels):\(namedChannels):\(channelXOR)|\(videos.count):\(richVideos):\(dismissedVideos):\(maxFetchedAt):\(videoXOR)"
+        return "v2:\(channels.count):\(subscribedChannels):\(blockedChannels):\(namedChannels):\(channelXOR)|\(videos.count):\(richVideos):\(dismissedVideos):\(languageTaggedVideos):\(maxFetchedAt):\(videoXOR)"
     }
 
     private static func fnv1a64(_ string: String) -> UInt64 {
@@ -837,6 +849,7 @@ public actor GuideSnapshotCoordinator {
             let isUnavailable: Bool
             let isDismissed: Bool
             let discoveryThemeId: String?
+            let languageCode: String?
         }
 
         struct SlotEntry: Encodable {
@@ -898,7 +911,8 @@ public actor GuideSnapshotCoordinator {
                     isLiveOrUpcoming: $0.isLiveOrUpcoming,
                     isUnavailable: $0.isUnavailable,
                     isDismissed: $0.isDismissed,
-                    discoveryThemeId: $0.discoveryThemeId
+                    discoveryThemeId: $0.discoveryThemeId,
+                    languageCode: $0.languageCode
                 )
             },
             slots: slots.map {
@@ -1190,6 +1204,24 @@ public actor GuideSnapshotCoordinator {
                history.isConsideredWatched(settings: settings)
             {
                 continue
+            }
+            if slot.themeId != SpecialThemeIDs.watchLater {
+                if settings.preferredVideoLanguage != .any,
+                   !VideoLanguageFilter.matches(video: video, preferredLanguage: settings.preferredVideoLanguage)
+                {
+                    continue
+                }
+                let channel = mergedChannelById[video.channelId]
+                if settings.filterSyntheticAndFakeStories,
+                   channel?.isSubscribed != true,
+                   SyntheticStoryFilter.isLikelySyntheticOrFakeStory(
+                       video: video,
+                       channelTitle: channel?.title,
+                       theme: localThemesById[slot.themeId]
+                   )
+                {
+                    continue
+                }
             }
 
             slotsByTheme[slot.themeId, default: []].append(slot)

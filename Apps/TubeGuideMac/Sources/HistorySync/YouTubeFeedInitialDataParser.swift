@@ -466,6 +466,23 @@ public struct YouTubeFeedInitialDataParser: Sendable {
             for (rowIndex, row) in rows.enumerated() {
                 guard let parts = row["metadataParts"] as? [[String: Any]] else { continue }
                 for part in parts {
+                    if rowIndex == 0 && channelId == nil,
+                       let textObj = part["text"] as? [String: Any],
+                       let runs = textObj["commandRuns"] as? [[String: Any]] {
+                        for run in runs {
+                            if let onTap = run["onTap"] as? [String: Any],
+                               let inner = onTap["innertubeCommand"] as? [String: Any],
+                               let browse = inner["browseEndpoint"] as? [String: Any],
+                               let browseId = nonEmptyTrimmed(browse["browseId"] as? String),
+                               browseId.hasPrefix("UC") {
+                                channelId = browseId
+                                if channelHandle == nil {
+                                    channelHandle = extractHandle(from: browse["canonicalBaseUrl"] as? String)
+                                }
+                                break
+                            }
+                        }
+                    }
                     guard let text = extractDisplayText(from: part["text"]) else { continue }
                     if rowIndex == 0 && channelTitle == nil {
                         channelTitle = text
@@ -533,7 +550,34 @@ public struct YouTubeFeedInitialDataParser: Sendable {
             return nil
         } ?? extractBestThumbnailURL(from: lockup["thumbnail"])
 
-        let isShort = (durationSec ?? 61) <= 60 && title.lowercased().contains("#shorts")
+        let isMembersOnly = findFirst(in: lockup) { dict -> Bool? in
+            if let badge = dict["metadataBadgeRenderer"] as? [String: Any] {
+                let style = (badge["style"] as? String)?.uppercased() ?? ""
+                let label = (badge["label"] as? String)?.uppercased() ?? ""
+                if style.contains("MEMBERS_ONLY") || label.contains("MEMBERS ONLY") || label == "BUY OR RENT" {
+                    return true
+                }
+            }
+            if let badge = dict["badgeViewModel"] as? [String: Any] {
+                let text = (badge["badgeText"] as? String)?.uppercased() ?? ""
+                if text.contains("MEMBERS ONLY") || text == "BUY OR RENT" {
+                    return true
+                }
+            }
+            return nil
+        } ?? false
+        guard !isMembersOnly else { return nil }
+
+        let hasShortsEndpointOrBadge = findFirst(in: lockup) { dict -> Bool? in
+            if dict["reelWatchEndpoint"] != nil { return true }
+            if let url = dict["url"] as? String, url.contains("/shorts/") { return true }
+            if let badge = dict["thumbnailBadgeViewModel"] as? [String: Any] {
+                let text = (extractDisplayText(from: badge["text"]) ?? "").uppercased()
+                if text == "SHORTS" { return true }
+            }
+            return nil
+        } ?? false
+        let isShort = hasShortsEndpointOrBadge || (durationSec ?? 61) <= 60
         guard !isShort, !isLive else { return nil }
         let estimatedPublishedAt = publishedText.flatMap { parseEstimatedPublishedAt(from: $0, now: syncedAt) }
 

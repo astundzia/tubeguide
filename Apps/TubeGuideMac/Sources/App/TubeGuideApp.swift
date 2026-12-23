@@ -308,6 +308,9 @@ struct TubeGuideRootView: View {
                                 },
                                 onRerouteThemeWithGemini: { themeId in
                                     try await container.rerouteWithGeminiNow(themeId: themeId, bypassCache: true)
+                                },
+                                isWatchLaterHiddenInGuide: !container.guideViewModel.themes.contains {
+                                    $0.themeId == SpecialThemeIDs.watchLater
                                 }
                             )
                         },
@@ -356,6 +359,7 @@ struct TubeGuideRootView: View {
         }
         .onChange(of: container.guideViewModel.isFullScreen) { _, isFullScreen in
             container.hoverHUDController.dismissAllMenus()
+            container.hoverHUDController.resetPointerLocation()
             if !isFullScreen {
                 container.guideViewModel.isMiniGuideVisible = false
             }
@@ -585,7 +589,7 @@ struct TubeGuideRootView: View {
                         container.guideViewModel.clearExpiredUndoAction()
                     }
                 )
-                .padding(.bottom, container.hoverHUDController.isHUDVisible ? 52 : 12)
+                .padding(.bottom, container.hoverHUDController.isHUDVisible ? 86 : 12)
             }
         }
     }
@@ -595,10 +599,7 @@ struct TubeGuideRootView: View {
         if container.guideViewModel.isRestartPending(for: videoId) {
             return 0
         }
-        let live = container.guideViewModel.livePlaybackTimeSec
-        if container.guideViewModel.telemetry.videoId == videoId,
-           live.isFinite,
-           live > 0 {
+        if let live = container.guideViewModel.nonObservingLivePlaybackTimeSec(for: videoId) {
             return live
         }
         let requested = container.guideViewModel.requestedStartSeconds

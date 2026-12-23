@@ -18,6 +18,7 @@ public final class ThemeEditorViewModel {
     public var errorMessage: String?
     public var perThemeAudioOverrides: [String: AudioNormalizationMode] = [:]
     public var inFlightChannelToggleIds: Set<String> = []
+    public var isWatchLaterEmpty: Bool = false
 
     // MARK: - Dependencies
 
@@ -73,6 +74,13 @@ public final class ThemeEditorViewModel {
             }
             let settings = try await store.fetchCurationSettings()
             perThemeAudioOverrides = settings.perThemeAudioOverrides
+            let now = clock.nowUnix
+            let wlSlots = (try? await store.fetchSlots(
+                forTheme: SpecialThemeIDs.watchLater,
+                from: now,
+                to: now + ConfigConstants.epgFutureHorizonSec
+            )) ?? []
+            isWatchLaterEmpty = !wlSlots.contains { $0.endTime > now }
 
             let targetThemeId: String?
             if let selectedThemeId, themes.contains(where: { $0.themeId == selectedThemeId }) {
@@ -218,6 +226,31 @@ public final class ThemeEditorViewModel {
                     return
                 }
                 persisted.discoveryQueries = queries
+                try await self.store.upsertTheme(persisted)
+                self.themes = try await self.store.fetchAllThemes()
+                if self.themeRebuildGenerations[themeId] == rebuildGen {
+                    try await self.scheduler.rebuildSchedule(forTheme: themeId, now: self.clock.nowUnix)
+                    await self.onDidMutateThemes?()
+                }
+            } catch {
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    /// Patches only `topicTags` onto the currently persisted theme row so adding/removing tags
+    /// never commits or wipes unrelated unsaved draft fields in the Theme Editor.
+    public func updateTopicTags(forTheme themeId: String, tags: [String]) async {
+        errorMessage = nil
+        let normalized = Theme.normalizeTopicTags(tags)
+        let rebuildGen = bumpRebuildGeneration(for: themeId)
+        await runSerializedMutation {
+            do {
+                guard var persisted = try await self.store.fetchTheme(id: themeId) else {
+                    self.errorMessage = "Theme not found."
+                    return
+                }
+                persisted.topicTags = normalized
                 try await self.store.upsertTheme(persisted)
                 self.themes = try await self.store.fetchAllThemes()
                 if self.themeRebuildGenerations[themeId] == rebuildGen {

@@ -60,6 +60,7 @@ public actor SQLiteDatabaseStore: DatabaseStore {
     private let jsonEncoder = JSONEncoder()
     private let sortedJSONEncoder = SQLiteDatabaseStore.makeSortedJSONEncoder()
     private let jsonDecoder = JSONDecoder()
+    private var isBackupInProgress: Bool = false
 
     private static func makeSortedJSONEncoder() -> JSONEncoder {
         let encoder = JSONEncoder()
@@ -356,6 +357,12 @@ public actor SQLiteDatabaseStore: DatabaseStore {
         busyTimeoutSec: TimeInterval,
         maxBusyRetries: Int
     ) async throws {
+        guard !isBackupInProgress else {
+            throw DomainError.persistenceError("Another SQLite backup operation is already in progress.")
+        }
+        isBackupInProgress = true
+        defer { isBackupInProgress = false }
+
         if let activeURL = databaseURL {
             let activeFamily = [
                 activeURL,
@@ -466,6 +473,9 @@ public actor SQLiteDatabaseStore: DatabaseStore {
             // self-contained without lingering WAL header flags or sidecars.
             try destinationConnection.execute("PRAGMA journal_mode = DELETE;")
         }
+
+        // Enforce owner-only permissions (0600) on the backup before atomically swapping it into place.
+        _ = Darwin.chmod(tempURL.path, 0o600)
 
         // Destination SQLiteConnection is now closed; atomically swap the temp file into place.
         guard Darwin.rename(tempURL.path, destinationURL.path) == 0 else {
@@ -639,12 +649,21 @@ extension SQLiteDatabaseStore {
 
     public func fetchAllThemeAssignedChannels() async throws -> [Channel] {
         let stmt = try connection.prepare("""
-            SELECT DISTINCT c.channel_id, c.title, c.handle, c.thumbnail_url, c.is_subscribed,
+            SELECT c.channel_id, c.title, c.handle, c.thumbnail_url, c.is_subscribed,
                    c.is_blocked, c.median_views, c.rss_etag, c.rss_last_modified, c.last_polled_at
             FROM channels c
-            INNER JOIN theme_channels tc ON tc.channel_id = c.channel_id
-            INNER JOIN themes t ON t.theme_id = tc.theme_id
-            WHERE c.is_blocked = 0 AND t.is_active = 1
+            WHERE c.is_blocked = 0
+              AND EXISTS (
+                  SELECT 1
+                  FROM theme_channels tc
+                  INNER JOIN themes t ON t.theme_id = tc.theme_id
+                  WHERE tc.channel_id = c.channel_id
+                    AND t.is_active = 1
+                    AND NOT EXISTS (
+                        SELECT 1 FROM theme_excluded_channels tec
+                        WHERE tec.theme_id = tc.theme_id AND tec.channel_id = tc.channel_id
+                    )
+              )
             ORDER BY c.title COLLATE NOCASE ASC, c.channel_id ASC;
             """)
         var results: [Channel] = []
@@ -681,6 +700,21 @@ extension SQLiteDatabaseStore {
         try stmt.bindInt(lastPolledAt, at: 3)
         try stmt.bindText(channelId, at: 4)
         try stmt.stepDone()
+    }
+
+    public func updateChannelRSSMetadataBatch(_ updates: [(channelId: String, etag: String?, lastModified: String?, lastPolledAt: Int)]) async throws {
+        guard !updates.isEmpty else { return }
+        try connection.inTransaction {
+            let stmt = try connection.prepare("UPDATE channels SET rss_etag = ?, rss_last_modified = ?, last_polled_at = ? WHERE channel_id = ?;")
+            for item in updates {
+                try stmt.bindText(item.etag, at: 1)
+                try stmt.bindText(item.lastModified, at: 2)
+                try stmt.bindInt(item.lastPolledAt, at: 3)
+                try stmt.bindText(item.channelId, at: 4)
+                try stmt.stepDone()
+                try stmt.reset()
+            }
+        }
     }
 
     public func updateChannelMedianViews(channelId: String, medianViews: Int) async throws {
@@ -729,8 +763,10 @@ extension SQLiteDatabaseStore {
         """
 
     private func upsertThemeLocked(_ theme: Theme) throws {
+        let normalizedTags = Theme.normalizeTopicTags(theme.topicTags)
+        let normalizedInstructions = Theme.normalizeRoutingInstructions(theme.routingInstructions)
         let queriesJSON = try PersistenceJSONCodec.encodeStringArray(theme.discoveryQueries, using: jsonEncoder)
-        let tagsJSON = try PersistenceJSONCodec.encodeStringArray(theme.topicTags, using: jsonEncoder)
+        let tagsJSON = try PersistenceJSONCodec.encodeStringArray(normalizedTags, using: jsonEncoder)
         let stmt = try connection.prepare("""
             INSERT INTO themes (
                 theme_id, channel_number, name, color_hex, icon_name, is_active,
@@ -762,7 +798,7 @@ extension SQLiteDatabaseStore {
         try stmt.bindBool(theme.allowShorts, at: 9)
         try stmt.bindText(queriesJSON, at: 10)
         try stmt.bindInt(theme.sortOrder, at: 11)
-        try stmt.bindText(theme.routingInstructions, at: 12)
+        try stmt.bindText(normalizedInstructions, at: 12)
         try stmt.bindText(tagsJSON, at: 13)
         try stmt.stepDone()
     }
@@ -810,6 +846,10 @@ extension SQLiteDatabaseStore {
             let stmt = try connection.prepare("DELETE FROM themes WHERE theme_id = ?;")
             try stmt.bindText(themeId, at: 1)
             try stmt.stepDone()
+
+            let dcStmt = try connection.prepare("DELETE FROM discovery_cache WHERE theme_id = ?;")
+            try dcStmt.bindText(themeId, at: 1)
+            try dcStmt.stepDone()
 
             try recordSyncDirtyTimestampLocked(
                 recordName: SyncRecordKeyFormatter.themeRecordName(themeId: themeId),
@@ -859,15 +899,25 @@ extension SQLiteDatabaseStore {
                 VALUES (?, ?)
                 ON CONFLICT(theme_id, channel_id) DO NOTHING;
                 """)
+            let dirtyStmt = try connection.prepare("""
+                INSERT INTO sync_dirty_timestamps (record_name, mutated_at)
+                VALUES (?, ?)
+                ON CONFLICT(record_name) DO UPDATE SET
+                    mutated_at = MAX(sync_dirty_timestamps.mutated_at, excluded.mutated_at);
+                """)
             for pair in pairs {
                 try stmt.bindText(pair.themeId, at: 1)
                 try stmt.bindText(pair.channelId, at: 2)
                 try stmt.stepDone()
+                let inserted = connection.changes > 0
                 try stmt.reset()
-                try recordSyncDirtyTimestampLocked(
-                    recordName: SyncRecordKeyFormatter.themeChannelRecordName(themeId: pair.themeId, channelId: pair.channelId),
-                    mutatedAt: now
-                )
+                if inserted {
+                    let recordName = SyncRecordKeyFormatter.themeChannelRecordName(themeId: pair.themeId, channelId: pair.channelId)
+                    try dirtyStmt.bindText(recordName, at: 1)
+                    try dirtyStmt.bindInt(now, at: 2)
+                    try dirtyStmt.stepDone()
+                    try dirtyStmt.reset()
+                }
             }
         }
     }
@@ -1043,7 +1093,7 @@ extension SQLiteDatabaseStore {
         video_id, channel_id, title, description, published_at, raw_duration_sec,
         effective_duration_sec, view_count, like_count, thumbnail_url, tags_json,
         category_id, is_short, is_live_or_upcoming, is_unavailable, is_dismissed,
-        discovery_theme_id, fetched_at
+        discovery_theme_id, language_code, fetched_at
         """
 
     private static let videoUpsertSQL = """
@@ -1051,8 +1101,8 @@ extension SQLiteDatabaseStore {
             video_id, channel_id, title, description, published_at, raw_duration_sec,
             effective_duration_sec, view_count, like_count, thumbnail_url, tags_json,
             category_id, is_short, is_live_or_upcoming, is_unavailable, is_dismissed,
-            discovery_theme_id, fetched_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            discovery_theme_id, language_code, fetched_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(video_id) DO UPDATE SET
             channel_id = excluded.channel_id,
             title = excluded.title,
@@ -1070,6 +1120,7 @@ extension SQLiteDatabaseStore {
             is_unavailable = excluded.is_unavailable,
             is_dismissed = excluded.is_dismissed,
             discovery_theme_id = excluded.discovery_theme_id,
+            language_code = COALESCE(excluded.language_code, videos.language_code),
             fetched_at = excluded.fetched_at;
         """
 
@@ -1096,8 +1147,8 @@ extension SQLiteDatabaseStore {
             video_id, channel_id, title, description, published_at, raw_duration_sec,
             effective_duration_sec, view_count, like_count, thumbnail_url, tags_json,
             category_id, is_short, is_live_or_upcoming, is_unavailable, is_dismissed,
-            discovery_theme_id, fetched_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            discovery_theme_id, language_code, fetched_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(video_id) DO NOTHING;
         """
 
@@ -1206,6 +1257,19 @@ extension SQLiteDatabaseStore {
         try stmt.stepDone()
     }
 
+    public func updateEffectiveDurationsBatch(_ updates: [(videoId: String, effectiveDurationSec: Int)]) async throws {
+        guard !updates.isEmpty else { return }
+        try connection.inTransaction {
+            let stmt = try connection.prepare("UPDATE videos SET effective_duration_sec = ? WHERE video_id = ?;")
+            for item in updates {
+                try stmt.bindInt(item.effectiveDurationSec, at: 1)
+                try stmt.bindText(item.videoId, at: 2)
+                try stmt.stepDone()
+                try stmt.reset()
+            }
+        }
+    }
+
     public func setVideoDismissed(videoId: String, isDismissed: Bool) async throws {
         let stmt = try connection.prepare("UPDATE videos SET is_dismissed = ? WHERE video_id = ?;")
         try stmt.bindBool(isDismissed, at: 1)
@@ -1239,7 +1303,8 @@ extension SQLiteDatabaseStore {
         try stmt.bindBool(video.isUnavailable, at: 15)
         try stmt.bindBool(video.isDismissed, at: 16)
         try stmt.bindText(video.discoveryThemeId, at: 17)
-        try stmt.bindInt(video.fetchedAt, at: 18)
+        try stmt.bindText(Video.normalizedLanguageCode(video.languageCode), at: 18)
+        try stmt.bindInt(video.fetchedAt, at: 19)
     }
 
     private func readVideo(from stmt: SQLiteStatement) throws -> Video {
@@ -1262,7 +1327,8 @@ extension SQLiteDatabaseStore {
             isUnavailable: stmt.columnBool(14),
             isDismissed: stmt.columnBool(15),
             discoveryThemeId: stmt.columnOptionalString(16),
-            fetchedAt: stmt.columnInt(17)
+            languageCode: stmt.columnOptionalString(17),
+            fetchedAt: stmt.columnInt(18)
         )
     }
 }
@@ -2040,6 +2106,7 @@ extension SQLiteDatabaseStore {
         try connection.inTransaction {
             let statements = [
                 "DELETE FROM epg_schedule;",
+                "DELETE FROM gemini_story_pairs;",
                 "DELETE FROM gemini_routing_cache;",
                 "DELETE FROM gemini_usage_ledger;",
                 "DELETE FROM smart_theme_assignments;",
@@ -2064,6 +2131,9 @@ extension SQLiteDatabaseStore {
                 try connection.execute(sql)
             }
         }
+        // Reclaim freelist pages and truncate WAL so purged account data does not linger on disk.
+        _ = try? connection.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        _ = try? connection.execute("VACUUM;")
     }
 }
 
@@ -2099,6 +2169,10 @@ extension SQLiteDatabaseStore {
     }
 
     public func fetchFeedSignals(forVideos videoIds: [String]) async throws -> [String: [FeedSignal]] {
+        try await fetchFeedSignals(forVideos: videoIds, since: nil)
+    }
+
+    public func fetchFeedSignals(forVideos videoIds: [String], since cutoffUnix: Int?) async throws -> [String: [FeedSignal]] {
         guard !videoIds.isEmpty else { return [:] }
         let uniqueIds = Array(Set(videoIds))
         return try connection.inReadTransaction {
@@ -2110,14 +2184,29 @@ extension SQLiteDatabaseStore {
                 let end = min(offset + Self.sqlInClauseBatchSize, uniqueIds.count)
                 let batchCount = end - offset
                 let placeholders = Array(repeating: "?", count: batchCount).joined(separator: ", ")
-                let stmt = try connection.prepare("""
-                    SELECT video_id, source, rank, topic_label, source_video_id, seen_at
-                    FROM feed_signals
-                    WHERE video_id IN (\(placeholders))
-                    ORDER BY seen_at DESC, rank ASC;
-                    """)
+                let sql: String
+                if cutoffUnix != nil {
+                    sql = """
+                        SELECT video_id, source, rank, topic_label, source_video_id, seen_at
+                        FROM feed_signals
+                        WHERE video_id IN (\(placeholders))
+                          AND (seen_at >= ? OR source IN ('watch_later', 'liked_videos'))
+                        ORDER BY seen_at DESC, rank ASC;
+                        """
+                } else {
+                    sql = """
+                        SELECT video_id, source, rank, topic_label, source_video_id, seen_at
+                        FROM feed_signals
+                        WHERE video_id IN (\(placeholders))
+                        ORDER BY seen_at DESC, rank ASC;
+                        """
+                }
+                let stmt = try connection.prepare(sql)
                 for index in 0..<batchCount {
                     try stmt.bindText(uniqueIds[offset + index], at: Int32(index + 1))
+                }
+                if let cutoffUnix {
+                    try stmt.bindInt(cutoffUnix, at: Int32(batchCount + 1))
                 }
                 while try stmt.step() {
                     if let signal = readFeedSignal(from: stmt) {
@@ -2157,8 +2246,9 @@ extension SQLiteDatabaseStore {
     }
 
     public func fetchFeedVideoIds(sources: [VideoFeedSource], since cutoffUnix: Int?) async throws -> Set<String> {
-        guard !sources.isEmpty else { return [] }
-        let placeholders = Array(repeating: "?", count: sources.count).joined(separator: ", ")
+        let uniqueSources = Array(Set(sources))
+        guard !uniqueSources.isEmpty else { return [] }
+        let placeholders = Array(repeating: "?", count: uniqueSources.count).joined(separator: ", ")
         let sql: String
         if cutoffUnix != nil {
             sql = "SELECT DISTINCT video_id FROM feed_signals WHERE source IN (\(placeholders)) AND seen_at >= ?;"
@@ -2166,11 +2256,11 @@ extension SQLiteDatabaseStore {
             sql = "SELECT DISTINCT video_id FROM feed_signals WHERE source IN (\(placeholders));"
         }
         let stmt = try connection.prepare(sql)
-        for (idx, source) in sources.enumerated() {
+        for (idx, source) in uniqueSources.enumerated() {
             try stmt.bindText(source.rawValue, at: Int32(idx + 1))
         }
         if let cutoffUnix {
-            try stmt.bindInt(cutoffUnix, at: Int32(sources.count + 1))
+            try stmt.bindInt(cutoffUnix, at: Int32(uniqueSources.count + 1))
         }
         var ids: Set<String> = []
         while try stmt.step() {
@@ -2239,6 +2329,132 @@ extension SQLiteDatabaseStore {
                 try stmt.bindDouble(item.modelConfidence, at: 8)
                 try stmt.stepDone()
                 try stmt.reset()
+            }
+        }
+    }
+
+    /// Inserts smart assignments only when no existing row is present (or updates local heuristic only),
+    /// ensuring background tag ingestion never downgrades `.geminiDecisions` / `.hybrid` rows.
+    public func insertSmartThemeAssignmentsIfAbsent(_ assignments: [SmartThemeAssignment]) async throws {
+        guard !assignments.isEmpty else { return }
+        try connection.inTransaction {
+            let stmt = try connection.prepare("""
+                INSERT INTO smart_theme_assignments (
+                    video_id, theme_id, confidence, reason, assigned_at,
+                    routing_source, model_name, model_confidence
+                )
+                SELECT ?, ?, ?, ?, ?, ?, ?, ?
+                WHERE EXISTS (SELECT 1 FROM videos WHERE video_id = ?)
+                  AND EXISTS (SELECT 1 FROM themes WHERE theme_id = ?)
+                ON CONFLICT(video_id, theme_id) DO UPDATE SET
+                    confidence = MAX(smart_theme_assignments.confidence, excluded.confidence),
+                    reason = excluded.reason,
+                    assigned_at = MAX(smart_theme_assignments.assigned_at, excluded.assigned_at)
+                WHERE smart_theme_assignments.routing_source = 'local_heuristic';
+                """)
+            for item in assignments {
+                try stmt.bindText(item.videoId, at: 1)
+                try stmt.bindText(item.themeId, at: 2)
+                try stmt.bindDouble(item.confidence, at: 3)
+                try stmt.bindText(item.reason, at: 4)
+                try stmt.bindInt(item.assignedAt, at: 5)
+                try stmt.bindText(item.source.rawValue, at: 6)
+                try stmt.bindText(item.modelName, at: 7)
+                try stmt.bindDouble(item.modelConfidence, at: 8)
+                try stmt.bindText(item.videoId, at: 9)
+                try stmt.bindText(item.themeId, at: 10)
+                try stmt.stepDone()
+                try stmt.reset()
+            }
+        }
+    }
+
+    /// Atomically replaces smart assignments across `themeIds` inside a single SQLite transaction
+    /// with FK guards (`WHERE EXISTS(...)`) so concurrent EPG reads never see a wiped table and
+    /// mid-flight theme/video deletion cannot roll back the entire batch.
+    public func replaceSmartThemeAssignments(
+        forThemeIds themeIds: [String],
+        replacingOnlySource: SmartThemeAssignmentSource?,
+        preservingGeminiBacked: Bool,
+        with assignments: [SmartThemeAssignment],
+        pruneOlderThan cutoffUnix: Int?
+    ) async throws {
+        try connection.inTransaction {
+            if !themeIds.isEmpty {
+                if let source = replacingOnlySource {
+                    let delStmt = try connection.prepare(
+                        "DELETE FROM smart_theme_assignments WHERE theme_id = ? AND routing_source = ?;"
+                    )
+                    for themeId in themeIds {
+                        try delStmt.bindText(themeId, at: 1)
+                        try delStmt.bindText(source.rawValue, at: 2)
+                        try delStmt.stepDone()
+                        try delStmt.reset()
+                    }
+                } else {
+                    let delStmt = try connection.prepare("DELETE FROM smart_theme_assignments WHERE theme_id = ?;")
+                    for themeId in themeIds {
+                        try delStmt.bindText(themeId, at: 1)
+                        try delStmt.stepDone()
+                        try delStmt.reset()
+                    }
+                }
+            }
+
+            if !assignments.isEmpty {
+                let conflictClause: String
+                if preservingGeminiBacked {
+                    conflictClause = """
+                        ON CONFLICT(video_id, theme_id) DO UPDATE SET
+                            confidence = excluded.confidence,
+                            reason = excluded.reason,
+                            assigned_at = excluded.assigned_at,
+                            routing_source = excluded.routing_source,
+                            model_name = excluded.model_name,
+                            model_confidence = excluded.model_confidence
+                        WHERE smart_theme_assignments.routing_source = 'local_heuristic';
+                        """
+                } else {
+                    conflictClause = """
+                        ON CONFLICT(video_id, theme_id) DO UPDATE SET
+                            confidence = excluded.confidence,
+                            reason = excluded.reason,
+                            assigned_at = excluded.assigned_at,
+                            routing_source = excluded.routing_source,
+                            model_name = excluded.model_name,
+                            model_confidence = excluded.model_confidence;
+                        """
+                }
+                let insertStmt = try connection.prepare("""
+                    INSERT INTO smart_theme_assignments (
+                        video_id, theme_id, confidence, reason, assigned_at,
+                        routing_source, model_name, model_confidence
+                    )
+                    SELECT ?, ?, ?, ?, ?, ?, ?, ?
+                    WHERE EXISTS (SELECT 1 FROM videos WHERE video_id = ?)
+                      AND EXISTS (SELECT 1 FROM themes WHERE theme_id = ?)
+                    \(conflictClause)
+                    """)
+                for item in assignments {
+                    try insertStmt.bindText(item.videoId, at: 1)
+                    try insertStmt.bindText(item.themeId, at: 2)
+                    try insertStmt.bindDouble(item.confidence, at: 3)
+                    try insertStmt.bindText(item.reason, at: 4)
+                    try insertStmt.bindInt(item.assignedAt, at: 5)
+                    try insertStmt.bindText(item.source.rawValue, at: 6)
+                    try insertStmt.bindText(item.modelName, at: 7)
+                    try insertStmt.bindDouble(item.modelConfidence, at: 8)
+                    try insertStmt.bindText(item.videoId, at: 9)
+                    try insertStmt.bindText(item.themeId, at: 10)
+                    try insertStmt.stepDone()
+                    try insertStmt.reset()
+                }
+            }
+
+            if let cutoffUnix {
+                let pruneStmt = try connection.prepare("DELETE FROM smart_theme_assignments WHERE assigned_at < ?;")
+                try pruneStmt.bindInt(cutoffUnix, at: 1)
+                try pruneStmt.stepDone()
             }
         }
     }
@@ -2396,7 +2612,7 @@ extension SQLiteDatabaseStore {
 extension SQLiteDatabaseStore {
     private static let geminiCacheSelectColumns = """
         video_id, theme_id, theme_profile_hash, video_content_hash, model,
-        used_thumbnail, decision, probability, confidence, quality_score, reason, evaluated_at
+        used_thumbnail, decision, probability, confidence, quality_score, authenticity_prob, reason, evaluated_at
         """
 
     public func fetchGeminiRoutingCache(
@@ -2486,17 +2702,31 @@ extension SQLiteDatabaseStore {
     public func upsertGeminiRoutingCache(_ entries: [GeminiRoutingCacheEntry]) async throws {
         guard !entries.isEmpty else { return }
         try connection.inTransaction {
+            // FK-guarded insert so deleting a theme or video mid-flight never rolls back an entire paid batch.
+            // Preserve existing quality_score / authenticity_prob only when video_content_hash is unchanged.
             let stmt = try connection.prepare("""
                 INSERT INTO gemini_routing_cache (
                     video_id, theme_id, theme_profile_hash, video_content_hash, model,
-                    used_thumbnail, decision, probability, confidence, quality_score, reason, evaluated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    used_thumbnail, decision, probability, confidence, quality_score, authenticity_prob, reason, evaluated_at
+                )
+                SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                WHERE EXISTS (SELECT 1 FROM videos WHERE video_id = ?)
+                  AND EXISTS (SELECT 1 FROM themes WHERE theme_id = ?)
                 ON CONFLICT(video_id, theme_id, theme_profile_hash, model, used_thumbnail) DO UPDATE SET
                     video_content_hash = excluded.video_content_hash,
                     decision = excluded.decision,
                     probability = excluded.probability,
                     confidence = excluded.confidence,
-                    quality_score = excluded.quality_score,
+                    quality_score = CASE
+                        WHEN excluded.video_content_hash = gemini_routing_cache.video_content_hash
+                        THEN COALESCE(excluded.quality_score, gemini_routing_cache.quality_score)
+                        ELSE excluded.quality_score
+                    END,
+                    authenticity_prob = CASE
+                        WHEN excluded.video_content_hash = gemini_routing_cache.video_content_hash
+                        THEN COALESCE(excluded.authenticity_prob, gemini_routing_cache.authenticity_prob)
+                        ELSE excluded.authenticity_prob
+                    END,
                     reason = excluded.reason,
                     evaluated_at = excluded.evaluated_at;
                 """)
@@ -2511,8 +2741,11 @@ extension SQLiteDatabaseStore {
                 try stmt.bindDouble(entry.probability, at: 8)
                 try stmt.bindDouble(entry.confidence, at: 9)
                 try stmt.bindDouble(entry.qualityScore, at: 10)
-                try stmt.bindText(entry.reason, at: 11)
-                try stmt.bindInt(entry.evaluatedAt, at: 12)
+                try stmt.bindDouble(entry.authenticityProbability, at: 11)
+                try stmt.bindText(entry.reason, at: 12)
+                try stmt.bindInt(entry.evaluatedAt, at: 13)
+                try stmt.bindText(entry.videoId, at: 14)
+                try stmt.bindText(entry.themeId, at: 15)
                 try stmt.stepDone()
                 try stmt.reset()
             }
@@ -2541,14 +2774,20 @@ extension SQLiteDatabaseStore {
     @discardableResult
     public func deleteAllGeminiRoutingCache() async throws -> Int {
         try connection.inTransaction {
-            let before = try connection.queryScalarInt("SELECT COUNT(*) FROM gemini_routing_cache;") ?? 0
+            let beforeRouting = try connection.queryScalarInt("SELECT COUNT(*) FROM gemini_routing_cache;") ?? 0
+            let beforePairs = try connection.queryScalarInt("SELECT COUNT(*) FROM gemini_story_pairs;") ?? 0
             try connection.execute("DELETE FROM gemini_routing_cache;")
-            return before
+            try connection.execute("DELETE FROM gemini_story_pairs;")
+            return beforeRouting + beforePairs
         }
     }
 
     public func countGeminiRoutingCacheEntries() async throws -> Int {
-        try connection.queryScalarInt("SELECT COUNT(*) FROM gemini_routing_cache;") ?? 0
+        try connection.inReadTransaction {
+            let routing = try connection.queryScalarInt("SELECT COUNT(*) FROM gemini_routing_cache;") ?? 0
+            let pairs = try connection.queryScalarInt("SELECT COUNT(*) FROM gemini_story_pairs;") ?? 0
+            return routing + pairs
+        }
     }
 
     @discardableResult
@@ -2592,7 +2831,7 @@ extension SQLiteDatabaseStore {
     public func fetchGeminiDailyUsage(dateKey: String) async throws -> GeminiDailyUsage {
         let stmt = try connection.prepare("""
             SELECT date_key, request_count, candidates_evaluated, input_tokens,
-                   cached_tokens, cache_hits, errors_count, updated_at
+                   cached_tokens, cache_hits, errors_count, estimated_cost_usd, updated_at
             FROM gemini_usage_ledger
             WHERE date_key = ?;
             """)
@@ -2612,6 +2851,7 @@ extension SQLiteDatabaseStore {
         cachedTokensDelta: Int,
         cacheHitsDelta: Int,
         errorsDelta: Int,
+        estimatedCostUSDDelta: Double,
         updatedAt: Int
     ) async throws -> GeminiDailyUsage {
         guard requestDelta >= 0,
@@ -2619,15 +2859,17 @@ extension SQLiteDatabaseStore {
               inputTokensDelta >= 0,
               cachedTokensDelta >= 0,
               cacheHitsDelta >= 0,
-              errorsDelta >= 0 else {
+              errorsDelta >= 0,
+              estimatedCostUSDDelta.isFinite,
+              estimatedCostUSDDelta >= 0 else {
             throw DomainError.invalidInput("Gemini usage deltas must be non-negative.")
         }
         return try connection.inTransaction {
             let upsert = try connection.prepare("""
                 INSERT INTO gemini_usage_ledger (
                     date_key, request_count, candidates_evaluated, input_tokens,
-                    cached_tokens, cache_hits, errors_count, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    cached_tokens, cache_hits, errors_count, estimated_cost_usd, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(date_key) DO UPDATE SET
                     request_count = request_count + excluded.request_count,
                     candidates_evaluated = candidates_evaluated + excluded.candidates_evaluated,
@@ -2635,6 +2877,7 @@ extension SQLiteDatabaseStore {
                     cached_tokens = cached_tokens + excluded.cached_tokens,
                     cache_hits = cache_hits + excluded.cache_hits,
                     errors_count = errors_count + excluded.errors_count,
+                    estimated_cost_usd = estimated_cost_usd + excluded.estimated_cost_usd,
                     updated_at = MAX(updated_at, excluded.updated_at);
                 """)
             try upsert.bindText(dateKey, at: 1)
@@ -2644,12 +2887,13 @@ extension SQLiteDatabaseStore {
             try upsert.bindInt(cachedTokensDelta, at: 5)
             try upsert.bindInt(cacheHitsDelta, at: 6)
             try upsert.bindInt(errorsDelta, at: 7)
-            try upsert.bindInt(updatedAt, at: 8)
+            try upsert.bindDouble(estimatedCostUSDDelta, at: 8)
+            try upsert.bindInt(updatedAt, at: 9)
             try upsert.stepDone()
 
             let select = try connection.prepare("""
                 SELECT date_key, request_count, candidates_evaluated, input_tokens,
-                       cached_tokens, cache_hits, errors_count, updated_at
+                       cached_tokens, cache_hits, errors_count, estimated_cost_usd, updated_at
                 FROM gemini_usage_ledger
                 WHERE date_key = ?;
                 """)
@@ -2665,7 +2909,7 @@ extension SQLiteDatabaseStore {
         guard limitDays > 0 else { return [] }
         let stmt = try connection.prepare("""
             SELECT date_key, request_count, candidates_evaluated, input_tokens,
-                   cached_tokens, cache_hits, errors_count, updated_at
+                   cached_tokens, cache_hits, errors_count, estimated_cost_usd, updated_at
             FROM gemini_usage_ledger
             ORDER BY date_key DESC
             LIMIT ?;
@@ -2684,6 +2928,187 @@ extension SQLiteDatabaseStore {
         try stmt.stepDone()
     }
 
+    public func fetchGeminiStoryPairs(
+        forVideoIds videoIds: [String],
+        model: String
+    ) async throws -> [GeminiStoryPairEntry] {
+        let uniqueIds = Array(Set(videoIds))
+        guard !uniqueIds.isEmpty else { return [] }
+
+        return try connection.inReadTransaction {
+            var byKey: [String: GeminiStoryPairEntry] = [:]
+            for start in stride(from: 0, to: uniqueIds.count, by: 400) {
+                let chunk = Array(uniqueIds[start..<min(start + 400, uniqueIds.count)])
+                let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+                let sql = """
+                    SELECT video_id_a, video_id_b, model, is_same_story, probability, confidence, evaluated_at
+                    FROM gemini_story_pairs
+                    WHERE model = ?
+                      AND (video_id_a IN (\(placeholders)) OR video_id_b IN (\(placeholders)));
+                    """
+                let stmt = try connection.prepare(sql)
+                try stmt.bindText(model, at: 1)
+                for (idx, vid) in chunk.enumerated() {
+                    try stmt.bindText(vid, at: Int32(2 + idx))
+                    try stmt.bindText(vid, at: Int32(2 + chunk.count + idx))
+                }
+                while try stmt.step() {
+                    let entry = GeminiStoryPairEntry(
+                        videoIdA: stmt.columnString(0),
+                        videoIdB: stmt.columnString(1),
+                        model: stmt.columnString(2),
+                        isSameStory: stmt.columnBool(3),
+                        probability: stmt.columnDouble(4),
+                        confidence: stmt.columnDouble(5),
+                        evaluatedAt: stmt.columnInt(6)
+                    )
+                    byKey[entry.canonicalPairKey] = entry
+                }
+            }
+            return Array(byKey.values)
+        }
+    }
+
+    public func fetchRecentGeminiStoryPairs(
+        model: String,
+        since cutoffUnix: Int
+    ) async throws -> [GeminiStoryPairEntry] {
+        let stmt = try connection.prepare("""
+            SELECT video_id_a, video_id_b, model, is_same_story, probability, confidence, evaluated_at
+            FROM gemini_story_pairs
+            WHERE model = ? AND evaluated_at >= ?;
+            """)
+        try stmt.bindText(model, at: 1)
+        try stmt.bindInt(cutoffUnix, at: 2)
+        var results: [GeminiStoryPairEntry] = []
+        while try stmt.step() {
+            results.append(
+                GeminiStoryPairEntry(
+                    videoIdA: stmt.columnString(0),
+                    videoIdB: stmt.columnString(1),
+                    model: stmt.columnString(2),
+                    isSameStory: stmt.columnBool(3),
+                    probability: stmt.columnDouble(4),
+                    confidence: stmt.columnDouble(5),
+                    evaluatedAt: stmt.columnInt(6)
+                )
+            )
+        }
+        return results
+    }
+
+    public func upsertGeminiStoryPairs(_ entries: [GeminiStoryPairEntry]) async throws {
+        guard !entries.isEmpty else { return }
+        try connection.inTransaction {
+            let stmt = try connection.prepare("""
+                INSERT INTO gemini_story_pairs (
+                    video_id_a, video_id_b, model, is_same_story, probability, confidence, evaluated_at
+                )
+                SELECT ?, ?, ?, ?, ?, ?, ?
+                WHERE EXISTS (SELECT 1 FROM videos WHERE video_id = ?)
+                  AND EXISTS (SELECT 1 FROM videos WHERE video_id = ?)
+                ON CONFLICT(video_id_a, video_id_b, model) DO UPDATE SET
+                    is_same_story = excluded.is_same_story,
+                    probability = excluded.probability,
+                    confidence = excluded.confidence,
+                    evaluated_at = excluded.evaluated_at;
+                """)
+            for entry in entries {
+                let (idA, idB) = entry.videoIdA <= entry.videoIdB
+                    ? (entry.videoIdA, entry.videoIdB)
+                    : (entry.videoIdB, entry.videoIdA)
+                guard idA != idB else { continue }
+                try stmt.bindText(idA, at: 1)
+                try stmt.bindText(idB, at: 2)
+                try stmt.bindText(entry.model, at: 3)
+                try stmt.bindBool(entry.isSameStory, at: 4)
+                try stmt.bindDouble(entry.probability, at: 5)
+                try stmt.bindDouble(entry.confidence, at: 6)
+                try stmt.bindInt(entry.evaluatedAt, at: 7)
+                try stmt.bindText(idA, at: 8)
+                try stmt.bindText(idB, at: 9)
+                try stmt.stepDone()
+                try stmt.reset()
+            }
+        }
+    }
+
+    public func pruneGeminiStoryPairs(olderThan cutoffUnix: Int) async throws {
+        let stmt = try connection.prepare("DELETE FROM gemini_story_pairs WHERE evaluated_at < ?;")
+        try stmt.bindInt(cutoffUnix, at: 1)
+        try stmt.stepDone()
+    }
+
+    public func fetchGeminiSyntheticFlaggedVideoIds(
+        belowAuthenticityProb threshold: Double,
+        model: String
+    ) async throws -> Set<String> {
+        try await fetchGeminiSyntheticFlaggedVideoIds(
+            belowAuthenticityProb: threshold,
+            model: model,
+            since: nil
+        )
+    }
+
+    /// Returns only videos whose **most recent** within-TTL authenticity evaluation scored below `threshold`,
+    /// so newer (e.g. thumbnail-assisted) high-authenticity evaluations cleanly supersede older flags.
+    public func fetchGeminiSyntheticFlaggedVideoIds(
+        belowAuthenticityProb threshold: Double,
+        model: String,
+        since cutoffUnix: Int?
+    ) async throws -> Set<String> {
+        let sql: String
+        if cutoffUnix != nil {
+            sql = """
+                WITH latest_auth AS (
+                    SELECT video_id,
+                           authenticity_prob,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY video_id
+                               ORDER BY evaluated_at DESC, used_thumbnail DESC
+                           ) AS rn
+                    FROM gemini_routing_cache
+                    WHERE model = ?
+                      AND authenticity_prob IS NOT NULL
+                      AND evaluated_at >= ?
+                )
+                SELECT video_id
+                FROM latest_auth
+                WHERE rn = 1 AND authenticity_prob < ?;
+                """
+        } else {
+            sql = """
+                WITH latest_auth AS (
+                    SELECT video_id,
+                           authenticity_prob,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY video_id
+                               ORDER BY evaluated_at DESC, used_thumbnail DESC
+                           ) AS rn
+                    FROM gemini_routing_cache
+                    WHERE model = ?
+                      AND authenticity_prob IS NOT NULL
+                )
+                SELECT video_id
+                FROM latest_auth
+                WHERE rn = 1 AND authenticity_prob < ?;
+                """
+        }
+        let stmt = try connection.prepare(sql)
+        try stmt.bindText(model, at: 1)
+        if let cutoffUnix {
+            try stmt.bindInt(cutoffUnix, at: 2)
+            try stmt.bindDouble(threshold, at: 3)
+        } else {
+            try stmt.bindDouble(threshold, at: 2)
+        }
+        var flagged: Set<String> = []
+        while try stmt.step() {
+            flagged.insert(stmt.columnString(0))
+        }
+        return flagged
+    }
+
     private func readGeminiRoutingCacheEntry(from stmt: SQLiteStatement) -> GeminiRoutingCacheEntry {
         GeminiRoutingCacheEntry(
             videoId: stmt.columnString(0),
@@ -2696,8 +3121,9 @@ extension SQLiteDatabaseStore {
             probability: stmt.columnDouble(7),
             confidence: stmt.columnDouble(8),
             qualityScore: stmt.columnOptionalDouble(9),
-            reason: stmt.columnOptionalString(10),
-            evaluatedAt: stmt.columnInt(11)
+            authenticityProbability: stmt.columnOptionalDouble(10),
+            reason: stmt.columnOptionalString(11),
+            evaluatedAt: stmt.columnInt(12)
         )
     }
 
@@ -2710,7 +3136,8 @@ extension SQLiteDatabaseStore {
             cachedTokens: stmt.columnInt(4),
             cacheHits: stmt.columnInt(5),
             errorsCount: stmt.columnInt(6),
-            updatedAt: stmt.columnInt(7)
+            estimatedCostUSD: stmt.columnDouble(7),
+            updatedAt: stmt.columnInt(8)
         )
     }
 }

@@ -63,6 +63,10 @@ internal final class SQLiteConnection: @unchecked Sendable {
         sqlite3_last_insert_rowid(pointer)
     }
 
+    internal var changes: Int {
+        Int(sqlite3_changes(pointer))
+    }
+
     internal func execute(_ sql: String) throws {
         clearPreservedError()
         var errorPointer: UnsafeMutablePointer<CChar>?

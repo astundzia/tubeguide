@@ -1,4 +1,5 @@
 import Foundation
+import os
 import TubeGuideDomain
 #if canImport(NaturalLanguage)
 import NaturalLanguage
@@ -14,6 +15,8 @@ public struct SmartThemeRoutingContext: Sendable {
     public var videos: [Video]
     public var feedSignalsByVideoId: [String: [FeedSignal]]
     public var watchHistoryByVideoId: [String: WatchHistoryEntry]
+    public var preferredVideoLanguage: VideoLanguagePreference
+    public var filterSyntheticAndFakeStories: Bool
     public var now: Int
 
     public init(
@@ -25,6 +28,8 @@ public struct SmartThemeRoutingContext: Sendable {
         videos: [Video],
         feedSignalsByVideoId: [String: [FeedSignal]] = [:],
         watchHistoryByVideoId: [String: WatchHistoryEntry] = [:],
+        preferredVideoLanguage: VideoLanguagePreference = .any,
+        filterSyntheticAndFakeStories: Bool = true,
         now: Int
     ) {
         self.themes = themes
@@ -35,6 +40,8 @@ public struct SmartThemeRoutingContext: Sendable {
         self.videos = videos
         self.feedSignalsByVideoId = feedSignalsByVideoId
         self.watchHistoryByVideoId = watchHistoryByVideoId
+        self.preferredVideoLanguage = preferredVideoLanguage
+        self.filterSyntheticAndFakeStories = filterSyntheticAndFakeStories
         self.now = now
     }
 }
@@ -148,25 +155,34 @@ public struct SmartThemeRouter: Sendable {
 
         let videosById = Dictionary(uniqueKeysWithValues: context.videos.map { ($0.videoId, $0) })
 
-        // Build direct theme ownership for every video (used for Up Next source-video affinity
-        // and to learn each theme's representative vocabulary & YouTube category distribution).
+        // Build direct theme ownership in O(V + T) via channel->themes map instead of O(V * T).
         var directThemesByVideoId: [String: Set<String>] = [:]
         var assignedCustomChannels: Set<String> = []
+        var themesByAssignedChannelId: [String: [String]] = [:]
+        let eligibleThemeIdSet = Set(eligibleThemes.map(\.themeId))
         for theme in eligibleThemes {
             let channels = context.channelIdsByTheme[theme.themeId] ?? []
+            let excluded = context.excludedChannelIdsByTheme[theme.themeId] ?? []
             assignedCustomChannels.formUnion(channels)
+            for channelId in channels where !excluded.contains(channelId) {
+                themesByAssignedChannelId[channelId, default: []].append(theme.themeId)
+            }
         }
 
         var directVideosByThemeId: [String: [Video]] = [:]
         for video in context.videos {
             var owners: Set<String> = []
-            for theme in eligibleThemes {
-                let channels = context.channelIdsByTheme[theme.themeId] ?? []
-                let excluded = context.excludedChannelIdsByTheme[theme.themeId] ?? []
-                if excluded.contains(video.channelId) { continue }
-                if channels.contains(video.channelId) || video.discoveryThemeId == theme.themeId {
-                    owners.insert(theme.themeId)
-                    directVideosByThemeId[theme.themeId, default: []].append(video)
+            if let mappedThemes = themesByAssignedChannelId[video.channelId] {
+                for tid in mappedThemes {
+                    owners.insert(tid)
+                    directVideosByThemeId[tid, default: []].append(video)
+                }
+            }
+            if let discThemeId = video.discoveryThemeId,
+               eligibleThemeIdSet.contains(discThemeId),
+               context.excludedChannelIdsByTheme[discThemeId]?.contains(video.channelId) != true {
+                if owners.insert(discThemeId).inserted {
+                    directVideosByThemeId[discThemeId, default: []].append(video)
                 }
             }
             if !owners.isEmpty {
@@ -184,6 +200,15 @@ public struct SmartThemeRouter: Sendable {
             let rules = context.keywordRulesByTheme[theme.themeId] ?? []
             let includePatterns = rules.filter { $0.ruleType == .include }.map(\.pattern)
             let excludePatterns = rules.filter { $0.ruleType == .exclude }.map(\.pattern)
+            let compiledIncludeRules: [(pattern: String, rule: CompiledKeywordRule)] = includePatterns.compactMap { pattern in
+                guard let compiled = CompiledKeywordRule(pattern: pattern) else { return nil }
+                return (pattern, compiled)
+            }
+            let compiledExcludeRules: [CompiledKeywordRule] = excludePatterns.compactMap { CompiledKeywordRule(pattern: $0) }
+            let exactTopicTagsLower = Set(theme.topicTags.map {
+                let raw = $0.hasPrefix("#") ? String($0.dropFirst()) : $0
+                return raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            }.filter { !$0.isEmpty })
             let assignedChannelIds = context.channelIdsByTheme[theme.themeId] ?? []
             let excludedChannelIds = context.excludedChannelIdsByTheme[theme.themeId] ?? []
 
@@ -280,8 +305,9 @@ public struct SmartThemeRouter: Sendable {
                     theme: theme,
                     assignedChannelIds: assignedChannelIds,
                     excludedChannelIds: excludedChannelIds,
-                    includePatterns: includePatterns,
-                    excludePatterns: excludePatterns,
+                    compiledIncludeRules: compiledIncludeRules,
+                    compiledExcludeRules: compiledExcludeRules,
+                    exactTopicTagsLower: exactTopicTagsLower,
                     nameAndQueryTokens: nameAndQueryTokens,
                     termWeights: termWeights,
                     dominantCategories: dominantCategories,
@@ -339,11 +365,21 @@ public struct SmartThemeRouter: Sendable {
         orderedVideoIds.reserveCapacity(min(context.videos.count, 2048))
 
         for video in context.videos {
+            if Task.isCancelled { break }
             guard !video.isUnavailable, !video.isLiveOrUpcoming, !video.isDismissed else {
                 continue
             }
             guard video.rawDurationSec > 0 else { continue }
             guard let channel = context.channelsById[video.channelId], !channel.isBlocked else {
+                continue
+            }
+            if context.preferredVideoLanguage != .any,
+               !VideoLanguageFilter.matches(video: video, preferredLanguage: context.preferredVideoLanguage) {
+                continue
+            }
+            if context.filterSyntheticAndFakeStories,
+               !channel.isSubscribed,
+               SyntheticStoryFilter.isLikelySyntheticOrFakeStory(video: video, channelTitle: channel.title) {
                 continue
             }
 
@@ -373,9 +409,7 @@ public struct SmartThemeRouter: Sendable {
                 if !theme.allowShorts && video.isShort {
                     continue
                 }
-                if profile.raw.excludePatterns.contains(where: { pattern in
-                    CandidateFilter.matchesKeywordPattern(pattern, in: video.title, tags: video.tags)
-                }) {
+                if profile.raw.compiledExcludeRules.contains(where: { $0.matches(video: video) }) {
                     continue
                 }
                 nonVetoedProfiles.append(profile)
@@ -392,12 +426,20 @@ public struct SmartThemeRouter: Sendable {
             let videoEmbedText = Self.buildVideoEmbedText(video: video, channelTitle: channel.title)
             let videoEmbedding = semanticHelper.embeddingVector(for: videoEmbedText)
 
-            let topicLabels: [String] = signals.compactMap { signal in
+            // Pre-tokenize topic labels once per video (instead of repeating per theme).
+            let parsedTopicLabels: [(rawLabel: String, cleanedLower: String, tokens: Set<String>, isChannelTag: Bool)] = signals.compactMap { signal in
                 guard let label = signal.topicLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
                       !label.isEmpty else {
                     return nil
                 }
-                return label
+                let cleaned = label.hasPrefix("#") ? String(label.dropFirst()) : label
+                let cleanedLower = cleaned.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                return (
+                    rawLabel: label,
+                    cleanedLower: cleanedLower,
+                    tokens: Set(Self.tokenize(cleaned)),
+                    isChannelTag: signal.source == .channelTag
+                )
             }
             let upNextSourceIds: [String] = signals.compactMap { signal in
                 guard signal.source == .relatedUpNext,
@@ -408,7 +450,13 @@ public struct SmartThemeRouter: Sendable {
                 return sourceId
             }
 
-            let descriptionText = video.description ?? ""
+            // Cap description scan for include keyword matching to keep O(V * T * R) bounded.
+            let descriptionPrefix: String
+            if let desc = video.description, !desc.isEmpty {
+                descriptionPrefix = desc.utf8.count > 1_500 ? String(desc.prefix(1_500)) : desc
+            } else {
+                descriptionPrefix = ""
+            }
             var allScored: [LocalCandidateMatch] = []
             allScored.reserveCapacity(4)
 
@@ -418,39 +466,47 @@ public struct SmartThemeRouter: Sendable {
                 var hasExplicitInclude = false
                 var reasons: [(priority: Int, text: String)] = []
 
-                // Signal 1: Explicit include keyword rule match.
-                let matchedIncludePattern = profile.raw.includePatterns.first { pattern in
-                    CandidateFilter.matchesKeywordPattern(pattern, in: video.title, tags: video.tags)
-                        || (!descriptionText.isEmpty && CandidateFilter.matchesKeywordPattern(pattern, in: descriptionText, tags: []))
-                }
+                // Signal 1: Explicit include keyword rule match (using precompiled rules!).
+                let matchedIncludePattern = profile.raw.compiledIncludeRules.first { entry in
+                    entry.rule.matches(video: video)
+                        || (!descriptionPrefix.isEmpty && entry.rule.matches(descriptionPrefix))
+                }?.pattern
                 if let pattern = matchedIncludePattern {
                     hasExplicitInclude = true
                     score += 0.55
                     reasons.append((1, "Matched rule \"\(pattern)\""))
                 }
 
-                // Signal 2: Home Feed Topic Chip or Channel Tag label alignment.
+                // Signal 2: Home Feed Topic Chip or Channel Tag label alignment (including exact tag match for short/symbol tags like "C++" or "AI").
                 var bestChipScore = 0.0
                 var matchedChipLabel: String?
-                for label in topicLabels {
-                    let cleanedLabel = label.hasPrefix("#") ? String(label.dropFirst()) : label
-                    let chipTokens = Set(Self.tokenize(cleanedLabel))
-                    guard !chipTokens.isEmpty else { continue }
-                    let overlap = chipTokens.intersection(profile.raw.nameAndQueryTokens)
+                var isExactChannelTagHit = false
+                for parsed in parsedTopicLabels {
+                    if parsed.isChannelTag && profile.raw.exactTopicTagsLower.contains(parsed.cleanedLower) {
+                        bestChipScore = 1.0
+                        matchedChipLabel = parsed.rawLabel
+                        isExactChannelTagHit = true
+                        break
+                    }
+                    guard !parsed.tokens.isEmpty else { continue }
+                    let overlap = parsed.tokens.intersection(profile.raw.nameAndQueryTokens)
                     var chipSim = overlap.isEmpty
                         ? 0.0
-                        : Double(overlap.count) / Double(min(chipTokens.count, max(1, profile.raw.nameAndQueryTokens.count)))
+                        : Double(overlap.count) / Double(min(parsed.tokens.count, max(1, profile.raw.nameAndQueryTokens.count)))
                     if chipSim < 0.5,
-                       let cVec = chipVector(for: cleanedLabel),
+                       let cVec = chipVector(for: parsed.cleanedLower),
                        let tVec = profile.raw.referenceEmbedding {
                         chipSim = max(chipSim, NormalizedEmbeddingVector.cosineSimilarity(cVec, tVec))
                     }
                     if chipSim > bestChipScore {
                         bestChipScore = chipSim
-                        matchedChipLabel = label
+                        matchedChipLabel = parsed.rawLabel
                     }
                 }
-                if bestChipScore >= 0.45, let chipLabel = matchedChipLabel {
+                if isExactChannelTagHit, let chipLabel = matchedChipLabel {
+                    score += 0.68
+                    reasons.append((2, "Channel tag: \(chipLabel)"))
+                } else if bestChipScore >= 0.45, let chipLabel = matchedChipLabel {
                     score += 0.52 * min(1.0, bestChipScore)
                     reasons.append((2, "Topic chip: \(chipLabel)"))
                 }
@@ -604,20 +660,29 @@ public struct SmartThemeRouter: Sendable {
 
             if settings.doNotReplayWatched,
                let history = watchHistoryByVideoId[video.videoId],
-               !history.allowReplay,
-               history.percentWatched >= settings.watchedThresholdPct {
+               history.isConsideredWatched(settings: settings) {
+                continue
+            }
+
+            // Check recency window and uncategorized cap BEFORE running NLLanguageRecognizer so
+            // 15,000+ discarded older videos never thrash the language recognizer cache.
+            if !isFeed {
+                if let cutoff = recencyCutoff, video.publishedAt > 0, video.publishedAt < cutoff {
+                    continue
+                }
+                if uncategorizedCount >= maxUncategorizedCount {
+                    continue
+                }
+            }
+
+            if settings.preferredVideoLanguage != .any,
+               !VideoLanguageFilter.matches(video: video, preferredLanguage: settings.preferredVideoLanguage) {
                 continue
             }
 
             if isFeed {
                 selected.append(video)
-                continue
-            }
-
-            if let cutoff = recencyCutoff, video.publishedAt > 0, video.publishedAt < cutoff {
-                continue
-            }
-            if uncategorizedCount < maxUncategorizedCount {
+            } else {
                 uncategorizedCount += 1
                 selected.append(video)
             }
@@ -677,6 +742,8 @@ public struct SmartThemeRouter: Sendable {
             videos: activeVideos,
             feedSignalsByVideoId: feedByVideo,
             watchHistoryByVideoId: watchByVideo,
+            preferredVideoLanguage: settings.preferredVideoLanguage,
+            filterSyntheticAndFakeStories: settings.filterSyntheticAndFakeStories,
             now: now
         )
 
@@ -684,33 +751,16 @@ public struct SmartThemeRouter: Sendable {
         let assignments = await Task.detached(priority: .userInitiated) {
             routerCopy.route(context)
         }.value
+        try Task.checkCancellation()
 
-        // Preserve any unexpired Gemini-backed assignments unless Gemini is disabled; refresh local rows cleanly.
-        for theme in topicThemes {
-            if settings.geminiDecisionsEnabled {
-                try await store.deleteSmartThemeAssignments(forTheme: theme.themeId, source: .localHeuristic)
-            } else {
-                try await store.deleteSmartThemeAssignments(forTheme: theme.themeId)
-            }
-        }
-        if !assignments.isEmpty {
-            // Avoid overwriting existing Gemini assignments with lower-priority local matches when Gemini is active.
-            let toPersist: [SmartThemeAssignment]
-            if settings.geminiDecisionsEnabled {
-                let existingGeminiKeys = Set(
-                    ((try? await store.fetchAllSmartThemeAssignments()) ?? [])
-                        .filter { $0.source.isGeminiBacked }
-                        .map { "\($0.videoId):\($0.themeId)" }
-                )
-                toPersist = assignments.filter { !existingGeminiKeys.contains("\($0.videoId):\($0.themeId)") }
-            } else {
-                toPersist = assignments
-            }
-            if !toPersist.isEmpty {
-                try await store.upsertSmartThemeAssignments(toPersist)
-            }
-        }
-        try await store.pruneSmartThemeAssignments(olderThan: signalCutoff)
+        // Atomically replace local assignments inside 1 SQLite transaction (preserving unexpired Gemini rows when enabled).
+        try await store.replaceSmartThemeAssignments(
+            forThemeIds: topicThemes.map(\.themeId),
+            replacingOnlySource: settings.geminiDecisionsEnabled ? .localHeuristic : nil,
+            preservingGeminiBacked: settings.geminiDecisionsEnabled,
+            with: assignments,
+            pruneOlderThan: signalCutoff
+        )
         return assignments.count
     }
 
@@ -720,8 +770,9 @@ public struct SmartThemeRouter: Sendable {
         let theme: Theme
         let assignedChannelIds: Set<String>
         let excludedChannelIds: Set<String>
-        let includePatterns: [String]
-        let excludePatterns: [String]
+        let compiledIncludeRules: [(pattern: String, rule: CompiledKeywordRule)]
+        let compiledExcludeRules: [CompiledKeywordRule]
+        let exactTopicTagsLower: Set<String>
         let nameAndQueryTokens: Set<String>
         let termWeights: [String: Double]
         let dominantCategories: Set<String>
@@ -753,10 +804,15 @@ public struct SmartThemeRouter: Sendable {
         "you", "your", "youtube"
     ]
 
+    private static let posixLocale = Locale(identifier: "en_US_POSIX")
+
     public static func tokenize(_ text: String) -> [String] {
-        let folded = text
-            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "en_US_POSIX"))
-            .lowercased()
+        guard !text.isEmpty else { return [] }
+        // Fast ASCII path avoids Foundation diacritic folding for pure-ASCII YouTube titles/tags.
+        let needsFolding = text.utf8.contains { $0 >= 0x80 }
+        let source = needsFolding
+            ? text.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: posixLocale)
+            : text
         var tokens: [String] = []
         var current = ""
         current.reserveCapacity(16)
@@ -771,9 +827,14 @@ public struct SmartThemeRouter: Sendable {
             current.removeAll(keepingCapacity: true)
         }
 
-        for scalar in folded.unicodeScalars {
-            if CharacterSet.alphanumerics.contains(scalar) {
+        for scalar in source.unicodeScalars {
+            let v = scalar.value
+            if (0x61...0x7A).contains(v) || (0x30...0x39).contains(v) {
                 current.unicodeScalars.append(scalar)
+            } else if (0x41...0x5A).contains(v) {
+                current.unicodeScalars.append(Unicode.Scalar(v + 32)!)
+            } else if v >= 0x80 && (scalar.properties.isAlphabetic || scalar.properties.numericType != nil) {
+                current.append(String(scalar).lowercased())
             } else if !current.isEmpty {
                 flush()
             }
@@ -911,19 +972,24 @@ private struct NormalizedEmbeddingVector: Sendable {
 }
 
 /// Optional on-device semantic helper powered by Apple's `NaturalLanguage` framework.
-/// Returns pre-normalized vectors computed once per theme and once per candidate video (`O(V + T)`).
+/// Caches the `NLEmbedding` model process-wide so repeated routing runs never reload the weights from disk,
+/// and computes pre-normalized vectors once per theme and once per candidate video (`O(V + T)`).
 private final class OnDeviceSemanticSimilarityHelper {
     #if canImport(NaturalLanguage)
-    private let sentenceEmbedding: NLEmbedding?
+    private struct EmbeddingState: @unchecked Sendable {
+        var loaded: Bool = false
+        var model: NLEmbedding? = nil
+    }
+
+    private static let sharedEmbeddingLock = OSAllocatedUnfairLock<EmbeddingState>(
+        initialState: EmbeddingState()
+    )
+    private let enabled: Bool
     #endif
 
     init(enabled: Bool) {
         #if canImport(NaturalLanguage)
-        if enabled {
-            self.sentenceEmbedding = NLEmbedding.sentenceEmbedding(for: .english)
-        } else {
-            self.sentenceEmbedding = nil
-        }
+        self.enabled = enabled
         #else
         _ = enabled
         #endif
@@ -931,12 +997,18 @@ private final class OnDeviceSemanticSimilarityHelper {
 
     func embeddingVector(for text: String) -> NormalizedEmbeddingVector? {
         #if canImport(NaturalLanguage)
-        guard let embedding = sentenceEmbedding else { return nil }
+        guard enabled else { return nil }
         let key = String(text.prefix(240))
-        guard !key.isEmpty, let vector = embedding.vector(for: key) else {
-            return nil
+        guard !key.isEmpty else { return nil }
+        let rawVector: [Double]? = Self.sharedEmbeddingLock.withLock { state in
+            if !state.loaded {
+                state.model = NLEmbedding.sentenceEmbedding(for: .english)
+                state.loaded = true
+            }
+            return state.model?.vector(for: key)
         }
-        return NormalizedEmbeddingVector(raw: vector)
+        guard let rawVector else { return nil }
+        return NormalizedEmbeddingVector(raw: rawVector)
         #else
         _ = text
         return nil

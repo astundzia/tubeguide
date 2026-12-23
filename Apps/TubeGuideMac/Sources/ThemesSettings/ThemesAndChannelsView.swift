@@ -120,8 +120,10 @@ final class ThemeEditorUIState: ObservableObject {
     @Published var newTopicTag: String = ""
     @Published var isFetchingChannelTags: Bool = false
     @Published var channelTagFeedback: String?
+    @Published var channelTagError: String?
     @Published var isReroutingChannelWithGemini: Bool = false
     @Published var geminiRerouteFeedback: String?
+    @Published var geminiRerouteError: String?
     @Published var newKeywordType: ThemeKeywordRule.RuleType = .include
     @Published var newKeywordPattern: String = ""
     @Published var subscribedChannelsOnly: Bool = true
@@ -150,7 +152,9 @@ final class ThemeEditorUIState: ObservableObject {
         draftTopicTags = theme.topicTags
         draftRoutingInstructions = theme.routingInstructions ?? ""
         channelTagFeedback = nil
+        channelTagError = nil
         geminiRerouteFeedback = nil
+        geminiRerouteError = nil
     }
 
     func buildTheme(updating base: Theme) -> Theme {
@@ -206,6 +210,7 @@ public struct ThemesAndChannelsView: View {
     public let onOpenGeminiSettings: (@MainActor () -> Void)?
     public let onFetchChannelTagsNow: (@MainActor (String) async throws -> String)?
     public let onRerouteThemeWithGemini: (@MainActor (String) async throws -> String)?
+    public let isWatchLaterHiddenInGuide: Bool?
     @StateObject private var uiState = ThemeEditorUIState()
 
     public init(
@@ -214,7 +219,8 @@ public struct ThemesAndChannelsView: View {
         isGeminiRoutingActive: Bool = false,
         onOpenGeminiSettings: (@MainActor () -> Void)? = nil,
         onFetchChannelTagsNow: (@MainActor (String) async throws -> String)? = nil,
-        onRerouteThemeWithGemini: (@MainActor (String) async throws -> String)? = nil
+        onRerouteThemeWithGemini: (@MainActor (String) async throws -> String)? = nil,
+        isWatchLaterHiddenInGuide: Bool? = nil
     ) {
         self.viewModel = viewModel
         self.onSuggestThemes = onSuggestThemes
@@ -222,6 +228,7 @@ public struct ThemesAndChannelsView: View {
         self.onOpenGeminiSettings = onOpenGeminiSettings
         self.onFetchChannelTagsNow = onFetchChannelTagsNow
         self.onRerouteThemeWithGemini = onRerouteThemeWithGemini
+        self.isWatchLaterHiddenInGuide = isWatchLaterHiddenInGuide
     }
 
     public var body: some View {
@@ -248,8 +255,13 @@ public struct ThemesAndChannelsView: View {
                 uiState.hydrate(from: newTheme)
             } else if let oldTheme, !uiState.hasUnsavedChanges(comparedTo: oldTheme) {
                 uiState.hydrate(from: newTheme)
-            } else if let oldTheme, oldTheme.discoveryQueries != newTheme.discoveryQueries {
-                uiState.draftDiscoveryQueries = newTheme.discoveryQueries
+            } else if let oldTheme {
+                if oldTheme.discoveryQueries != newTheme.discoveryQueries {
+                    uiState.draftDiscoveryQueries = newTheme.discoveryQueries
+                }
+                if oldTheme.topicTags != newTheme.topicTags {
+                    uiState.draftTopicTags = newTheme.topicTags
+                }
             }
         }
         .sheet(isPresented: $uiState.isPresentingNewThemeSheet) {
@@ -428,10 +440,29 @@ public struct ThemesAndChannelsView: View {
 
                 Spacer(minLength: 4)
 
+                let showWatchLaterHidden = theme.themeId == SpecialThemeIDs.watchLater
+                    && theme.isActive
+                    && (isWatchLaterHiddenInGuide ?? viewModel.isWatchLaterEmpty)
+                if showWatchLaterHidden {
+                    Text("Hidden while empty")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(BroadcastTheme.textMuted)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(BroadcastTheme.surfaceBackground, in: Capsule())
+                        .help("Watch Later is automatically hidden from the Live Guide while its queue is empty.")
+                }
+
                 Circle()
-                    .fill(theme.isActive ? Color(hex: "#2ECC71") : BroadcastTheme.textMuted.opacity(0.45))
+                    .fill(theme.isActive ? (showWatchLaterHidden ? BroadcastTheme.premiumGold : Color(hex: "#2ECC71")) : BroadcastTheme.textMuted.opacity(0.45))
                     .frame(width: 8, height: 8)
-                    .help(theme.isActive ? "Active in Live Guide" : "Inactive")
+                    .help(
+                        !theme.isActive
+                            ? "Inactive"
+                            : (showWatchLaterHidden ? "Active (hidden in Live Guide while empty)" : "Active in Live Guide")
+                    )
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
@@ -841,9 +872,9 @@ public struct ThemesAndChannelsView: View {
                             let starterTags = StarterThemesCatalog.defaultTopicTags(forThemeId: theme.themeId)
                             if !starterTags.isEmpty {
                                 Button("Add Starter Tags") {
-                                    uiState.draftTopicTags = Theme.normalizeTopicTags(starterTags)
-                                    let updated = uiState.buildTheme(updating: theme)
-                                    Task { await viewModel.saveTheme(updated) }
+                                    let normalized = Theme.normalizeTopicTags(starterTags)
+                                    uiState.draftTopicTags = normalized
+                                    Task { await viewModel.updateTopicTags(forTheme: theme.themeId, tags: normalized) }
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
@@ -888,7 +919,12 @@ public struct ThemesAndChannelsView: View {
 
                     if let onFetchTags = onFetchChannelTagsNow {
                         HStack(spacing: 8) {
-                            if let feedback = uiState.channelTagFeedback {
+                            if let tagErr = uiState.channelTagError {
+                                Text(tagErr)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(BroadcastTheme.liveRed)
+                                    .lineLimit(3)
+                            } else if let feedback = uiState.channelTagFeedback {
                                 Text(feedback)
                                     .font(.system(size: 11, weight: .medium))
                                     .foregroundStyle(Color(hex: "#2ECC71"))
@@ -904,14 +940,20 @@ public struct ThemesAndChannelsView: View {
                                 Task {
                                     uiState.isFetchingChannelTags = true
                                     uiState.channelTagFeedback = nil
+                                    uiState.channelTagError = nil
                                     defer { uiState.isFetchingChannelTags = false }
                                     do {
-                                        if uiState.hasUnsavedChanges(comparedTo: theme) {
-                                            await viewModel.saveTheme(uiState.buildTheme(updating: theme))
+                                        if Theme.normalizeTopicTags(uiState.draftTopicTags) != theme.topicTags {
+                                            await viewModel.updateTopicTags(forTheme: targetId, tags: uiState.draftTopicTags)
                                         }
-                                        uiState.channelTagFeedback = try await onFetchTags(targetId)
+                                        let result = try await onFetchTags(targetId)
+                                        if uiState.loadedThemeId == targetId {
+                                            uiState.channelTagFeedback = result
+                                        }
                                     } catch {
-                                        uiState.channelTagFeedback = error.localizedDescription
+                                        if uiState.loadedThemeId == targetId {
+                                            uiState.channelTagError = error.localizedDescription
+                                        }
                                     }
                                 }
                             } label: {
@@ -1015,11 +1057,16 @@ public struct ThemesAndChannelsView: View {
 
                         Spacer()
 
-                        if let feedback = uiState.geminiRerouteFeedback {
+                        if let rerouteErr = uiState.geminiRerouteError {
+                            Text(rerouteErr)
+                                .font(.system(size: 11))
+                                .foregroundStyle(BroadcastTheme.liveRed)
+                                .lineLimit(3)
+                        } else if let feedback = uiState.geminiRerouteFeedback {
                             Text(feedback)
                                 .font(.system(size: 11, weight: .medium))
                                 .foregroundStyle(Color(hex: "#38BDF8"))
-                                .lineLimit(1)
+                                .lineLimit(2)
                         }
 
                         if isGeminiRoutingActive, let onReroute = onRerouteThemeWithGemini {
@@ -1028,14 +1075,20 @@ public struct ThemesAndChannelsView: View {
                                 Task {
                                     uiState.isReroutingChannelWithGemini = true
                                     uiState.geminiRerouteFeedback = nil
+                                    uiState.geminiRerouteError = nil
                                     defer { uiState.isReroutingChannelWithGemini = false }
                                     do {
                                         if uiState.hasUnsavedChanges(comparedTo: theme) {
                                             await viewModel.saveTheme(uiState.buildTheme(updating: theme))
                                         }
-                                        uiState.geminiRerouteFeedback = try await onReroute(targetId)
+                                        let result = try await onReroute(targetId)
+                                        if uiState.loadedThemeId == targetId {
+                                            uiState.geminiRerouteFeedback = result
+                                        }
                                     } catch {
-                                        uiState.geminiRerouteFeedback = error.localizedDescription
+                                        if uiState.loadedThemeId == targetId {
+                                            uiState.geminiRerouteError = error.localizedDescription
+                                        }
                                     }
                                 }
                             } label: {
@@ -1063,17 +1116,17 @@ public struct ThemesAndChannelsView: View {
             .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         guard !rawParts.isEmpty else { return }
-        uiState.draftTopicTags = Theme.normalizeTopicTags(uiState.draftTopicTags + rawParts)
+        let updatedTags = Theme.normalizeTopicTags(uiState.draftTopicTags + rawParts)
+        uiState.draftTopicTags = updatedTags
         uiState.newTopicTag = ""
-        let updated = uiState.buildTheme(updating: theme)
-        Task { await viewModel.saveTheme(updated) }
+        Task { await viewModel.updateTopicTags(forTheme: theme.themeId, tags: updatedTags) }
     }
 
     private func removeDraftTopicTag(at index: Int, for theme: Theme) {
         guard uiState.draftTopicTags.indices.contains(index) else { return }
         uiState.draftTopicTags.remove(at: index)
-        let updated = uiState.buildTheme(updating: theme)
-        Task { await viewModel.saveTheme(updated) }
+        let updatedTags = uiState.draftTopicTags
+        Task { await viewModel.updateTopicTags(forTheme: theme.themeId, tags: updatedTags) }
     }
 
     private var keywordRulesCard: some View {

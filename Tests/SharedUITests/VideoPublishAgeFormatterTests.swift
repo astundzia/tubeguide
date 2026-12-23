@@ -1,6 +1,8 @@
 import Foundation
 import Testing
 import TubeGuideDomain
+import TubeGuidePersistence
+import TubeGuideScheduler
 import TubeGuideSharedUI
 import TubeGuideTestSupport
 
@@ -88,5 +90,35 @@ struct VideoPublishAgeFormatterTests {
         #expect(tagProv.badge == "Tag Feed")
         #expect(tagProv.style == .tagFeed)
         #expect(tagProv.detail?.contains("#linux") == true)
+    }
+
+    @Test("GuideViewModel hides Watch Later channel when empty and shows it automatically once populated")
+    @MainActor
+    func hidesEmptyWatchLaterChannelAndShowsWhenPopulated() async throws {
+        let store = try SQLiteDatabaseStore(inMemory: true)
+        let now = 1_760_000_000
+        let clock = FixedClock(nowUnix: now)
+
+        try await store.upsertChannel(TestFixtures.channel(id: "UC_1", title: "Tech Lab", isSubscribed: true))
+        try await store.upsertTheme(Theme(themeId: "t-tech", channelNumber: 2, name: "Tech", sortOrder: 2))
+        try await store.upsertTheme(Theme(themeId: SpecialThemeIDs.watchLater, channelNumber: 3, name: "Watch Later", sortOrder: 3))
+        try await store.assignChannel("UC_1", toTheme: "t-tech")
+        try await store.upsertVideo(TestFixtures.video(id: "v_tech", channelId: "UC_1", title: "Tech Deep Dive", publishedAt: now - 3600, rawDurationSec: 1200))
+
+        let scheduler = EPGScheduler(store: store, segmentProvider: MockSegmentProvider(), prefetchSponsorBlockOnSchedule: false)
+        let vm = GuideViewModel(store: store, scheduler: scheduler, clock: clock)
+
+        // 1. Watch Later has 0 videos -> hidden from guide themes!
+        await vm.loadGuide(ensureSchedule: true)
+        #expect(vm.themes.map(\.themeId) == ["t-tech"])
+        #expect(!vm.themes.contains { $0.themeId == SpecialThemeIDs.watchLater })
+
+        // 2. Add a Watch Later video -> Watch Later channel appears automatically!
+        try await store.upsertChannel(TestFixtures.channel(id: "UC_WL", title: "Documentary Studio", isSubscribed: false))
+        try await store.upsertVideo(TestFixtures.video(id: "v_wl", channelId: "UC_WL", title: "Saved Watch Later Doc", publishedAt: now - 7200, rawDurationSec: 1500))
+        try await store.upsertFeedSignals([FeedSignal(videoId: "v_wl", source: .watchLater, rank: 0, seenAt: now)])
+        await vm.loadGuide(ensureSchedule: true)
+        #expect(vm.themes.map(\.themeId) == ["t-tech", SpecialThemeIDs.watchLater])
+        #expect((vm.slotsByTheme[SpecialThemeIDs.watchLater] ?? []).isEmpty == false)
     }
 }

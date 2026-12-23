@@ -258,6 +258,10 @@ public struct RSSFeedPoller: RSSFeedPolling, Sendable {
     private func buildRequest(for channel: Channel) -> URLRequest? {
         let trimmedChannelId = channel.channelId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedChannelId.isEmpty,
+              !trimmedChannelId.hasPrefix("feed-ch-"),
+              !trimmedChannelId.hasPrefix("history-ch-"),
+              !trimmedChannelId.hasPrefix("takeout-ch-"),
+              trimmedChannelId != "UC_TUBEGUIDE_UNAVAILABLE",
               var components = URLComponents(string: feedBaseURL)
         else {
             return nil

@@ -180,6 +180,11 @@ public struct GeminiRoutingSettingsSnapshot: Sendable, Equatable {
     public var lastError: String?
     public var requestsUsedToday: Int
     public var dailyRequestBudget: Int
+    public var estimatedCostTodayUSD: Double
+    public var dailyCostCapUSD: Double
+    public var estimatedCost30DaysUSD: Double
+    public var inputTokens30Days: Int
+    public var requests30Days: Int
     public var inputTokensToday: Int
     public var cachedTokensToday: Int
     public var cacheHitsToday: Int
@@ -198,6 +203,11 @@ public struct GeminiRoutingSettingsSnapshot: Sendable, Equatable {
         lastError: String? = nil,
         requestsUsedToday: Int = 0,
         dailyRequestBudget: Int = ConfigConstants.geminiDefaultDailyRequestBudget,
+        estimatedCostTodayUSD: Double = 0.0,
+        dailyCostCapUSD: Double = ConfigConstants.geminiDefaultDailyCostCapUSD,
+        estimatedCost30DaysUSD: Double = 0.0,
+        inputTokens30Days: Int = 0,
+        requests30Days: Int = 0,
         inputTokensToday: Int = 0,
         cachedTokensToday: Int = 0,
         cacheHitsToday: Int = 0,
@@ -215,6 +225,11 @@ public struct GeminiRoutingSettingsSnapshot: Sendable, Equatable {
         self.lastError = lastError
         self.requestsUsedToday = max(0, requestsUsedToday)
         self.dailyRequestBudget = max(1, dailyRequestBudget)
+        self.estimatedCostTodayUSD = (estimatedCostTodayUSD.isFinite && estimatedCostTodayUSD > 0) ? estimatedCostTodayUSD : 0.0
+        self.dailyCostCapUSD = (dailyCostCapUSD.isFinite && dailyCostCapUSD > 0) ? dailyCostCapUSD : 0.0
+        self.estimatedCost30DaysUSD = (estimatedCost30DaysUSD.isFinite && estimatedCost30DaysUSD > 0) ? estimatedCost30DaysUSD : 0.0
+        self.inputTokens30Days = max(0, inputTokens30Days)
+        self.requests30Days = max(0, requests30Days)
         self.inputTokensToday = max(0, inputTokensToday)
         self.cachedTokensToday = max(0, cachedTokensToday)
         self.cacheHitsToday = max(0, cacheHitsToday)
@@ -415,6 +430,7 @@ final class SettingsRootUIState: ObservableObject {
     @Published var geminiTestError: String?
     @Published var isReroutingWithGemini: Bool = false
     @Published var geminiActionFeedback: String?
+    @Published var geminiActionError: String?
     @Published var isClearingGeminiCache: Bool = false
 
     func isSectionExpanded(id: String, isCompleted: Bool) -> Bool {
@@ -1016,7 +1032,10 @@ public struct SettingsRootView: View {
             }
         )
         let varietyBinding = settingBinding(\.dynamicCreatorVariety)
+        let avoidDuplicateStoriesBinding = settingBinding(\.avoidDuplicateStoriesSameDay)
+        let filterSyntheticBinding = settingBinding(\.filterSyntheticAndFakeStories)
         let recencyBinding = settingBinding(\.recencyWindow)
+        let preferredLanguageBinding = settingBinding(\.preferredVideoLanguage)
         let syncHomeFeedBinding = settingBinding(\.syncYouTubeHomeFeed)
         let syncWatchLaterBinding = settingBinding(\.syncWatchLaterFeed)
         let harvestUpNextBinding = settingBinding(\.harvestUpNextRecommendations)
@@ -1158,6 +1177,30 @@ public struct SettingsRootView: View {
                     }
                     .toggleStyle(.switch)
 
+                    Toggle(isOn: avoidDuplicateStoriesBinding) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Avoid duplicate stories from different YouTube creators on the same day")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(BroadcastTheme.textPrimary)
+                            Text("Prevents showing different creators' videos covering the same specific crime story or event on the same day. Uses on-device entity matching automatically, plus Gemini Decisions API verification when enabled below.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(BroadcastTheme.textSecondary)
+                        }
+                    }
+                    .toggleStyle(.switch)
+
+                    Toggle(isOn: filterSyntheticBinding) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Filter AI-generated, fake crime & hypothetical stories")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(BroadcastTheme.textPrimary)
+                            Text("Hides AI-generated \"real\" stories, fictional/simulated bodycams and interrogations, and hypothetical crime scenarios (without filtering legitimate tech/AI explainers). Uses on-device detection plus Gemini Decisions authenticity checks when enabled.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(BroadcastTheme.textSecondary)
+                        }
+                    }
+                    .toggleStyle(.switch)
+
                     Divider().overlay(BroadcastTheme.hairlineBorder)
 
                     HStack {
@@ -1175,6 +1218,30 @@ public struct SettingsRootView: View {
                         Picker("Content Recency Window", selection: recencyBinding) {
                             ForEach(RecencyWindow.allCases, id: \.self) { window in
                                 Text(window.displayName).tag(window)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .labelsHidden()
+                        .frame(width: 190)
+                    }
+
+                    Divider().overlay(BroadcastTheme.hairlineBorder)
+
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Preferred Video Language")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(BroadcastTheme.textPrimary)
+                            Text("Filters channel lineups using YouTube language metadata and on-device detection, and biases discovery & topic tag searches toward this language.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(BroadcastTheme.textSecondary)
+                        }
+
+                        Spacer()
+
+                        Picker("Preferred Video Language", selection: preferredLanguageBinding) {
+                            ForEach(VideoLanguagePreference.allCases, id: \.self) { lang in
+                                Text(lang.displayName).tag(lang)
                             }
                         }
                         .pickerStyle(.menu)
@@ -1209,7 +1276,7 @@ public struct SettingsRootView: View {
 
                     Toggle(isOn: syncHomeFeedBinding) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Sync YouTube Home & Subscriptions feeds (CH 01 • For You)")
+                            Text("Sync YouTube Home & Subscriptions feeds (For You)")
                                 .font(.system(size: 13, weight: .medium))
                                 .foregroundStyle(BroadcastTheme.textPrimary)
                             Text("Uses your signed-in YouTube web session to pull personalized Home recommendations, topic chips, and real-time Subscriptions feed videos.")
@@ -1221,10 +1288,10 @@ public struct SettingsRootView: View {
 
                     Toggle(isOn: syncWatchLaterBinding) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Sync Watch Later playlist (CH 03 • Watch Later)")
+                            Text("Sync Watch Later playlist (Watch Later)")
                                 .font(.system(size: 13, weight: .medium))
                                 .foregroundStyle(BroadcastTheme.textPrimary)
-                            Text("Turns your saved YouTube Watch Later queue into a dedicated channel and boosts saved videos across matching themes.")
+                            Text("Turns your saved YouTube Watch Later queue into a dedicated channel (hidden while empty) and boosts saved videos across matching themes.")
                                 .font(.system(size: 11))
                                 .foregroundStyle(BroadcastTheme.textSecondary)
                         }
@@ -1369,8 +1436,15 @@ public struct SettingsRootView: View {
             if geminiSnapshot.isAuthInvalidated {
                 return (BroadcastTheme.liveRed, "API Key Rejected")
             }
+            if !viewModel.settings.autoRouteFeedVideosToThemes {
+                return (BroadcastTheme.premiumGold, "Paused • Feed Auto-Routing Off")
+            }
+            if viewModel.settings.geminiDailyCostCapUSD > 0
+                && geminiSnapshot.estimatedCostTodayUSD >= viewModel.settings.geminiDailyCostCapUSD {
+                return (BroadcastTheme.premiumGold, "Daily Spend Cap Reached")
+            }
             if geminiSnapshot.requestsUsedToday >= viewModel.settings.geminiDailyRequestBudget {
-                return (BroadcastTheme.premiumGold, "Daily Budget Reached")
+                return (BroadcastTheme.premiumGold, "Daily Request Cap Reached")
             }
             return (Color(hex: "#2ECC71"), "Ready • \(geminiSnapshot.keySourceLabel)")
         }()
@@ -1669,12 +1743,51 @@ public struct SettingsRootView: View {
                             Text("Include video thumbnails (Multimodal)")
                                 .font(.system(size: 12.5, weight: .medium))
                                 .foregroundStyle(BroadcastTheme.textPrimary)
-                            Text("Sends compact JPEG thumbnails for vague titles. Increases token usage and evaluates 1 video per request.")
+                            Text("Sends compact JPEG/WebP thumbnails for vague titles. Increases token usage and batches up to \(ConfigConstants.geminiMaxVideosPerMultimodalBatch) videos per request.")
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(BroadcastTheme.textSecondary)
                         }
                     }
                     .toggleStyle(.switch)
+
+                    let costCapPresets: [Double] = {
+                        let base = GeminiDecisionsPricing.dailyCostCapPresetsUSD
+                        let current = viewModel.settings.geminiDailyCostCapUSD
+                        if base.contains(where: { abs($0 - current) < 0.0001 }) {
+                            return base
+                        }
+                        return [current] + base
+                    }()
+                    let snappedCostCapBinding = Binding<Double>(
+                        get: {
+                            let current = viewModel.settings.geminiDailyCostCapUSD
+                            return costCapPresets.first(where: { abs($0 - current) < 0.0001 }) ?? current
+                        },
+                        set: { newValue in
+                            guard abs(viewModel.settings.geminiDailyCostCapUSD - newValue) > 0.0001 else { return }
+                            autoSaveSetting { $0.geminiDailyCostCapUSD = newValue }
+                        }
+                    )
+
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Daily Spend Cap")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(BroadcastTheme.textPrimary)
+                            Text("Stops Gemini calls automatically once estimated paid-tier spend reaches this cap (resets midnight Pacific).")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(BroadcastTheme.textSecondary)
+                        }
+                        Spacer()
+                        Picker("Daily Spend Cap", selection: snappedCostCapBinding) {
+                            ForEach(costCapPresets, id: \.self) { preset in
+                                Text(GeminiDecisionsPricing.formattedCapPreset(preset)).tag(preset)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .labelsHidden()
+                        .frame(width: 130)
+                    }
 
                     HStack(spacing: 16) {
                         Stepper(value: dailyBudgetBinding, in: 10...5000, step: 25) {
@@ -1692,16 +1805,44 @@ public struct SettingsRootView: View {
                         .pickerStyle(.menu)
                         .frame(width: 130)
                     }
+                }
+                .opacity(controlsActive ? 1.0 : 0.48)
+                .disabled(!controlsActive)
 
+                // Usage meters & cache/run controls remain readable even when Gemini is toggled off
+                VStack(alignment: .leading, spacing: 12) {
                     Divider().overlay(BroadcastTheme.hairlineBorder)
+
+                    let activeCostCap = viewModel.settings.geminiDailyCostCapUSD
+                    let costFraction = activeCostCap > 0
+                        ? min(1.0, max(0.0, geminiSnapshot.estimatedCostTodayUSD / activeCostCap))
+                        : 0.0
+                    let costSeverity: QuotaProgressMetrics.Severity = activeCostCap > 0
+                        ? (costFraction >= 0.90 ? .critical : (costFraction >= 0.75 ? .warning : .normal))
+                        : .normal
+                    let costTint: Color = {
+                        switch costSeverity {
+                        case .normal: return Color(hex: "#2ECC71")
+                        case .warning: return BroadcastTheme.premiumGold
+                        case .critical: return BroadcastTheme.liveRed
+                        }
+                    }()
+
+                    geminiSpendMeterRow(
+                        label: "Est. API Spend Today (\(geminiSnapshot.dateKey.isEmpty ? "Pacific" : geminiSnapshot.dateKey))",
+                        spentUSD: geminiSnapshot.estimatedCostTodayUSD,
+                        capUSD: activeCostCap,
+                        fraction: costFraction,
+                        severity: costSeverity
+                    )
 
                     let budgetMax = max(1, viewModel.settings.geminiDailyRequestBudget)
                     let budgetFraction = min(1.0, max(0.0, Double(geminiSnapshot.requestsUsedToday) / Double(budgetMax)))
                     let budgetSeverity: QuotaProgressMetrics.Severity = budgetFraction >= 0.90
                         ? .critical
-                        : (budgetFraction >= 0.70 ? .warning : .normal)
+                        : (budgetFraction >= 0.75 ? .warning : .normal)
                     quotaMeterRow(
-                        label: "Gemini Decisions Today (\(geminiSnapshot.dateKey.isEmpty ? "Pacific" : geminiSnapshot.dateKey))",
+                        label: "API Calls Today (\(geminiSnapshot.dateKey.isEmpty ? "Pacific" : geminiSnapshot.dateKey))",
                         used: geminiSnapshot.requestsUsedToday,
                         maximum: budgetMax,
                         fraction: budgetFraction,
@@ -1710,6 +1851,11 @@ public struct SettingsRootView: View {
                     )
 
                     HStack(spacing: 10) {
+                        summaryStatPill(
+                            title: "Est. Cost Today",
+                            value: GeminiDecisionsPricing.formattedUSD(geminiSnapshot.estimatedCostTodayUSD),
+                            tint: costTint
+                        )
                         summaryStatPill(
                             title: "Input Tokens Today",
                             value: geminiSnapshot.inputTokensToday.formatted(),
@@ -1727,9 +1873,25 @@ public struct SettingsRootView: View {
                         )
                     }
 
+                    let thirtyDaySummary: String = {
+                        if geminiSnapshot.requests30Days > 0 || geminiSnapshot.inputTokens30Days > 0 {
+                            let cost30 = GeminiDecisionsPricing.formattedUSD(geminiSnapshot.estimatedCost30DaysUSD)
+                            return "30-day est.: \(cost30) (\(geminiSnapshot.requests30Days.formatted()) calls • \(geminiSnapshot.inputTokens30Days.formatted()) tokens) • Paid tier $0.10 / 1M input tokens (Free tier $0)."
+                        }
+                        return "Estimated at Google's paid-tier rate of $0.10 / 1M input tokens (0 output tokens; Free-tier keys are $0). Resets midnight Pacific."
+                    }()
+                    Text(thirtyDaySummary)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(BroadcastTheme.textMuted)
+
                     HStack(spacing: 10) {
                         VStack(alignment: .leading, spacing: 2) {
-                            if let feedback = uiState.geminiActionFeedback {
+                            if let actionErr = uiState.geminiActionError, !actionErr.isEmpty {
+                                Text(actionErr)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(BroadcastTheme.liveRed)
+                                    .lineLimit(3)
+                            } else if let feedback = uiState.geminiActionFeedback {
                                 Text(feedback)
                                     .font(.system(size: 11, weight: .medium))
                                     .foregroundStyle(Color(hex: "#2ECC71"))
@@ -1760,17 +1922,24 @@ public struct SettingsRootView: View {
                             Button("Clear Cache") {
                                 Task {
                                     uiState.isClearingGeminiCache = true
+                                    uiState.geminiActionFeedback = nil
+                                    uiState.geminiActionError = nil
                                     defer { uiState.isClearingGeminiCache = false }
                                     do {
                                         let removed = try await onClearCache()
                                         uiState.geminiActionFeedback = "Cleared \(removed) cached Gemini decision(s)."
                                     } catch {
-                                        uiState.geminiTestError = error.localizedDescription
+                                        uiState.geminiActionError = error.localizedDescription
                                     }
                                 }
                             }
                             .buttonStyle(.bordered)
-                            .disabled(uiState.isClearingGeminiCache || uiState.isReroutingWithGemini)
+                            .disabled(
+                                geminiSnapshot.cachedDecisionCount == 0
+                                    || uiState.isClearingGeminiCache
+                                    || uiState.isReroutingWithGemini
+                                    || geminiSnapshot.isRoutingInProgress
+                            )
                         }
 
                         if let onReroute = accountContext.onRerouteWithGeminiNow {
@@ -1778,12 +1947,12 @@ public struct SettingsRootView: View {
                                 Task {
                                     uiState.isReroutingWithGemini = true
                                     uiState.geminiActionFeedback = nil
-                                    uiState.geminiTestError = nil
+                                    uiState.geminiActionError = nil
                                     defer { uiState.isReroutingWithGemini = false }
                                     do {
                                         uiState.geminiActionFeedback = try await onReroute()
                                     } catch {
-                                        uiState.geminiTestError = error.localizedDescription
+                                        uiState.geminiActionError = error.localizedDescription
                                     }
                                 }
                             } label: {
@@ -1798,12 +1967,15 @@ public struct SettingsRootView: View {
                             }
                             .buttonStyle(.borderedProminent)
                             .tint(Color(hex: "#0284C7"))
-                            .disabled(!controlsActive || uiState.isReroutingWithGemini || geminiSnapshot.isRoutingInProgress)
+                            .disabled(
+                                !controlsActive
+                                    || !viewModel.settings.autoRouteFeedVideosToThemes
+                                    || uiState.isReroutingWithGemini
+                                    || geminiSnapshot.isRoutingInProgress
+                            )
                         }
                     }
                 }
-                .opacity(controlsActive ? 1.0 : 0.48)
-                .disabled(!controlsActive)
             }
         }
     }
@@ -3000,6 +3172,55 @@ public struct SettingsRootView: View {
         .padding(.horizontal, 9)
         .padding(.vertical, 4)
         .background(color.opacity(0.14), in: Capsule())
+    }
+
+    private func geminiSpendMeterRow(
+        label: String,
+        spentUSD: Double,
+        capUSD: Double,
+        fraction: Double,
+        severity: QuotaProgressMetrics.Severity
+    ) -> some View {
+        let barColor: Color
+        switch severity {
+        case .normal: barColor = Color(hex: "#2ECC71")
+        case .warning: barColor = BroadcastTheme.premiumGold
+        case .critical: barColor = BroadcastTheme.liveRed
+        }
+        let spentLabel = GeminiDecisionsPricing.formattedUSD(spentUSD)
+        let rightReadout = capUSD > 0
+            ? "\(spentLabel) / \(GeminiDecisionsPricing.formattedUSD(capUSD, showSubCentPrecision: false))"
+            : "\(spentLabel) (no cap)"
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(label)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(BroadcastTheme.textPrimary)
+                Spacer()
+                Text(rightReadout)
+                    .font(.system(size: 12, weight: .bold, design: .monospaced))
+                    .foregroundStyle(barColor)
+            }
+
+            if capUSD > 0 {
+                GeometryReader { geo in
+                    let width = max(1, geo.size.width)
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(BroadcastTheme.surfaceBackground)
+                        Capsule()
+                            .fill(barColor)
+                            .frame(width: max(fraction > 0 ? 4 : 0, width * fraction))
+                    }
+                }
+                .frame(height: 8)
+                .overlay(
+                    Capsule()
+                        .strokeBorder(BroadcastTheme.hairlineBorder, lineWidth: 0.75)
+                )
+            }
+        }
     }
 
     private func quotaMeterRow(

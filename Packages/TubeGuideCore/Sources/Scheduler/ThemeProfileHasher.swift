@@ -18,6 +18,7 @@ public enum ThemeProfileHasher: Sendable {
         let discoveryQueries: [String]
         let includeKeywords: [String]
         let excludeKeywords: [String]
+        let preferredLanguage: String?
     }
 
     private struct CanonicalVideoContentEntry: Codable {
@@ -30,12 +31,19 @@ public enum ThemeProfileHasher: Sendable {
     }
 
     /// Computes a per-theme canonical SHA-256 profile hash so editing one theme invalidates ONLY that theme's cache.
+    /// Intentionally excludes `filterSyntheticAndFakeStories` and `geminiQualityFilterEnabled` so toggling
+    /// video-level quality/authenticity filters does not invalidate valid theme-fit verdicts across all channels.
     public static func computeThemeProfileHash(
         theme: Theme,
         keywordRules: [ThemeKeywordRule],
-        fallbackRoutingInstructions: String? = nil
+        fallbackRoutingInstructions: String? = nil,
+        preferredLanguage: VideoLanguagePreference = .any,
+        filterSyntheticAndFakeStories: Bool = true
     ) -> String {
-        let normalizedInstructions = normalizeText(theme.routingInstructions ?? fallbackRoutingInstructions)
+        _ = filterSyntheticAndFakeStories
+        let rawInstructions = Theme.normalizeRoutingInstructions(theme.routingInstructions)
+            ?? Theme.normalizeRoutingInstructions(fallbackRoutingInstructions)
+        let normalizedInstructions = normalizeText(rawInstructions)
         let includeKeywords = normalizeSortedUnique(
             keywordRules.filter { $0.ruleType == .include }.map(\.pattern)
         )
@@ -50,7 +58,8 @@ public enum ThemeProfileHasher: Sendable {
             topicTags: normalizeSortedUnique(theme.topicTags),
             discoveryQueries: normalizeSortedUnique(theme.discoveryQueries),
             includeKeywords: includeKeywords,
-            excludeKeywords: excludeKeywords
+            excludeKeywords: excludeKeywords,
+            preferredLanguage: preferredLanguage.isoCode
         )
         return sha256Hex(of: entry)
     }

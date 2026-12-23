@@ -343,4 +343,185 @@ struct GeminiDecisionsTests {
         }
         #expect(filesChecked > 0)
     }
+
+    @Test("Daily USD spend tracking accumulates exact token costs and enforces dailyCostCapUSD with Pacific midnight reset")
+    func dailyCostTrackingAndSpendCapEnforcement() async throws {
+        // Pricing math & formatting verification ($0.10 / 1M input tokens, 0 output tokens).
+        #expect(abs(GeminiDecisionsPricing.estimatedCostUSD(inputTokens: 1_000_000) - 0.10) < 0.000001)
+        #expect(abs(GeminiDecisionsPricing.estimatedCostUSD(inputTokens: 25_000) - 0.0025) < 0.000001)
+        #expect(GeminiDecisionsPricing.formattedUSD(0.0) == "$0.00")
+        #expect(GeminiDecisionsPricing.formattedUSD(0.00004) == "<$0.0001")
+        #expect(GeminiDecisionsPricing.formattedUSD(0.0025) == "$0.0025")
+        #expect(GeminiDecisionsPricing.formattedUSD(0.15) == "$0.15")
+
+        let store = try SQLiteDatabaseStore(inMemory: true)
+        let credStore = InMemoryCredentialStore()
+        let keyStore = GeminiAPIKeyStore(credentialStore: credStore, environmentProvider: { [:] })
+        try keyStore.saveAPIKey("AIzaSyCostCapTestKey123456")
+        let clock = FixedClock(nowUnix: 1_760_000_000)
+
+        let httpHits = AtomicCounter()
+        let (session, sessionId) = MockURLProtocol.makeSession { request in
+            _ = httpHits.increment()
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            // Each call consumes 300,000 input tokens = $0.03 at $0.10 / 1M.
+            return (resp, Data("{\"answers\":{\"q1\":{\"type\":\"noul\",\"noul\":0.82,\"confidence\":0.82}},\"usage\":{\"total_input_tokens\":300000,\"total_output_tokens\":0,\"total_tokens\":300000}}".utf8))
+        }
+        defer { MockURLProtocol.unregister(sessionId: sessionId) }
+
+        let client = GeminiDecisionsClient(
+            apiKeyStore: keyStore,
+            store: store,
+            session: session,
+            clock: clock,
+            dailyBudgetOverride: 100,
+            dailyCostCapOverrideUSD: 0.05,
+            retryDelay: { _, _ in }
+        )
+
+        let req = GeminiDecisionRequest(input: .text("Cost test"), questions: ["q1": .noul(instructions: "Tech?")])
+
+        // Call 1 ($0.03) and Call 2 ($0.06 cumulative >= $0.05 cap) succeed; Call 3 is rejected BEFORE HTTP!
+        _ = try await client.evaluate(req)
+        _ = try await client.evaluate(req)
+        #expect(httpHits.current == 2)
+
+        let usage = try await client.currentUsageStatus()
+        #expect(usage.inputTokens == 600_000)
+        #expect(abs(usage.estimatedCostUSD - 0.06) < 0.0001)
+
+        do {
+            _ = try await client.evaluate(req)
+            Issue.record("Expected dailyCostCapExceeded error")
+        } catch let GeminiDecisionsError.dailyCostCapExceeded(spentUSD, limitUSD) {
+            #expect(abs(spentUSD - 0.06) < 0.0001)
+            #expect(abs(limitUSD - 0.05) < 0.0001)
+        }
+        #expect(httpHits.current == 2)
+
+        // Advance 25 hours -> next Pacific day resets spend cap cleanly.
+        clock.advance(by: 25 * 3600)
+        _ = try await client.evaluate(req)
+        #expect(httpHits.current == 3)
+    }
+
+    @Test("Decodes live v1beta snake_case string error codes (safety, authentication, payment_required) and enforces concurrent dailyCostCapUSD")
+    func v1betaStringErrorCodesAndConcurrentSpendCap() async throws {
+        let store = try SQLiteDatabaseStore(inMemory: true)
+        let credStore = InMemoryCredentialStore()
+        let keyStore = GeminiAPIKeyStore(credentialStore: credStore, environmentProvider: { [:] })
+        try keyStore.saveAPIKey("AIzaSyV1BetaStringCodesKey1234")
+        let clock = FixedClock(nowUnix: 1_760_000_000)
+
+        let mode = AtomicCounter()
+        let (session, sessionId) = MockURLProtocol.makeSession { request in
+            let step = mode.increment()
+            let resp: HTTPURLResponse
+            let body: String
+            switch step {
+            case 1:
+                // Live v1beta HTTP 400 safety block uses string code "safety".
+                resp = HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!
+                body = "{\"error\":{\"code\":\"safety\",\"message\":\"Blocked by safety filter\"}}"
+            case 2:
+                // HTTP 402 billing / payment_required.
+                resp = HTTPURLResponse(url: request.url!, statusCode: 402, httpVersion: nil, headerFields: nil)!
+                body = "{\"error\":{\"code\":\"payment_required\",\"message\":\"Billing account required\"}}"
+            default:
+                // HTTP 401 string code "authentication".
+                resp = HTTPURLResponse(url: request.url!, statusCode: 401, httpVersion: nil, headerFields: nil)!
+                body = "{\"error\":{\"code\":\"authentication\",\"message\":\"API key rejected\"}}"
+            }
+            return (resp, Data(body.utf8))
+        }
+        defer { MockURLProtocol.unregister(sessionId: sessionId) }
+
+        let client = GeminiDecisionsClient(
+            apiKeyStore: keyStore,
+            store: store,
+            session: session,
+            clock: clock,
+            maxRetries: 0,
+            retryDelay: { _, _ in }
+        )
+
+        let req = GeminiDecisionRequest(
+            input: .text("Evaluate test video"),
+            questions: ["q1": .noul(instructions: "Match?")]
+        )
+
+        // 1. HTTP 400 with code "safety" maps to .promptBlocked (so HybridSmartThemeRouter can split batches!).
+        do {
+            _ = try await client.evaluate(req)
+            Issue.record("Expected promptBlocked for v1beta safety string code")
+        } catch GeminiDecisionsError.promptBlocked {
+            // expected
+        }
+
+        // 2. HTTP 402 maps to .paymentRequired.
+        do {
+            _ = try await client.evaluate(req)
+            Issue.record("Expected paymentRequired for HTTP 402")
+        } catch GeminiDecisionsError.paymentRequired {
+            // expected
+        }
+
+        // 3. HTTP 401 with code "authentication" maps to .invalidAPIKey.
+        do {
+            _ = try await client.evaluate(req)
+            Issue.record("Expected invalidAPIKey for v1beta authentication string code")
+        } catch let GeminiDecisionsError.invalidAPIKey(code, _) {
+            #expect(code == 401)
+        }
+
+        // 4. Concurrent pre-flight cost reservation enforces tight dailyCostCapUSD across parallel tasks.
+        let costStore = try SQLiteDatabaseStore(inMemory: true)
+        let costCreds = InMemoryCredentialStore()
+        let costKeyStore = GeminiAPIKeyStore(credentialStore: costCreds, environmentProvider: { [:] })
+        try costKeyStore.saveAPIKey("AIzaSyConcurrentCostKey999999")
+        let costHits = AtomicCounter()
+        let (costSession, costSessionId) = MockURLProtocol.makeSession { request in
+            _ = costHits.increment()
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (resp, Data("{\"answers\":{\"q1\":{\"type\":\"noul\",\"noul\":0.8,\"confidence\":0.8}},\"usage\":{\"total_input_tokens\":50000,\"total_output_tokens\":0,\"total_tokens\":50000}}".utf8))
+        }
+        defer { MockURLProtocol.unregister(sessionId: costSessionId) }
+
+        // Large payload (~40k chars -> conservative pre-flight estimate ~$0.001+ per request) with $0.002 cap.
+        let largeInput = String(repeating: "A", count: 40_000)
+        let largeReq = GeminiDecisionRequest(
+            input: .text(largeInput),
+            questions: ["q1": .noul(instructions: "Match?")]
+        )
+        let costClient = GeminiDecisionsClient(
+            apiKeyStore: costKeyStore,
+            store: costStore,
+            session: costSession,
+            clock: clock,
+            dailyBudgetOverride: 100,
+            dailyCostCapOverrideUSD: 0.002,
+            retryDelay: { _, _ in }
+        )
+
+        var capRejections = 0
+        await withTaskGroup(of: Bool.self) { group in
+            for _ in 0..<8 {
+                group.addTask {
+                    do {
+                        _ = try await costClient.evaluate(largeReq)
+                        return true
+                    } catch GeminiDecisionsError.dailyCostCapExceeded {
+                        return false
+                    } catch {
+                        return false
+                    }
+                }
+            }
+            for await ok in group {
+                if !ok { capRejections += 1 }
+            }
+        }
+        #expect(capRejections >= 5)
+        #expect(costHits.current <= 3)
+    }
 }

@@ -39,6 +39,15 @@ internal struct YouTubeThumbnailsDTO: Decodable, Sendable {
     }
 }
 
+/// Lossy array element wrapper so one malformed item in a 50-video paid API batch never discards the other 49 items.
+internal struct YouTubeLossyElement<Element: Decodable & Sendable>: Decodable, Sendable {
+    let value: Element?
+
+    init(from decoder: Decoder) throws {
+        self.value = try? Element(from: decoder)
+    }
+}
+
 /// Decodes YouTube statistics counters which are serialized as JSON strings in production API responses
 /// (e.g. `"123456"`) while also accepting JSON integers for resilience.
 internal struct YouTubeFlexibleInt: Decodable, Sendable {
@@ -46,11 +55,16 @@ internal struct YouTubeFlexibleInt: Decodable, Sendable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
-        if let stringValue = try? container.decode(String.self),
-           let parsed = Int(stringValue.trimmingCharacters(in: .whitespacesAndNewlines))
-        {
-            self.value = parsed
-            return
+        if let stringValue = try? container.decode(String.self) {
+            let trimmed = stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                self.value = 0
+                return
+            }
+            if let parsed = Int(trimmed) {
+                self.value = parsed
+                return
+            }
         }
         if let intValue = try? container.decode(Int.self) {
             self.value = intValue
@@ -107,7 +121,8 @@ internal struct YouTubeVideoListResponse: Decodable, Sendable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.items = try container.decodeIfPresent([YouTubeVideoItem].self, forKey: .items) ?? []
+        let lossy = try container.decodeIfPresent([YouTubeLossyElement<YouTubeVideoItem>].self, forKey: .items) ?? []
+        self.items = lossy.compactMap(\.value)
     }
 }
 
@@ -122,6 +137,8 @@ internal struct YouTubeVideoItem: Decodable, Sendable {
         let tags: [String]?
         let categoryId: String?
         let liveBroadcastContent: String?
+        let defaultLanguage: String?
+        let defaultAudioLanguage: String?
     }
 
     struct ContentDetails: Decodable, Sendable {

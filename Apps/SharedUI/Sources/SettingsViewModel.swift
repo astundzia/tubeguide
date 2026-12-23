@@ -38,6 +38,7 @@ public final class SettingsViewModel {
     @ObservationIgnored private var saveTailTask: Task<Void, Never>?
     @ObservationIgnored private var saveTailToken: UUID?
     @ObservationIgnored public var onDidSaveSettings: (@MainActor () async -> Void)?
+    @ObservationIgnored public var onBeforeScheduleRebuild: (@MainActor (Int) async -> Void)?
     @ObservationIgnored public var onDidApplyToLiveGuide: (@MainActor () async -> Void)?
 
     public init(
@@ -179,6 +180,7 @@ public final class SettingsViewModel {
                     next.perThemeAudioOverrides = persisted.perThemeAudioOverrides
                     return next
                 }
+                await self.onBeforeScheduleRebuild?(now)
                 try await self.scheduler.rebuildSchedule(now: now)
                 if self.localSettingsEditGeneration == editGeneration {
                     self.settings = merged
@@ -361,6 +363,9 @@ public final class SettingsViewModel {
             || abs(baseline.geminiMinProbability - updated.geminiMinProbability) > 0.001
             || baseline.geminiQualityFilterEnabled != updated.geminiQualityFilterEnabled
             || baseline.geminiIncludeThumbnails != updated.geminiIncludeThumbnails
+            || baseline.preferredVideoLanguage != updated.preferredVideoLanguage
+            || baseline.avoidDuplicateStoriesSameDay != updated.avoidDuplicateStoriesSameDay
+            || baseline.filterSyntheticAndFakeStories != updated.filterSyntheticAndFakeStories
     }
 
     /// Formats UTC `YYYY-MM-DD` matching `YouTubeDataAPIClient` quota ledger keys.

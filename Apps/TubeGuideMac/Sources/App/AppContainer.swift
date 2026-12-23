@@ -95,7 +95,7 @@ final class AppContainer {
     var isGeminiRoutingConfiguredAndEnabled: Bool {
         guideViewModel.settings.autoRouteFeedVideosToThemes
             && guideViewModel.settings.geminiDecisionsEnabled
-            && geminiSettingsSnapshot.hasAPIKey
+            && geminiKeyStore.hasAPIKey()
     }
 
     @ObservationIgnored private var keyMonitor: Any?
@@ -116,8 +116,13 @@ final class AppContainer {
     @ObservationIgnored private var feedSyncedTask: Task<Void, Never>?
     @ObservationIgnored private var geminiRoutingDebounceTask: Task<Void, Never>?
     @ObservationIgnored private var geminiRoutingTask: Task<Void, Never>?
+    @ObservationIgnored private var geminiStoryDedupTask: Task<Void, Never>?
+    @ObservationIgnored private var storyDedupTriggeredVideoIds: Set<String> = []
     @ObservationIgnored private var pendingGeminiThemeIds: Set<String>?
     @ObservationIgnored private var geminiRoutingGeneration: UInt64 = 0
+    @ObservationIgnored private var geminiSnapshotGeneration: UInt64 = 0
+    @ObservationIgnored private var activeGeminiRunCount: Int = 0
+    @ObservationIgnored private var lastSavedSettingsSnapshot: CurationSettings?
     @ObservationIgnored private var lastGeminiRunAt: Int?
     @ObservationIgnored private var lastGeminiSummary: String?
     @ObservationIgnored private var lastGeminiError: String?
@@ -134,6 +139,7 @@ final class AppContainer {
     @ObservationIgnored private var remoteAPIReloadTask: Task<Void, Never>?
     @ObservationIgnored private var remoteAPIReloadGeneration: UInt64 = 0
     @ObservationIgnored private var inFlightGuideSyncTask: Task<Void, Error>?
+    @ObservationIgnored private var inFlightGuideSyncToken: UUID?
     @ObservationIgnored private var activeOAuthTask: Task<OAuthTokenSet, Error>?
     @ObservationIgnored private var activeOAuthToken: UUID?
     @ObservationIgnored private var pendingICloudTail: Task<Void, Never>?
@@ -232,7 +238,7 @@ final class AppContainer {
             enrichUncachedVideos: { videoIds in
                 guard await auth.isSignedIn() else { return [] }
                 let enriched = try await api.enrichUncachedVideos(videoIds: videoIds)
-                return enriched.newlyFetched + enriched.cached
+                return enriched.newlyFetched
             }
         )
         self.feedSyncService = feedSync
@@ -300,17 +306,67 @@ final class AppContainer {
 
         settingsVM.onDidSaveSettings = { [weak self] in
             guard let self else { return }
-            self.guideViewModel.applyUpdatedSettings(self.settingsViewModel.settings)
+            let previous = self.lastSavedSettingsSnapshot ?? self.guideViewModel.settings
+            let updated = self.settingsViewModel.settings
+            self.lastSavedSettingsSnapshot = updated
+
+            // Clear stale cap-reached error banner when user raises their daily spend or request cap.
+            if (updated.geminiDailyCostCapUSD == 0 || updated.geminiDailyCostCapUSD > previous.geminiDailyCostCapUSD)
+                || (updated.geminiDailyRequestBudget > previous.geminiDailyRequestBudget) {
+                if let err = self.lastGeminiError?.lowercased(),
+                   err.contains("spend cap") || err.contains("limit reached") {
+                    self.lastGeminiError = nil
+                }
+            }
+
+            self.guideViewModel.applyUpdatedSettings(updated)
             self.syncNativeAudioEngineState()
             await self.syncHistorySyncServiceState()
             await self.syncFeedSyncServiceState()
             await self.refreshGeminiSettingsSnapshot()
-            if self.isGeminiRoutingConfiguredAndEnabled {
+
+            // Only trigger paid Gemini API routing when Gemini classification inputs actually expanded;
+            // threshold-only sliders, lowering spend cap, or unrelated settings (Zoom/Audio/SponsorBlock) make 0 API calls.
+            let shouldTriggerGeminiAPIRun = self.isGeminiRoutingConfiguredAndEnabled && (
+                (!previous.geminiDecisionsEnabled && updated.geminiDecisionsEnabled)
+                || (!previous.autoRouteFeedVideosToThemes && updated.autoRouteFeedVideosToThemes)
+                || (previous.geminiDecisionsModel != updated.geminiDecisionsModel)
+                || (!previous.geminiIncludeThumbnails && updated.geminiIncludeThumbnails)
+                || (previous.geminiRoutingMode != updated.geminiRoutingMode && updated.geminiRoutingMode != .hybrid)
+                || (!previous.geminiQualityFilterEnabled && updated.geminiQualityFilterEnabled)
+                || (!previous.filterSyntheticAndFakeStories && updated.filterSyntheticAndFakeStories)
+                || (previous.preferredVideoLanguage != updated.preferredVideoLanguage)
+            )
+            if shouldTriggerGeminiAPIRun {
                 self.scheduleBackgroundGeminiRouting(themeIds: nil, debounceSec: 1.5)
             }
-            if self.settingsViewModel.settings.sponsorBlockEnabled {
+            if updated.sponsorBlockEnabled {
                 self.prefetchSponsorBlockInBackground()
             }
+        }
+        settingsVM.onBeforeScheduleRebuild = { [weak self] now in
+            guard let self, !self.isShutDown else { return }
+            let updated = self.settingsViewModel.settings
+            self.lastSavedSettingsSnapshot = updated
+            if updated.autoRouteFeedVideosToThemes {
+                // Re-materialize smart_theme_assignments from local + cached Gemini probabilities (0 API calls)
+                // so lowering threshold, toggling quality/authenticity/language, or turning Gemini OFF applies immediately!
+                _ = try? await HybridSmartThemeRouter().routeAndPersist(
+                    in: self.store,
+                    now: now,
+                    client: self.geminiClient,
+                    thumbnailFetcher: nil,
+                    targetThemeIds: nil,
+                    bypassCache: false,
+                    allowNetworkCalls: false,
+                    fallbackRoutingInstructions: StarterThemesCatalog.defaultRoutingInstructionsMap()
+                )
+            }
+        }
+        settingsVM.onDidApplyToLiveGuide = { [weak self] in
+            guard let self, !self.isShutDown else { return }
+            self.guideViewModel.applyUpdatedSettings(self.settingsViewModel.settings)
+            await self.refreshGeminiSettingsSnapshot()
         }
         themeEditorVM.onDidMutateThemes = { [weak self] in
             guard let self else { return }
@@ -624,6 +680,9 @@ final class AppContainer {
         geminiRoutingDebounceTask = nil
         geminiRoutingTask?.cancel()
         geminiRoutingTask = nil
+        geminiStoryDedupTask?.cancel()
+        geminiStoryDedupTask = nil
+        activeGeminiRunCount = 0
         isGeminiRoutingInProgress = false
         relatedVideosCommitTask?.cancel()
         relatedVideosCommitTask = nil
@@ -635,6 +694,7 @@ final class AppContainer {
         pendingICloudTail = nil
         inFlightGuideSyncTask?.cancel()
         inFlightGuideSyncTask = nil
+        inFlightGuideSyncToken = nil
         remoteAPIReloadGeneration &+= 1
         remoteAPIReloadTask?.cancel()
         remoteAPIReloadTask = nil
@@ -919,7 +979,11 @@ final class AppContainer {
             return try await operation()
         }
         pendingICloudTail = Task { @MainActor in
-            _ = try? await task.value
+            await withTaskCancellationHandler {
+                _ = try? await task.value
+            } onCancel: {
+                task.cancel()
+            }
         }
         return try await withTaskCancellationHandler {
             try await task.value
@@ -1299,7 +1363,7 @@ final class AppContainer {
     /// 4. Assign subscribed channels to starter themes & optionally fill sparse discovery themes within daily budget
     /// 5. Rebuild the rolling 24-hour Live Guide EPG purely from locally stored videos
     func syncSubscriptionsAndBuildGuide(
-        forceSubscriptionSync: Bool = true,
+        forceSubscriptionSync: Bool = false,
         customHeadline: String? = nil,
         footerPrefix: String? = nil,
         prioritizedLowContentThemeIds: Set<String> = []
@@ -1308,6 +1372,7 @@ final class AppContainer {
             try await existingTask.value
             return
         }
+        let token = UUID()
         let task = Task<Void, Error> { @MainActor [weak self] in
             guard let self else { throw CancellationError() }
             try await self.performSyncSubscriptionsAndBuildGuide(
@@ -1317,9 +1382,13 @@ final class AppContainer {
                 prioritizedLowContentThemeIds: prioritizedLowContentThemeIds
             )
         }
+        inFlightGuideSyncToken = token
         inFlightGuideSyncTask = task
         defer {
-            inFlightGuideSyncTask = nil
+            if inFlightGuideSyncToken == token {
+                inFlightGuideSyncTask = nil
+                inFlightGuideSyncToken = nil
+            }
         }
         try await task.value
     }
@@ -1370,11 +1439,17 @@ final class AppContainer {
             var reusedCachedCount = 0
             let settingsSnapshot = try await store.fetchCurationSettings()
 
-            var channelsToPoll = subscribedChannels
-            var polledChannelIds = Set(subscribedChannels.map(\.channelId))
+            var channelsToPoll = subscribedChannels.filter {
+                !$0.isBlocked && $0.channelId.hasPrefix("UC") && $0.channelId != YouTubeDataAPIClient.unavailablePlaceholderChannelId
+            }
+            var polledChannelIds = Set(channelsToPoll.map(\.channelId))
             // Also poll all non-blocked creators explicitly assigned to active themes (0 API quota).
             let themeAssignedChannels = (try? await store.fetchAllThemeAssignedChannels()) ?? []
-            for assigned in themeAssignedChannels where polledChannelIds.insert(assigned.channelId).inserted {
+            for assigned in themeAssignedChannels
+            where !assigned.isBlocked
+                && assigned.channelId.hasPrefix("UC")
+                && assigned.channelId != YouTubeDataAPIClient.unavailablePlaceholderChannelId
+                && polledChannelIds.insert(assigned.channelId).inserted {
                 channelsToPoll.append(assigned)
             }
             if settingsSnapshot.pollImplicitFavoriteCreators && settingsSnapshot.preferSubscribedRatio < 1.0 {
@@ -1382,18 +1457,34 @@ final class AppContainer {
                     in: store,
                     now: nowUnix
                 )) ?? []
-                for fav in implicitFavorites where polledChannelIds.insert(fav.channelId).inserted {
+                for fav in implicitFavorites
+                where !fav.isBlocked
+                    && fav.channelId.hasPrefix("UC")
+                    && fav.channelId != YouTubeDataAPIClient.unavailablePlaceholderChannelId
+                    && polledChannelIds.insert(fav.channelId).inserted {
                     channelsToPoll.append(fav)
                 }
             }
+            // Poll stalest channels first so HTTP 429 interruptions never permanently starve late-alphabet creators.
+            channelsToPoll.sort { lhs, rhs in
+                let lPolled = lhs.lastPolledAt ?? 0
+                let rPolled = rhs.lastPolledAt ?? 0
+                if lPolled != rPolled { return lPolled < rPolled }
+                return lhs.channelId < rhs.channelId
+            }
 
             if !channelsToPoll.isEmpty {
+                try Task.checkCancellation()
                 settingsViewModel.statusMessage = "Polling zero-quota RSS feeds for \(channelsToPoll.count) channels…"
                 syncActivityTracker.updateStep(id: "rss", state: .running, detail: "Polling Atom feeds for \(channelsToPoll.count) creators (0 API quota)…", progressFraction: 0.4)
                 let results = await rssPoller.pollChannels(channelsToPoll)
+                try Task.checkCancellation()
 
                 // Collect stubs per channel: take a balanced 3-per-channel breadth pass first,
                 // then fill remaining slots up to 1,000 sorted by newest `publishedAt DESC`.
+                let channelsById = Dictionary(uniqueKeysWithValues: channelsToPoll.map { ($0.channelId, $0) })
+                var rssMetadataUpdates: [(channelId: String, etag: String?, lastModified: String?, lastPolledAt: Int)] = []
+                rssMetadataUpdates.reserveCapacity(results.count)
                 var stubsByChannel: [[RSSVideoStub]] = []
                 var allStubs: [RSSVideoStub] = []
                 var updatedFeeds = 0
@@ -1402,29 +1493,32 @@ final class AppContainer {
                     switch result.status {
                     case .updated(let stubs, let etag, let lastModified):
                         updatedFeeds += 1
-                        try? await store.updateChannelRSSMetadata(
+                        rssMetadataUpdates.append((
                             channelId: result.channelId,
                             etag: etag,
                             lastModified: lastModified,
                             lastPolledAt: result.polledAt
-                        )
+                        ))
                         if !stubs.isEmpty {
                             stubsByChannel.append(stubs)
                             allStubs.append(contentsOf: stubs)
                         }
                     case .notModified:
                         notModifiedFeeds += 1
-                        if let existing = channelsToPoll.first(where: { $0.channelId == result.channelId }) {
-                            try? await store.updateChannelRSSMetadata(
+                        if let existing = channelsById[result.channelId] {
+                            rssMetadataUpdates.append((
                                 channelId: result.channelId,
                                 etag: existing.rssETag,
                                 lastModified: existing.rssLastModified,
                                 lastPolledAt: result.polledAt
-                            )
+                            ))
                         }
                     case .failed:
                         break
                     }
+                }
+                if !rssMetadataUpdates.isEmpty {
+                    try? await store.updateChannelRSSMetadataBatch(rssMetadataUpdates)
                 }
 
                 // Gather up to 1,000 IDs: 3 newest per creator breadth pass, then global newest uploads.
@@ -1504,28 +1598,49 @@ final class AppContainer {
             }
 
             // When discovery is permitted (`preferSubscribedRatio < 1.0`), populate sparse starter themes
-            // capped to 4 sparsest themes per sync so startup refresh stays fast while zero-quota channel
-            // tags and Home feeds fill the rest.
+            // capped to 4 sparsest themes per sync (`maxQueries: 1` each) using playable, unwatched,
+            // smart-routed counts and breaking immediately on daily quota exhaustion.
             var discoveredThemesCount = 0
             if settings.preferSubscribedRatio < 1.0 {
+                try Task.checkCancellation()
                 let activeThemes = try await store.fetchActiveThemes()
                 let queryableThemes = activeThemes.filter { !$0.discoveryQueries.isEmpty }
-                var sparseThemes: [(theme: Theme, localCount: Int)] = []
+                let allSmartAssignments = (try? await store.fetchAllSmartThemeAssignments()) ?? []
+                let smartCountByTheme = Dictionary(grouping: allSmartAssignments, by: \.themeId).mapValues { Set($0.map(\.videoId)) }
+                let allWatch = (try? await store.fetchAllWatchHistory()) ?? []
+                let watchedIds = Set(allWatch.filter { $0.isConsideredWatched(settings: settings) }.map(\.videoId))
+                let blockedChIds = Set(((try? await store.fetchBlockedChannels()) ?? []).map(\.channelId))
+                let playableUnwatchedVideos = allStoredVideos.filter { v in
+                    v.rawDurationSec > 0
+                        && !v.isUnavailable
+                        && !v.isDismissed
+                        && !v.isLiveOrUpcoming
+                        && !blockedChIds.contains(v.channelId)
+                        && (!settings.doNotReplayWatched || !watchedIds.contains(v.videoId))
+                }
+                var sparseThemes: [(theme: Theme, localCount: Int, isPrioritized: Bool)] = []
                 for theme in queryableThemes {
                     let assignedIds = try await store.fetchChannelIds(forTheme: theme.themeId)
-                    let localCount = allStoredVideos.filter {
-                        assignedIds.contains($0.channelId) || $0.discoveryThemeId == theme.themeId
+                    let smartIds = smartCountByTheme[theme.themeId] ?? []
+                    let localCount = playableUnwatchedVideos.filter { v in
+                        (assignedIds.contains(v.channelId) || v.discoveryThemeId == theme.themeId || smartIds.contains(v.videoId))
+                            && (theme.allowShorts || !v.isShort)
+                            && v.rawDurationSec >= theme.minDurationSec
+                            && v.rawDurationSec <= theme.maxDurationSec
                     }.count
-                    if localCount < 8 || prioritizedLowContentThemeIds.contains(theme.themeId) {
-                        sparseThemes.append((theme: theme, localCount: localCount))
+                    let isPriority = prioritizedLowContentThemeIds.contains(theme.themeId)
+                    if localCount < 8 || isPriority {
+                        sparseThemes.append((theme: theme, localCount: localCount, isPrioritized: isPriority))
                     }
                 }
                 sparseThemes.sort { lhs, rhs in
+                    if lhs.isPrioritized != rhs.isPrioritized { return lhs.isPrioritized }
                     if lhs.localCount != rhs.localCount { return lhs.localCount < rhs.localCount }
                     return lhs.theme.channelNumber < rhs.theme.channelNumber
                 }
                 let cappedDiscoveryThemes = Array(sparseThemes.prefix(4).map(\.theme))
                 for (index, theme) in cappedDiscoveryThemes.enumerated() {
+                    try Task.checkCancellation()
                     let frac = 0.3 + (0.65 * Double(index + 1) / Double(max(1, cappedDiscoveryThemes.count)))
                     settingsViewModel.statusMessage = "Discovering & caching videos for \(theme.name)…"
                     syncActivityTracker.updateStep(
@@ -1537,11 +1652,22 @@ final class AppContainer {
                     do {
                         let discovered = try await apiClient.discoverVideos(
                             forTheme: theme,
-                            preferSubscribedRatio: settings.preferSubscribedRatio
+                            preferSubscribedRatio: settings.preferSubscribedRatio,
+                            forceRefresh: false,
+                            maxQueries: 1
                         )
                         if !discovered.isEmpty {
                             discoveredThemesCount += 1
                         }
+                    } catch DomainError.quotaExceeded {
+                        syncActivityTracker.appendLog(
+                            stage: "Discovery",
+                            message: "Daily YouTube search quota reached; skipping remaining discovery themes.",
+                            isError: true
+                        )
+                        break
+                    } catch is CancellationError {
+                        throw CancellationError()
                     } catch {
                         syncActivityTracker.appendLog(
                             stage: "Discovery",
@@ -1642,10 +1768,12 @@ final class AppContainer {
         fetchFreshFromYouTube: Bool = true
     ) async {
         guard !isShutDown else { return }
+        // Queue after any active sync/regeneration instead of silently dropping the user's regeneration request.
         if let existingTask = inFlightGuideSyncTask {
-            try? await existingTask.value
-            return
+            _ = try? await existingTask.value
+            guard !isShutDown, !Task.isCancelled else { return }
         }
+        let token = UUID()
         let task = Task<Void, Error> { @MainActor [weak self] in
             guard let self else { return }
             await self.performRegenerateGuideAction(
@@ -1653,8 +1781,14 @@ final class AppContainer {
                 fetchFreshFromYouTube: fetchFreshFromYouTube
             )
         }
+        inFlightGuideSyncToken = token
         inFlightGuideSyncTask = task
-        defer { inFlightGuideSyncTask = nil }
+        defer {
+            if inFlightGuideSyncToken == token {
+                inFlightGuideSyncTask = nil
+                inFlightGuideSyncToken = nil
+            }
+        }
         try? await task.value
     }
 
@@ -1858,6 +1992,13 @@ final class AppContainer {
                                 discThemesUpdated += 1
                                 newlyFetchedCount += discovered.count
                             }
+                        } catch DomainError.quotaExceeded {
+                            syncActivityTracker.appendLog(
+                                stage: "Discovery",
+                                message: "Daily YouTube search quota reached; skipping remaining themes.",
+                                isError: true
+                            )
+                            break
                         } catch {
                             syncActivityTracker.appendLog(
                                 stage: "Discovery",
@@ -1906,6 +2047,10 @@ final class AppContainer {
         }
         if regenSettings.autoRouteFeedVideosToThemes {
             if fetchFreshFromYouTube && isGeminiRoutingConfiguredAndEnabled {
+                await cancelAndAwaitBackgroundGeminiTasks()
+                guard !isShutDown, !Task.isCancelled else { return }
+                beginGeminiRunActivity()
+                defer { endGeminiRunActivity() }
                 let scopedIds = targetTheme.flatMap { SpecialThemeIDs.isExcludedFromSmartTopicRouting($0.themeId) ? nil : Set([$0.themeId]) }
                 let hybridSummary = (try? await HybridSmartThemeRouter().routeAndPersist(
                     in: store,
@@ -1919,7 +2064,6 @@ final class AppContainer {
                 lastGeminiRunAt = regenNow
                 lastGeminiSummary = Self.formatGeminiSummary(hybridSummary)
                 lastGeminiError = hybridSummary.lastError
-                await refreshGeminiSettingsSnapshot()
             } else {
                 let routedCount = (try? await SmartThemeRouter().routeAndPersist(in: store, now: regenNow)) ?? 0
                 feedSyncStatus.routedVideoCount = routedCount
@@ -2284,6 +2428,7 @@ final class AppContainer {
             onGuideDidChange: { [weak self] in
                 guard let self else { return }
                 await self.guideViewModel.loadGuide(ensureSchedule: false)
+                await self.refreshGeminiSettingsSnapshot()
                 self.syncNativeAudioEngineState()
                 self.prefetchSponsorBlockInBackground()
                 self.markLocalScheduleMutationAndPublishSnapshot()
@@ -2569,17 +2714,54 @@ final class AppContainer {
 
     // MARK: - Optional Google Gemini Decisions Routing
 
+    private func beginGeminiRunActivity() {
+        activeGeminiRunCount += 1
+        isGeminiRoutingInProgress = true
+    }
+
+    private func endGeminiRunActivity() {
+        activeGeminiRunCount = max(0, activeGeminiRunCount - 1)
+        isGeminiRoutingInProgress = activeGeminiRunCount > 0
+        Task { @MainActor [weak self] in
+            await self?.refreshGeminiSettingsSnapshot()
+        }
+    }
+
+    private func cancelAndAwaitBackgroundGeminiTasks() async {
+        geminiRoutingDebounceTask?.cancel()
+        geminiRoutingDebounceTask = nil
+        geminiRoutingGeneration &+= 1
+        let activeRouting = geminiRoutingTask
+        let activeDedup = geminiStoryDedupTask
+        activeRouting?.cancel()
+        activeDedup?.cancel()
+        if let activeRouting { _ = await activeRouting.value }
+        if let activeDedup { _ = await activeDedup.value }
+    }
+
     func refreshGeminiSettingsSnapshot() async {
+        geminiSnapshotGeneration &+= 1
+        let gen = geminiSnapshotGeneration
+
         let settings = (try? await store.fetchCurationSettings()) ?? guideViewModel.settings
-        let hasKey = geminiKeyStore.hasAPIKey()
-        let masked = geminiKeyStore.maskedAPIKeySummary()
-        let sourceLabel = geminiKeyStore.activeStorageSourceLabel()
         let dateKey = GeminiDecisionsClient.quotaDateKey(for: Date())
         let dailyUsage = (try? await store.fetchGeminiDailyUsage(dateKey: dateKey)) ?? GeminiDailyUsage(dateKey: dateKey)
+        let recent30 = (try? await store.fetchRecentGeminiUsage(limitDays: 30)) ?? []
+        let cost30Days = recent30.reduce(0.0) { $0 + $1.effectiveEstimatedCostUSD }
+        let tokens30Days = recent30.reduce(0) { $0 + $1.inputTokens }
+        let requests30Days = recent30.reduce(0) { $0 + $1.requestCount }
         let cachedCount = (try? await store.countGeminiRoutingCacheEntries()) ?? 0
         let allSmart = (try? await store.fetchAllSmartThemeAssignments()) ?? []
         let activeGeminiCount = allSmart.filter { $0.source.isGeminiBacked }.count
         let breaker = await geminiClient.circuitBreakerState()
+
+        // Guard against stale async snapshot overwrites after awaits.
+        guard geminiSnapshotGeneration == gen, !isShutDown else { return }
+
+        // Read synchronous live key/status properties AFTER awaits so UI never flashes stale values.
+        let hasKey = geminiKeyStore.hasAPIKey()
+        let masked = geminiKeyStore.maskedAPIKeySummary()
+        let sourceLabel = geminiKeyStore.activeStorageSourceLabel()
 
         geminiSettingsSnapshot = GeminiRoutingSettingsSnapshot(
             hasAPIKey: hasKey,
@@ -2592,6 +2774,11 @@ final class AppContainer {
             lastError: lastGeminiError,
             requestsUsedToday: dailyUsage.requestCount,
             dailyRequestBudget: settings.geminiDailyRequestBudget,
+            estimatedCostTodayUSD: dailyUsage.effectiveEstimatedCostUSD,
+            dailyCostCapUSD: settings.geminiDailyCostCapUSD,
+            estimatedCost30DaysUSD: cost30Days,
+            inputTokens30Days: tokens30Days,
+            requests30Days: requests30Days,
             inputTokensToday: dailyUsage.inputTokens,
             cachedTokensToday: dailyUsage.cachedTokens,
             cacheHitsToday: dailyUsage.cacheHits,
@@ -2613,6 +2800,7 @@ final class AppContainer {
     }
 
     func clearGeminiAPIKey() async throws {
+        await cancelAndAwaitBackgroundGeminiTasks()
         try geminiKeyStore.deleteAPIKey()
         await geminiClient.resetCircuitBreaker()
         lastGeminiError = nil
@@ -2635,17 +2823,35 @@ final class AppContainer {
         let started = Date()
         let usage = try await geminiClient.validateAPIKey(keyToTest, model: model)
         let elapsedMs = Int((Date().timeIntervalSince(started) * 1000.0).rounded())
+        let estCost = GeminiDecisionsPricing.formattedUSD(
+            GeminiDecisionsPricing.estimatedCostUSD(inputTokens: usage.totalInputTokens, model: model)
+        )
         lastGeminiError = nil
         await refreshGeminiSettingsSnapshot()
-        return "Connected • \(model) responded in \(elapsedMs) ms (\(usage.totalInputTokens) input tokens, 0 output tokens)."
+        return "Connected • \(model) responded in \(elapsedMs) ms (\(usage.totalInputTokens) input tokens, est. \(estCost))."
     }
 
     func clearGeminiRoutingCache() async throws -> Int {
+        await cancelAndAwaitBackgroundGeminiTasks()
         let removed = try await store.deleteAllGeminiRoutingCache()
+        // Re-materialize local non-Gemini assignments so cleared Gemini verdicts don't linger in live channels.
+        let now = Int(Date().timeIntervalSince1970)
+        _ = try? await HybridSmartThemeRouter().routeAndPersist(
+            in: store,
+            now: now,
+            client: nil,
+            thumbnailFetcher: nil,
+            allowNetworkCalls: false
+        )
+        try? await scheduler.ensureRollingSchedule(
+            now: guideViewModel.nowUnix,
+            preservingActiveVideo: currentPreservingActiveVideo()
+        )
+        await guideViewModel.loadGuide(ensureSchedule: false)
         await refreshGeminiSettingsSnapshot()
         syncActivityTracker.appendLog(
             stage: "Gemini Routing",
-            message: "Cleared \(removed) cached Gemini routing decision(s)."
+            message: "Cleared \(removed) cached Gemini decision(s)."
         )
         return removed
     }
@@ -2653,6 +2859,9 @@ final class AppContainer {
     func rerouteWithGeminiNow(themeId: String? = nil, bypassCache: Bool = false) async throws -> String {
         guard !isShutDown else { throw CancellationError() }
         let settings = (try? await store.fetchCurationSettings()) ?? guideViewModel.settings
+        guard settings.autoRouteFeedVideosToThemes else {
+            throw GeminiDecisionsError.invalidRequest("Enable Smart Channel Auto-Routing in Settings → Curation & Feeds first.")
+        }
         guard settings.geminiDecisionsEnabled else {
             throw GeminiDecisionsError.invalidRequest("Enable Gemini Decisions API in Settings → Curation & Feeds first.")
         }
@@ -2660,49 +2869,75 @@ final class AppContainer {
             throw GeminiDecisionsError.apiKeyNotConfigured
         }
 
-        geminiRoutingDebounceTask?.cancel()
-        geminiRoutingDebounceTask = nil
-        geminiRoutingGeneration &+= 1
-        isGeminiRoutingInProgress = true
-        await refreshGeminiSettingsSnapshot()
-        defer {
-            isGeminiRoutingInProgress = false
-            Task { @MainActor [weak self] in
-                await self?.refreshGeminiSettingsSnapshot()
+        // Cancel & await any active background Gemini routing/dedup task so we never double-bill API calls or race SQLite writes.
+        await cancelAndAwaitBackgroundGeminiTasks()
+        guard !isShutDown, !Task.isCancelled else { throw CancellationError() }
+
+        let task = Task<String, Error> { @MainActor [weak self] in
+            guard let self, !self.isShutDown else { throw CancellationError() }
+            self.beginGeminiRunActivity()
+            await self.refreshGeminiSettingsSnapshot()
+            defer { self.endGeminiRunActivity() }
+
+            let now = Int(Date().timeIntervalSince1970)
+            let scopedIds = themeId.map { Set([$0]) }
+            let summary = try await HybridSmartThemeRouter().routeAndPersist(
+                in: self.store,
+                now: now,
+                client: self.geminiClient,
+                thumbnailFetcher: settings.geminiIncludeThumbnails ? self.thumbnailFetcher : nil,
+                targetThemeIds: scopedIds,
+                bypassCache: bypassCache,
+                fallbackRoutingInstructions: StarterThemesCatalog.defaultRoutingInstructionsMap()
+            )
+            guard !self.isShutDown, !Task.isCancelled else { throw CancellationError() }
+
+            let text = Self.formatGeminiSummary(summary)
+            self.lastGeminiRunAt = now
+            self.lastGeminiSummary = text
+            self.lastGeminiError = summary.lastError
+            self.feedSyncStatus.routedVideoCount = summary.totalAssigned
+
+            try? await self.scheduler.ensureRollingSchedule(
+                now: self.guideViewModel.nowUnix,
+                preservingActiveVideo: self.currentPreservingActiveVideo()
+            )
+            guard !self.isShutDown, !Task.isCancelled else { throw CancellationError() }
+
+            let dedupSummary = (try? await GeminiStoryDeduplicator().evaluateSameDayCollisions(
+                in: self.store,
+                now: now,
+                client: self.geminiClient
+            )) ?? StoryDedupRunSummary()
+            guard !self.isShutDown, !Task.isCancelled else { throw CancellationError() }
+
+            if dedupSummary.duplicatePairsFound > 0 {
+                try? await self.scheduler.ensureRollingSchedule(
+                    now: self.guideViewModel.nowUnix,
+                    preservingActiveVideo: self.currentPreservingActiveVideo()
+                )
             }
+            await self.guideViewModel.loadGuide(ensureSchedule: false)
+            self.prefetchSponsorBlockInBackground()
+            self.markLocalScheduleMutationAndPublishSnapshot()
+
+            let finalText = dedupSummary.duplicatePairsFound > 0
+                ? "\(text) • \(dedupSummary.duplicatePairsFound) same-day story dup(s) filtered"
+                : text
+            self.lastGeminiSummary = finalText
+            self.syncActivityTracker.appendLog(
+                stage: "Gemini Routing",
+                message: finalText,
+                isError: summary.lastError != nil && summary.apiCalls == 0
+            )
+            return finalText
         }
-
-        let now = Int(Date().timeIntervalSince1970)
-        let scopedIds = themeId.map { Set([$0]) }
-        let summary = try await HybridSmartThemeRouter().routeAndPersist(
-            in: store,
-            now: now,
-            client: geminiClient,
-            thumbnailFetcher: settings.geminiIncludeThumbnails ? thumbnailFetcher : nil,
-            targetThemeIds: scopedIds,
-            bypassCache: bypassCache,
-            fallbackRoutingInstructions: StarterThemesCatalog.defaultRoutingInstructionsMap()
-        )
-        let text = Self.formatGeminiSummary(summary)
-        lastGeminiRunAt = now
-        lastGeminiSummary = text
-        lastGeminiError = summary.lastError
-        feedSyncStatus.routedVideoCount = summary.totalAssigned
-
-        try? await scheduler.ensureRollingSchedule(
-            now: guideViewModel.nowUnix,
-            preservingActiveVideo: currentPreservingActiveVideo()
-        )
-        await guideViewModel.loadGuide(ensureSchedule: false)
-        prefetchSponsorBlockInBackground()
-        markLocalScheduleMutationAndPublishSnapshot()
-        await refreshGeminiSettingsSnapshot()
-        syncActivityTracker.appendLog(
-            stage: "Gemini Routing",
-            message: text,
-            isError: summary.lastError != nil && summary.apiCalls == 0
-        )
-        return text
+        geminiRoutingTask = Task { _ = try? await task.value }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 
     func scheduleBackgroundGeminiRouting(themeIds: Set<String>?, debounceSec: TimeInterval) {
@@ -2733,30 +2968,23 @@ final class AppContainer {
     }
 
     private func runBackgroundGeminiRouting(targetThemeIds: Set<String>?) async {
-        guard !isShutDown,
-              inFlightGuideSyncTask == nil,
-              isGeminiRoutingConfiguredAndEnabled else {
+        guard !isShutDown, isGeminiRoutingConfiguredAndEnabled else {
             return
         }
-        geminiRoutingGeneration &+= 1
-        let gen = geminiRoutingGeneration
-        let previous = geminiRoutingTask
+        let previousRouting = geminiRoutingTask
+        let previousGuide = inFlightGuideSyncTask
         let task = Task { @MainActor [weak self] in
-            _ = await previous?.value
-            guard let self, !self.isShutDown, !Task.isCancelled, self.geminiRoutingGeneration == gen else {
+            _ = await previousRouting?.value
+            _ = try? await previousGuide?.value
+            guard let self, !self.isShutDown, !Task.isCancelled else {
                 return
             }
             let settings = (try? await self.store.fetchCurationSettings()) ?? self.guideViewModel.settings
-            guard settings.autoRouteFeedVideosToThemes && settings.geminiDecisionsEnabled else { return }
+            guard settings.autoRouteFeedVideosToThemes && settings.geminiDecisionsEnabled && self.geminiKeyStore.hasAPIKey() else { return }
 
-            self.isGeminiRoutingInProgress = true
+            self.beginGeminiRunActivity()
             await self.refreshGeminiSettingsSnapshot()
-            defer {
-                self.isGeminiRoutingInProgress = false
-                Task { @MainActor [weak self] in
-                    await self?.refreshGeminiSettingsSnapshot()
-                }
-            }
+            defer { self.endGeminiRunActivity() }
 
             let now = Int(Date().timeIntervalSince1970)
             let beforeFingerprint = self.currentScheduleFingerprint()
@@ -2793,6 +3021,28 @@ final class AppContainer {
                         isError: summary.lastError != nil && summary.apiCalls == 0
                     )
                 }
+
+                // Follow up with same-day cross-provider story deduplication using Gemini Decisions.
+                if settings.avoidDuplicateStoriesSameDay {
+                    let dedup = (try? await GeminiStoryDeduplicator().evaluateSameDayCollisions(
+                        in: self.store,
+                        now: now,
+                        client: self.geminiClient
+                    )) ?? StoryDedupRunSummary()
+                    guard !self.isShutDown, !Task.isCancelled else { return }
+                    if dedup.duplicatePairsFound > 0 {
+                        try? await self.scheduler.ensureRollingSchedule(
+                            now: self.guideViewModel.nowUnix,
+                            preservingActiveVideo: self.currentPreservingActiveVideo()
+                        )
+                        await self.guideViewModel.loadGuide(ensureSchedule: false)
+                        self.markLocalScheduleMutationAndPublishSnapshot()
+                        self.syncActivityTracker.appendLog(
+                            stage: "Gemini Story Dedup",
+                            message: "Filtered \(dedup.duplicatePairsFound) same-day duplicate story pair(s) (\(dedup.pairsEvaluated) checked, est. \(GeminiDecisionsPricing.formattedUSD(dedup.estimatedCostUSD)))."
+                        )
+                    }
+                }
             } catch is CancellationError {
                 return
             } catch {
@@ -2816,7 +3066,8 @@ final class AppContainer {
             "\(summary.apiCalls) API call(s)"
         ]
         if summary.totalInputTokens > 0 {
-            parts.append("\(summary.totalInputTokens.formatted()) input tok")
+            let costText = GeminiDecisionsPricing.formattedUSD(summary.estimatedCostUSD)
+            parts.append("\(summary.totalInputTokens.formatted()) tok (est. \(costText))")
         }
         if let err = summary.lastError, !err.isEmpty {
             parts.append("fallback: \(err)")
@@ -2824,8 +3075,57 @@ final class AppContainer {
         return parts.joined(separator: " • ")
     }
 
+    func scheduleBackgroundGeminiStoryDedup(debounceSec: TimeInterval = 5.0) {
+        guard !isShutDown,
+              guideViewModel.settings.avoidDuplicateStoriesSameDay,
+              isGeminiRoutingConfiguredAndEnabled else {
+            return
+        }
+        geminiStoryDedupTask?.cancel()
+        let delayNanos = UInt64(max(0.5, debounceSec) * 1_000_000_000.0)
+        geminiStoryDedupTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: delayNanos)
+            } catch {
+                return
+            }
+            guard let self, !self.isShutDown, !Task.isCancelled else { return }
+            // Serialize after any active Gemini routing pass so story dedup never runs concurrently with routing.
+            if let activeRouting = self.geminiRoutingTask {
+                _ = await activeRouting.value
+                guard !self.isShutDown, !Task.isCancelled else { return }
+            }
+            let now = Int(Date().timeIntervalSince1970)
+            let dedup = (try? await GeminiStoryDeduplicator().evaluateSameDayCollisions(
+                in: self.store,
+                now: now,
+                client: self.geminiClient
+            )) ?? StoryDedupRunSummary()
+            guard !self.isShutDown, !Task.isCancelled else { return }
+            if dedup.apiCalls > 0 {
+                await self.refreshGeminiSettingsSnapshot()
+            }
+            if dedup.duplicatePairsFound > 0 {
+                let beforeFingerprint = self.currentScheduleFingerprint()
+                try? await self.scheduler.ensureRollingSchedule(
+                    now: self.guideViewModel.nowUnix,
+                    preservingActiveVideo: self.currentPreservingActiveVideo()
+                )
+                guard !self.isShutDown, !Task.isCancelled else { return }
+                await self.guideViewModel.loadGuide(ensureSchedule: false)
+                if beforeFingerprint != self.currentScheduleFingerprint() {
+                    self.markLocalScheduleMutationAndPublishSnapshot()
+                }
+                self.syncActivityTracker.appendLog(
+                    stage: "Gemini Story Dedup",
+                    message: "Swapped out \(dedup.duplicatePairsFound) same-day duplicate story match(es) (\(dedup.pairsEvaluated) checked, est. \(GeminiDecisionsPricing.formattedUSD(dedup.estimatedCostUSD)))."
+                )
+            }
+        }
+    }
+
     private func handleBackgroundFeedsSynced(summary: FeedSyncSummary) async {
-        guard !isShutDown, !Task.isCancelled else { return }
+        guard !isShutDown, !Task.isCancelled, inFlightGuideSyncTask == nil else { return }
         let now = Int(Date().timeIntervalSince1970)
         _ = try? await StarterThemesCatalog.ensureSmartFeedChannelsOnce(
             in: store,
@@ -2833,11 +3133,13 @@ final class AppContainer {
             includeWatchLater: summary.watchLaterCount > 0,
             now: now
         )
+        guard !isShutDown, !Task.isCancelled else { return }
         let settings = (try? await store.fetchCurationSettings()) ?? CurationSettings()
         var routedCount = 0
         if settings.autoRouteFeedVideosToThemes {
             routedCount = (try? await SmartThemeRouter().routeAndPersist(in: store, now: now)) ?? 0
         }
+        guard !isShutDown, !Task.isCancelled else { return }
         var updatedStatus = await feedSyncService.status()
         updatedStatus.routedVideoCount = routedCount
         feedSyncStatus = updatedStatus
@@ -2905,37 +3207,45 @@ final class AppContainer {
         let auth = self.authService
         let api = self.apiClient
         let shouldRoute = guideViewModel.settings.autoRouteFeedVideosToThemes
+        let previousCommit = relatedVideosCommitTask
         relatedVideosCommitTask = Task { [weak self] in
+            _ = await previousCommit?.value
+            guard !Task.isCancelled else { return }
             let now = Int(Date().timeIntervalSince1970)
             let videoIds = stubs.map(\.videoId)
             if await auth.isSignedIn() {
                 _ = try? await api.enrichUncachedVideos(videoIds: videoIds)
             }
+            guard !Task.isCancelled else { return }
             let existingVideos = (try? await db.fetchVideos(ids: videoIds)) ?? []
-            var playableIds = Set(existingVideos.filter { $0.rawDurationSec > 0 && !$0.isUnavailable }.map(\.videoId))
+            let existingVideoIds = Set(existingVideos.map(\.videoId))
+            var playableIds = Set(existingVideos.filter { $0.rawDurationSec > 0 && !$0.isUnavailable && !$0.isDismissed }.map(\.videoId))
 
-            // Zero-OAuth fallback for unenriched stubs that already include duration + channelId.
+            // Zero-OAuth fallback ONLY for absent video IDs (never resurrect `isUnavailable` or `isDismissed` tombstones!).
             var fallbackChannels: [Channel] = []
+            var seenFallbackChIds: Set<String> = []
             var fallbackVideos: [Video] = []
-            for stub in stubs where !playableIds.contains(stub.videoId) {
+            for stub in stubs where !existingVideoIds.contains(stub.videoId) {
                 guard let channelId = stub.channelId, !channelId.isEmpty,
                       let duration = stub.durationSec, duration >= 60 else {
                     continue
                 }
-                fallbackChannels.append(
-                    Channel(
-                        channelId: channelId,
-                        title: stub.channelTitle ?? channelId,
-                        isSubscribed: false,
-                        isBlocked: false
+                if seenFallbackChIds.insert(channelId).inserted {
+                    fallbackChannels.append(
+                        Channel(
+                            channelId: channelId,
+                            title: stub.channelTitle ?? channelId,
+                            isSubscribed: false,
+                            isBlocked: false
+                        )
                     )
-                )
+                }
                 fallbackVideos.append(
                     Video(
                         videoId: stub.videoId,
                         channelId: channelId,
                         title: stub.title,
-                        publishedAt: now - 3 * 86_400,
+                        publishedAt: 0,
                         rawDurationSec: duration,
                         effectiveDurationSec: duration,
                         viewCount: stub.viewCount ?? 0,
@@ -2945,16 +3255,12 @@ final class AppContainer {
                 )
                 playableIds.insert(stub.videoId)
             }
+            guard !Task.isCancelled else { return }
             if !fallbackChannels.isEmpty {
-                let existingChannels = (try? await db.fetchAllChannels()) ?? []
-                let existingChIds = Set(existingChannels.map(\.channelId))
-                let newChannels = fallbackChannels.filter { !existingChIds.contains($0.channelId) }
-                if !newChannels.isEmpty {
-                    try? await db.upsertChannels(newChannels)
-                }
+                try? await db.insertChannelsIfAbsent(fallbackChannels)
             }
             if !fallbackVideos.isEmpty {
-                try? await db.upsertVideos(fallbackVideos)
+                try? await db.insertVideosIfAbsent(fallbackVideos)
             }
 
             let signals = stubs.compactMap { stub -> FeedSignal? in
@@ -2967,17 +3273,18 @@ final class AppContainer {
                     seenAt: now
                 )
             }
-            guard !signals.isEmpty else { return }
+            guard !signals.isEmpty, !Task.isCancelled else { return }
             try? await db.upsertFeedSignals(signals)
-            if shouldRoute {
+            if shouldRoute && !Task.isCancelled {
                 _ = try? await SmartThemeRouter().routeAndPersist(in: db, now: now)
             }
             await MainActor.run {
-                self?.syncActivityTracker.appendLog(
+                guard let self, !self.isShutDown else { return }
+                self.syncActivityTracker.appendLog(
                     stage: "Up Next Discovery",
                     message: "Learned \(signals.count) related videos from watched video \(sourceVideoId)."
                 )
-                self?.scheduleBackgroundGeminiRouting(themeIds: nil, debounceSec: 3.0)
+                self.scheduleBackgroundGeminiRouting(themeIds: nil, debounceSec: 3.0)
             }
         }
     }
@@ -3120,16 +3427,27 @@ final class AppContainer {
             merged.estimatedLUFS = liveSnap.estimatedLUFS
         }
         await guideViewModel.handleTelemetry(merged)
-        if merged.isPlaying,
-           !activeId.isEmpty,
-           pendingRelatedVideosBySourceId[activeId] != nil,
-           !committedRelatedSourceIds.contains(activeId) {
+        if merged.isPlaying, !activeId.isEmpty {
             let duration = merged.durationSec > 0
                 ? merged.durationSec
                 : Double(max(0, guideViewModel.activeSlot?.video.rawDurationSec ?? 0))
             let ratio = duration > 0 ? (merged.currentTimeSec / duration) : 0
-            if ratio >= 0.50 || merged.currentTimeSec >= 180 {
+
+            if pendingRelatedVideosBySourceId[activeId] != nil,
+               !committedRelatedSourceIds.contains(activeId),
+               (ratio >= 0.50 || merged.currentTimeSec >= 180) {
                 commitHarvestedRelatedVideosIfReady(for: activeId)
+            }
+
+            if guideViewModel.settings.avoidDuplicateStoriesSameDay,
+               !storyDedupTriggeredVideoIds.contains(activeId),
+               (ratio >= 0.25 || merged.currentTimeSec >= 120) {
+                storyDedupTriggeredVideoIds.insert(activeId)
+                if storyDedupTriggeredVideoIds.count > 256 {
+                    storyDedupTriggeredVideoIds.removeAll()
+                    storyDedupTriggeredVideoIds.insert(activeId)
+                }
+                scheduleBackgroundGeminiStoryDedup(debounceSec: 5.0)
             }
         }
     }
@@ -3640,62 +3958,88 @@ final class AppContainer {
 
     private func pollRSSOnce() async {
         guard !isShutDown, !Task.isCancelled, inFlightGuideSyncTask == nil else { return }
-        var channels = (try? await store.fetchSubscribedChannels()) ?? []
+        let pollNow = Int(Date().timeIntervalSince1970)
+        let pollSettings = (try? await store.fetchCurationSettings()) ?? CurationSettings()
+        let staleCutoff = pollNow - max(300, pollSettings.rssPollIntervalSec - 60)
+
+        var channels = ((try? await store.fetchSubscribedChannels()) ?? []).filter {
+            !$0.isBlocked && $0.channelId.hasPrefix("UC") && $0.channelId != YouTubeDataAPIClient.unavailablePlaceholderChannelId
+        }
         var existingIds = Set(channels.map(\.channelId))
         let themeAssigned = (try? await store.fetchAllThemeAssignedChannels()) ?? []
-        for ch in themeAssigned where existingIds.insert(ch.channelId).inserted {
+        for ch in themeAssigned
+        where !ch.isBlocked
+            && ch.channelId.hasPrefix("UC")
+            && ch.channelId != YouTubeDataAPIClient.unavailablePlaceholderChannelId
+            && existingIds.insert(ch.channelId).inserted {
             channels.append(ch)
         }
-        let pollSettings = (try? await store.fetchCurationSettings()) ?? CurationSettings()
         if pollSettings.pollImplicitFavoriteCreators && pollSettings.preferSubscribedRatio < 1.0 {
             let implicitFavorites = (try? await ImplicitCreatorTracker().findImplicitFavoriteChannels(
                 in: store,
-                now: Int(Date().timeIntervalSince1970)
+                now: pollNow
             )) ?? []
-            for fav in implicitFavorites where existingIds.insert(fav.channelId).inserted {
+            for fav in implicitFavorites
+            where !fav.isBlocked
+                && fav.channelId.hasPrefix("UC")
+                && fav.channelId != YouTubeDataAPIClient.unavailablePlaceholderChannelId
+                && existingIds.insert(fav.channelId).inserted {
                 channels.append(fav)
             }
         }
+        // Respect persisted `lastPolledAt` and poll stalest channels first so cold starts & HTTP 429 never hammer fresh/early channels.
+        channels = channels
+            .filter { ($0.lastPolledAt ?? 0) <= staleCutoff }
+            .sorted { lhs, rhs in
+                let lPolled = lhs.lastPolledAt ?? 0
+                let rPolled = rhs.lastPolledAt ?? 0
+                if lPolled != rPolled { return lPolled < rPolled }
+                return lhs.channelId < rhs.channelId
+            }
         guard !channels.isEmpty else { return }
         guard !isShutDown, !Task.isCancelled else { return }
         let results = await rssPoller.pollChannels(channels)
         lastRSSPollCompletedAt = Int(Date().timeIntervalSince1970)
         guard !isShutDown, !Task.isCancelled else { return }
 
+        let channelsById = Dictionary(uniqueKeysWithValues: channels.map { ($0.channelId, $0) })
+        var rssMetadataUpdates: [(channelId: String, etag: String?, lastModified: String?, lastPolledAt: Int)] = []
+        rssMetadataUpdates.reserveCapacity(results.count)
         var candidateStubIds: [String] = []
         var seenStubIds: Set<String> = []
         for result in results {
             guard !isShutDown, !Task.isCancelled else { return }
             switch result.status {
             case .updated(let stubs, let etag, let lastModified):
-                try? await store.updateChannelRSSMetadata(
+                rssMetadataUpdates.append((
                     channelId: result.channelId,
                     etag: etag,
                     lastModified: lastModified,
                     lastPolledAt: result.polledAt
-                )
+                ))
                 for stub in stubs where seenStubIds.insert(stub.videoId).inserted {
                     candidateStubIds.append(stub.videoId)
                 }
             case .notModified:
-                if let existing = channels.first(where: { $0.channelId == result.channelId }) {
-                    try? await store.updateChannelRSSMetadata(
+                if let existing = channelsById[result.channelId] {
+                    rssMetadataUpdates.append((
                         channelId: result.channelId,
                         etag: existing.rssETag,
                         lastModified: existing.rssLastModified,
                         lastPolledAt: result.polledAt
-                    )
+                    ))
                 }
             case .failed:
                 break
             }
         }
+        if !rssMetadataUpdates.isEmpty {
+            try? await store.updateChannelRSSMetadataBatch(rssMetadataUpdates)
+        }
 
         guard !candidateStubIds.isEmpty, !isShutDown, !Task.isCancelled else { return }
         let existingVideos = (try? await store.fetchVideos(ids: candidateStubIds)) ?? []
         let nowUnix = Int(Date().timeIntervalSince1970)
-        // Exclude already-enriched, unavailable, or recently-checked live/upcoming videos so
-        // no-op RSS polls do not trigger pointless API checks or poison the Guide Snapshot watermark.
         let skipIds = Set(existingVideos.compactMap { video -> String? in
             if video.rawDurationSec > 0 || video.isUnavailable {
                 return video.videoId
@@ -3706,7 +4050,7 @@ final class AppContainer {
             }
             return nil
         })
-        let newVideoIds = candidateStubIds.filter { !skipIds.contains($0) }
+        let newVideoIds = Array(candidateStubIds.filter { !skipIds.contains($0) }.prefix(500))
 
         guard !newVideoIds.isEmpty, !isShutDown, !Task.isCancelled, await authService.isSignedIn() else {
             return
@@ -3773,6 +4117,9 @@ final class AppContainer {
         // evicted or changed scheduled slots, preventing no-op polls from blocking peer sync.
         if beforeFingerprint != afterFingerprint {
             markLocalScheduleMutationAndPublishSnapshot()
+        }
+        if syncedCount > 0 {
+            scheduleBackgroundGeminiStoryDedup(debounceSec: 6.0)
         }
     }
 

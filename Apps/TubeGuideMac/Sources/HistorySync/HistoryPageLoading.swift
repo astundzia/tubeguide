@@ -210,6 +210,7 @@ internal enum HistoryPageScripts: Sendable {
             const context = ytcfg && typeof ytcfg.get === 'function' ? ytcfg.get('INNERTUBE_CONTEXT') : null;
             const authUser = (ytcfg && typeof ytcfg.get === 'function' ? ytcfg.get('SESSION_INDEX') : null) ?? '0';
             const visitorData = ytcfg && typeof ytcfg.get === 'function' ? ytcfg.get('VISITOR_DATA') : null;
+            const pageId = ytcfg && typeof ytcfg.get === 'function' ? ytcfg.get('DELEGATED_SESSION_ID') : null;
             const clientName = (ytcfg && typeof ytcfg.get === 'function' ? ytcfg.get('INNERTUBE_CONTEXT_CLIENT_NAME') : null) ?? 1;
             const clientVersion = (ytcfg && typeof ytcfg.get === 'function' ? ytcfg.get('INNERTUBE_CLIENT_VERSION') : null)
                 || (context && context.client && context.client.clientVersion)
@@ -237,6 +238,7 @@ internal enum HistoryPageScripts: Sendable {
                         };
                         if (clientVersion) headers['X-Youtube-Client-Version'] = String(clientVersion);
                         if (visitorData) headers['X-Goog-Visitor-Id'] = String(visitorData);
+                        if (pageId) headers['X-Goog-PageId'] = String(pageId);
 
                         const resp = await fetch(`/youtubei/v1/browse?key=${encodeURIComponent(apiKey)}`, {
                             method: 'POST',

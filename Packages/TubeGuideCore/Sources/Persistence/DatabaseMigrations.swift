@@ -301,6 +301,43 @@ internal enum DatabaseMigrator {
                 );
                 """
             ]
+        ),
+        DatabaseMigration(
+            version: 8,
+            name: "gemini_cost_and_video_language_v8",
+            statements: [
+                "ALTER TABLE gemini_usage_ledger ADD COLUMN estimated_cost_usd REAL NOT NULL DEFAULT 0.0;",
+                "UPDATE gemini_usage_ledger SET estimated_cost_usd = (CAST(input_tokens AS REAL) / 1000000.0) * 0.10 WHERE input_tokens > 0 AND estimated_cost_usd = 0.0;",
+                "ALTER TABLE videos ADD COLUMN language_code TEXT;",
+                """
+                CREATE TABLE IF NOT EXISTS gemini_story_pairs (
+                    video_id_a              TEXT NOT NULL REFERENCES videos(video_id) ON DELETE CASCADE,
+                    video_id_b              TEXT NOT NULL REFERENCES videos(video_id) ON DELETE CASCADE,
+                    model                   TEXT NOT NULL,
+                    is_same_story           INTEGER NOT NULL CHECK (is_same_story IN (0, 1)),
+                    probability             REAL NOT NULL,
+                    confidence              REAL NOT NULL,
+                    evaluated_at            INTEGER NOT NULL,
+                    PRIMARY KEY (video_id_a, video_id_b, model)
+                );
+                """,
+                "CREATE INDEX IF NOT EXISTS idx_gemini_story_pairs_b ON gemini_story_pairs(video_id_b, model);",
+                "CREATE INDEX IF NOT EXISTS idx_gemini_story_pairs_evaluated_at ON gemini_story_pairs(evaluated_at);"
+            ]
+        ),
+        DatabaseMigration(
+            version: 9,
+            name: "gemini_authenticity_filter_and_perf_indexes_v9",
+            statements: [
+                "ALTER TABLE gemini_routing_cache ADD COLUMN authenticity_prob REAL;",
+                "UPDATE gemini_usage_ledger SET estimated_cost_usd = (CAST(input_tokens AS REAL) / 1000000.0) * 0.10 WHERE input_tokens > 0 AND estimated_cost_usd < (CAST(input_tokens AS REAL) / 1000000.0) * 0.05;",
+                "CREATE INDEX IF NOT EXISTS idx_gemini_routing_cache_auth ON gemini_routing_cache(model, authenticity_prob, video_id, evaluated_at) WHERE authenticity_prob IS NOT NULL;",
+                "CREATE INDEX IF NOT EXISTS idx_gemini_story_pairs_model_eval ON gemini_story_pairs(model, evaluated_at);",
+                "CREATE INDEX IF NOT EXISTS idx_video_interactions_recorded_at ON video_interactions(recorded_at DESC, video_id ASC);",
+                "DROP INDEX IF EXISTS idx_video_interactions_channel;",
+                "CREATE INDEX IF NOT EXISTS idx_smart_theme_assignments_assigned_at ON smart_theme_assignments(assigned_at);",
+                "CREATE INDEX IF NOT EXISTS idx_theme_channels_channel_id ON theme_channels(channel_id, theme_id);"
+            ]
         )
     ]
 

@@ -125,16 +125,22 @@ public enum ConfigConstants {
     public static let geminiMaxRetries: Int = 3
     /// Maximum videos packed into a single batched text Decisions request.
     public static let geminiMaxVideosPerBatch: Int = 12
+    /// Maximum videos packed into a single multimodal (thumbnail + text) Decisions request.
+    public static let geminiMaxVideosPerMultimodalBatch: Int = 4
     /// Maximum questions packed into a single batched text Decisions request.
     public static let geminiMaxQuestionsPerBatch: Int = 400
     /// Default daily request budget cap for Gemini Decisions calls.
     public static let geminiDefaultDailyRequestBudget: Int = 150
+    /// Default daily estimated spend cap in USD for Gemini Decisions calls (`0` = no dollar cap).
+    public static let geminiDefaultDailyCostCapUSD: Double = 0.25
+    /// Standard Google Gemini Developer API paid-tier input price per 1,000,000 tokens (USD; 0 output tokens).
+    public static let geminiStandardInputCostPerMillionUSD: Double = 0.10
     /// Default max candidate videos evaluated per routing run.
     public static let geminiDefaultMaxCandidatesPerRun: Int = 40
     /// Default minimum calibrated `noul` probability required for primary channel assignment.
     public static let geminiDefaultMinProbability: Double = 0.65
-    /// Minimum `noul` confidence for accepting primary Gemini channel match.
-    public static let geminiMinModelConfidence: Double = 0.55
+    /// Minimum `noul` confidence for accepting primary Gemini channel match (`noul` confidence is `max(p, 1 - p)`).
+    public static let geminiMinModelConfidence: Double = 0.50
     /// Local `SmartThemeRouter` score at or above which `.hybrid` skips calling Gemini.
     public static let geminiLocalFastAcceptConfidence: Double = 0.78
     /// Minimum probability required for secondary theme assignment (slot 2 of `maxThemesPerVideo`).
@@ -153,8 +159,14 @@ public enum ConfigConstants {
     public static let geminiLocalRejectMaxProbability: Double = 0.35
     /// Minimum confidence required for Gemini to veto a weak local match.
     public static let geminiLocalRejectMinConfidence: Double = 0.65
-    /// Minimum expected score on the 0..3 quality rubric to accept unsubscribed/tag videos when quality filtering is on.
-    public static let geminiQualityMinScore: Double = 1.5
+    /// Minimum expected score on the 0..3 quality rubric to accept unsubscribed/tag videos when quality filtering is on
+    /// (0.85 blocks Level 0 spam/slop while preserving Level 1 casual watches).
+    public static let geminiQualityMinScore: Double = 0.85
+    /// Minimum calibrated authenticity probability (`noul`) required to accept a video as real/human-made
+    /// (below 0.30 means >= 70% negative confidence that the video is AI-generated slop or fabricated crime).
+    public static let geminiMinAuthenticityProbability: Double = 0.30
+    /// Retention TTL (seconds) for safety-blocked single-video sentinel rows (7 days) so they don't poison batches every sync.
+    public static let geminiBlockedVideoCacheTTLSec: Int = 7 * 86_400
     /// Maximum character length for per-theme custom AI routing instructions.
     public static let geminiMaxRoutingInstructionsLength: Int = 600
     /// Retention TTL (seconds) for cached positive Gemini decisions (90 days).

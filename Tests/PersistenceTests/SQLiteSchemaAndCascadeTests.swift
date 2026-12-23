@@ -34,10 +34,10 @@ struct SQLiteSchemaAndCascadeTests {
         #expect(FileManager.default.fileExists(atPath: dbURL.path))
         #expect(try await store.journalMode().lowercased() == "wal")
         #expect(try await store.foreignKeysEnabled() == true)
-        #expect(DatabaseMigrator.latestVersion == 7)
+        #expect(DatabaseMigrator.latestVersion == 9)
         #expect(try await store.schemaVersion() == DatabaseMigrator.latestVersion)
 
-        // Verify all 20 tables exist
+        // Verify all 21 tables exist
         let expectedTables = [
             "channels",
             "themes",
@@ -58,7 +58,8 @@ struct SQLiteSchemaAndCascadeTests {
             "smart_theme_assignments",
             "video_interactions",
             "gemini_routing_cache",
-            "gemini_usage_ledger"
+            "gemini_usage_ledger",
+            "gemini_story_pairs"
         ]
         for table in expectedTables {
             let found = try await store.queryScalarString(
@@ -67,7 +68,7 @@ struct SQLiteSchemaAndCascadeTests {
             #expect(found == table, "Expected table '\(table)' to exist")
         }
 
-        // Verify required active performance indexes exist (redundant v1/v2 indexes pruned in v3 & v5)
+        // Verify required active performance indexes exist (redundant indexes pruned in v5 & v9)
         let expectedIndexes = [
             "idx_sponsor_segments_video_id",
             "idx_watch_history_watched_at",
@@ -85,9 +86,13 @@ struct SQLiteSchemaAndCascadeTests {
             "idx_feed_signals_source_seen",
             "idx_feed_signals_seen_at",
             "idx_smart_theme_assignments_theme",
-            "idx_video_interactions_channel",
+            "idx_smart_theme_assignments_assigned_at",
+            "idx_video_interactions_recorded_at",
+            "idx_theme_channels_channel_id",
             "idx_gemini_routing_cache_theme_hash",
-            "idx_gemini_routing_cache_evaluated_at"
+            "idx_gemini_routing_cache_evaluated_at",
+            "idx_gemini_routing_cache_auth",
+            "idx_gemini_story_pairs_model_eval"
         ]
         for idx in expectedIndexes {
             let found = try await store.queryScalarString(
@@ -95,11 +100,11 @@ struct SQLiteSchemaAndCascadeTests {
             )
             #expect(found == idx, "Expected index '\(idx)' to exist")
         }
-        for prunedIdx in ["idx_videos_channel_id", "idx_watch_history_source_pct"] {
+        for prunedIdx in ["idx_videos_channel_id", "idx_watch_history_source_pct", "idx_video_interactions_channel"] {
             let found = try await store.queryScalarString(
                 "SELECT name FROM sqlite_master WHERE type = 'index' AND name = '\(prunedIdx)';"
             )
-            #expect(found == nil, "Expected redundant index '\(prunedIdx)' to be pruned in v5")
+            #expect(found == nil, "Expected redundant index '\(prunedIdx)' to be pruned")
         }
 
         // Seed a channel and verify reopening is idempotent and preserves data
@@ -310,9 +315,13 @@ struct SQLiteSchemaAndCascadeTests {
             "idx_feed_signals_source_seen",
             "idx_feed_signals_seen_at",
             "idx_smart_theme_assignments_theme",
-            "idx_video_interactions_channel",
+            "idx_smart_theme_assignments_assigned_at",
+            "idx_video_interactions_recorded_at",
+            "idx_theme_channels_channel_id",
             "idx_gemini_routing_cache_theme_hash",
-            "idx_gemini_routing_cache_evaluated_at"
+            "idx_gemini_routing_cache_evaluated_at",
+            "idx_gemini_routing_cache_auth",
+            "idx_gemini_story_pairs_model_eval"
         ] {
             let found = try await upgraded.queryScalarString(
                 "SELECT name FROM sqlite_master WHERE type = 'index' AND name = '\(idx)';"
@@ -599,7 +608,7 @@ struct SQLiteSchemaAndCascadeTests {
         }
 
         let store = try SQLiteDatabaseStore(url: dbURL)
-        #expect(try await store.schemaVersion() == 7)
+        #expect(try await store.schemaVersion() == 9)
 
         let legacyTheme = try #require(try await store.fetchTheme(id: "theme-v6"))
         #expect(legacyTheme.topicTags.isEmpty)
@@ -673,7 +682,7 @@ struct SQLiteSchemaAndCascadeTests {
         #expect(pruned == 1)
         #expect(try await store.countGeminiRoutingCacheEntries() == 1)
 
-        // Usage ledger accumulation.
+        // Usage ledger accumulation including estimated_cost_usd (v8).
         let u1 = try await store.recordGeminiUsage(
             dateKey: "2026-12-23",
             requestDelta: 1,
@@ -682,10 +691,12 @@ struct SQLiteSchemaAndCascadeTests {
             cachedTokensDelta: 0,
             cacheHitsDelta: 4,
             errorsDelta: 0,
+            estimatedCostUSDDelta: 0.00015,
             updatedAt: now
         )
         #expect(u1.requestCount == 1)
         #expect(u1.inputTokens == 1500)
+        #expect(abs(u1.estimatedCostUSD - 0.00015) < 0.000001)
         let u2 = try await store.recordGeminiUsage(
             dateKey: "2026-12-23",
             requestDelta: 2,
@@ -694,6 +705,7 @@ struct SQLiteSchemaAndCascadeTests {
             cachedTokensDelta: 0,
             cacheHitsDelta: 10,
             errorsDelta: 1,
+            estimatedCostUSDDelta: 0.00009,
             updatedAt: now + 60
         )
         #expect(u2.requestCount == 3)
@@ -701,6 +713,16 @@ struct SQLiteSchemaAndCascadeTests {
         #expect(u2.inputTokens == 2400)
         #expect(u2.cacheHits == 14)
         #expect(u2.errorsCount == 1)
+        #expect(abs(u2.estimatedCostUSD - 0.00024) < 0.000001)
+
+        // Video language_code persistence & COALESCE preservation when RSS/web upsert omits language_code (v8).
+        var langVideo = TestFixtures.video(id: "vid_gem_1", channelId: "UC_V6_UNSUB", title: "Localized Test", publishedAt: now)
+        langVideo.languageCode = "en-US"
+        try await store.upsertVideo(langVideo)
+        #expect(try await store.fetchVideo(id: "vid_gem_1")?.languageCode == "en")
+        langVideo.languageCode = nil
+        try await store.upsertVideo(langVideo)
+        #expect(try await store.fetchVideo(id: "vid_gem_1")?.languageCode == "en")
 
         // SmartThemeAssignment preserves routing_source/model_name/model_confidence & source-scoped delete.
         try await store.upsertSmartThemeAssignments([
@@ -719,5 +741,86 @@ struct SQLiteSchemaAndCascadeTests {
 
         try await store.purgeAllAccountData()
         #expect(try await store.fetchGeminiDailyUsage(dateKey: "2026-12-23").requestCount == 0)
+    }
+
+    @Test("v7 -> v8 -> v9 migration backfills Gemini cost ledger and fetchGeminiSyntheticFlaggedVideoIds uses latest non-null row per video")
+    func v9CostBackfillAndLatestAuthenticityRowWins() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let dbURL = tempDir.appendingPathComponent("upgrade-v7-to-v9.sqlite", isDirectory: false)
+        let now = 1_760_000_000
+
+        // Seed a v7 database with pre-existing input_tokens (before estimated_cost_usd existed).
+        do {
+            let conn = try SQLiteConnection(path: dbURL.path)
+            try conn.execute("PRAGMA journal_mode = WAL;")
+            try conn.execute("PRAGMA foreign_keys = ON;")
+            for migration in DatabaseMigrator.migrations where migration.version <= 7 {
+                try conn.inTransaction {
+                    for sql in migration.statements {
+                        try conn.execute(sql)
+                    }
+                    try conn.execute("PRAGMA user_version = \(migration.version);")
+                }
+            }
+            try conn.inTransaction {
+                try conn.execute("""
+                    INSERT INTO gemini_usage_ledger (
+                        date_key, request_count, candidates_evaluated, input_tokens,
+                        cached_tokens, cache_hits, errors_count, updated_at
+                    ) VALUES ('2026-12-20', 4, 40, 500000, 0, 12, 0, \(now));
+                    """)
+            }
+        }
+
+        // Open with latest migrator -> v8 + v9 run and backfill estimated_cost_usd ($0.05 for 500k tokens).
+        let store = try SQLiteDatabaseStore(url: dbURL)
+        #expect(try await store.schemaVersion() == 9)
+        let backfilled = try await store.fetchGeminiDailyUsage(dateKey: "2026-12-20")
+        #expect(backfilled.inputTokens == 500_000)
+        #expect(abs(backfilled.estimatedCostUSD - 0.05) < 0.000001)
+
+        // Verify fetchGeminiSyntheticFlaggedVideoIds inspects only the LATEST non-null authenticity_prob per video.
+        try await store.upsertChannel(TestFixtures.channel(id: "UC_AUTH", title: "Crime Channel", isSubscribed: false))
+        try await store.upsertTheme(TestFixtures.theme(id: "t-a", channelNumber: 2, name: "Theme A"))
+        try await store.upsertTheme(TestFixtures.theme(id: "t-b", channelNumber: 4, name: "Theme B"))
+        try await store.upsertVideos([
+            TestFixtures.video(id: "v_healed", channelId: "UC_AUTH", title: "Healed Video", publishedAt: now - 3600),
+            TestFixtures.video(id: "v_fake", channelId: "UC_AUTH", title: "Fake Story", publishedAt: now - 3600),
+            TestFixtures.video(id: "v_expired", channelId: "UC_AUTH", title: "Old Flag", publishedAt: now - 3600)
+        ])
+
+        try await store.upsertGeminiRoutingCache([
+            // Stale low authenticity on t-a, superseded by newer high authenticity on t-b -> NOT flagged!
+            GeminiRoutingCacheEntry(
+                videoId: "v_healed", themeId: "t-a", themeProfileHash: "h1", model: "gemini-decision-2",
+                decision: true, probability: 0.80, confidence: 0.80, qualityScore: 2.0, authenticityProbability: 0.12,
+                evaluatedAt: now - 3600
+            ),
+            GeminiRoutingCacheEntry(
+                videoId: "v_healed", themeId: "t-b", themeProfileHash: "h2", model: "gemini-decision-2",
+                decision: true, probability: 0.85, confidence: 0.85, qualityScore: 2.5, authenticityProbability: 0.91,
+                evaluatedAt: now - 60
+            ),
+            // Latest row is genuinely synthetic -> flagged!
+            GeminiRoutingCacheEntry(
+                videoId: "v_fake", themeId: "t-a", themeProfileHash: "h1", model: "gemini-decision-2",
+                decision: false, probability: 0.75, confidence: 0.75, qualityScore: 0.5, authenticityProbability: 0.18,
+                evaluatedAt: now - 120
+            ),
+            // Expired TTL row -> NOT flagged!
+            GeminiRoutingCacheEntry(
+                videoId: "v_expired", themeId: "t-a", themeProfileHash: "h1", model: "gemini-decision-2",
+                decision: false, probability: 0.70, confidence: 0.70, qualityScore: 0.5, authenticityProbability: 0.10,
+                evaluatedAt: now - (40 * 86_400)
+            )
+        ])
+
+        let flagged = try await store.fetchGeminiSyntheticFlaggedVideoIds(
+            belowAuthenticityProb: 0.30,
+            model: "gemini-decision-2",
+            since: now - (30 * 86_400)
+        )
+        #expect(flagged == ["v_fake"])
     }
 }

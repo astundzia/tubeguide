@@ -85,6 +85,8 @@ public struct YouTubeWebFeedRequest: Sendable, Equatable {
     public var preferredTopicKeywords: [String]
     /// Per-channel zero-quota tag search queries evaluated via same-origin `/youtubei/v1/search`.
     public var tagQueries: [TagFeedQuery]
+    /// Optional ISO-639-1 preferred language code (e.g. `"en"`) passed as `context.client.hl` on tag searches.
+    public var preferredLanguageCode: String?
 
     public init(
         includeHomeFeed: Bool = true,
@@ -96,7 +98,8 @@ public struct YouTubeWebFeedRequest: Sendable, Equatable {
         maxSubscriptionPages: Int = 3,
         maxWatchLaterPages: Int = 2,
         preferredTopicKeywords: [String] = [],
-        tagQueries: [TagFeedQuery] = []
+        tagQueries: [TagFeedQuery] = [],
+        preferredLanguageCode: String? = nil
     ) {
         self.includeHomeFeed = includeHomeFeed
         self.includeSubscriptionsFeed = includeSubscriptionsFeed
@@ -108,6 +111,7 @@ public struct YouTubeWebFeedRequest: Sendable, Equatable {
         self.maxWatchLaterPages = max(0, maxWatchLaterPages)
         self.preferredTopicKeywords = preferredTopicKeywords
         self.tagQueries = tagQueries
+        self.preferredLanguageCode = preferredLanguageCode
     }
 }
 
@@ -260,11 +264,21 @@ internal enum YouTubeFeedScripts: Sendable {
             }
             if (node.continuationItemRenderer) {
                 const ep = node.continuationItemRenderer.continuationEndpoint;
-                const tok = ep && ep.continuationCommand && ep.continuationCommand.token;
-                if (typeof tok === 'string' && tok.length > 0) return tok;
+                const directTok = ep && ep.continuationCommand && ep.continuationCommand.token;
+                if (typeof directTok === 'string' && directTok.length > 0) return directTok;
+                const cmds = ep && ep.commandExecutorCommand && Array.isArray(ep.commandExecutorCommand.commands)
+                    ? ep.commandExecutorCommand.commands
+                    : null;
+                if (cmds) {
+                    for (const cmd of cmds) {
+                        const cmdTok = cmd && cmd.continuationCommand && cmd.continuationCommand.token;
+                        if (typeof cmdTok === 'string' && cmdTok.length > 0) return cmdTok;
+                    }
+                }
             }
             for (const key of Object.keys(node)) {
-                if (key === 'topbar' || key === 'header' || key === 'responseContext' || key === 'trackingParams') {
+                if (key === 'topbar' || key === 'header' || key === 'responseContext' || key === 'trackingParams'
+                    || key === 'richShelfRenderer' || key === 'reloadContinuationData') {
                     continue;
                 }
                 const tok = findContinuationToken(node[key]);
@@ -312,7 +326,8 @@ internal enum YouTubeFeedScripts: Sendable {
             watchLaterPages: [],
             likedVideosPages: [],
             tagFeedPages: [],
-            didFetchWatchLater: false
+            didFetchWatchLater: false,
+            authRequired: false
         };
 
         const ytcfg = window.ytcfg;
@@ -321,11 +336,18 @@ internal enum YouTubeFeedScripts: Sendable {
         const authUser = (ytcfg && typeof ytcfg.get === 'function' ? ytcfg.get('SESSION_INDEX') : null) ?? '0';
         const visitorData = ytcfg && typeof ytcfg.get === 'function' ? ytcfg.get('VISITOR_DATA') : null;
         const pageId = ytcfg && typeof ytcfg.get === 'function' ? ytcfg.get('DELEGATED_SESSION_ID') : null;
+        const loggedInFlag = ytcfg && typeof ytcfg.get === 'function' ? ytcfg.get('LOGGED_IN') : null;
         const clientName = (ytcfg && typeof ytcfg.get === 'function' ? ytcfg.get('INNERTUBE_CONTEXT_CLIENT_NAME') : null) ?? 1;
         const clientVersion = (ytcfg && typeof ytcfg.get === 'function' ? ytcfg.get('INNERTUBE_CLIENT_VERSION') : null)
             || (context && context.client && context.client.clientVersion)
             || '';
         const authHeader = await buildAuthHeader();
+
+        const wantsAuthenticatedFeeds = Boolean(includeHomeFeed || includeSubscriptionsFeed || includeWatchLater || includeLikedVideos);
+        if (wantsAuthenticatedFeeds && (!authHeader || loggedInFlag === false)) {
+            result.authRequired = true;
+            return JSON.stringify(result);
+        }
 
         const innerTubePost = async (endpointPath, bodyObj) => {
             if (!apiKey || !context) return null;
@@ -344,11 +366,15 @@ internal enum YouTubeFeedScripts: Sendable {
                 if (visitorData) headers['X-Goog-Visitor-Id'] = String(visitorData);
                 if (pageId) headers['X-Goog-PageId'] = String(pageId);
 
+                // Keep hl='en' so YouTubeFeedInitialDataParser reliably parses view counts, dates, and badges.
+                const normalizedClient = Object.assign({}, context.client || {}, { hl: 'en' });
+                const normalizedContext = Object.assign({}, context, { client: normalizedClient });
+
                 const resp = await fetch(`/youtubei/v1/${endpointPath}?key=${encodeURIComponent(apiKey)}`, {
                     method: 'POST',
                     credentials: 'include',
                     headers,
-                    body: JSON.stringify(Object.assign({ context }, bodyObj)),
+                    body: JSON.stringify(Object.assign({ context: normalizedContext }, bodyObj)),
                     signal: controller.signal
                 });
                 clearTimeout(timer);
@@ -365,12 +391,45 @@ internal enum YouTubeFeedScripts: Sendable {
             return await innerTubePost('browse', bodyObj);
         };
 
+        // Run automated channel-tag searches ANONYMOUSLY (credentials: 'omit', no Authorization / cookies / PageId)
+        // so background tag queries NEVER pollute the user's YouTube Search History or Home recommendation algorithm!
         const searchPost = async (queryStr, paramsStr) => {
-            const payload = { query: String(queryStr || '') };
-            if (paramsStr && typeof paramsStr === 'string' && paramsStr.length > 0) {
-                payload.params = paramsStr;
+            if (!apiKey) return null;
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), 7000);
+            try {
+                const anonContext = {
+                    client: {
+                        clientName: 'WEB',
+                        clientVersion: String(clientVersion || '2.20260101.00.00'),
+                        hl: 'en',
+                        gl: (context && context.client && context.client.gl) ? String(context.client.gl) : 'US'
+                    }
+                };
+                const payload = { context: anonContext, query: String(queryStr || '') };
+                if (paramsStr && typeof paramsStr === 'string' && paramsStr.length > 0) {
+                    // Defensively decode %3D if percent-encoded; InnerTube JSON expects raw Base64.
+                    payload.params = paramsStr.includes('%') ? decodeURIComponent(paramsStr) : paramsStr;
+                }
+                const headers = {
+                    'Content-Type': 'application/json',
+                    'X-Youtube-Client-Name': String(clientName)
+                };
+                if (clientVersion) headers['X-Youtube-Client-Version'] = String(clientVersion);
+                const resp = await fetch(`/youtubei/v1/search?key=${encodeURIComponent(apiKey)}`, {
+                    method: 'POST',
+                    credentials: 'omit',
+                    headers,
+                    body: JSON.stringify(payload),
+                    signal: controller.signal
+                });
+                clearTimeout(timer);
+                if (!resp.ok) return null;
+                return await resp.json();
+            } catch (_) {
+                clearTimeout(timer);
+                return null;
             }
-            return await innerTubePost('search', payload);
         };
 
         const trimBrowsePayload = (obj) => {
@@ -416,8 +475,10 @@ internal enum YouTubeFeedScripts: Sendable {
                     const chipPriority = (title) => {
                         const lower = title.toLowerCase();
                         if (priorityNames.includes(lower)) return 0;
+                        const chipWords = new Set(lower.split(/[^a-z0-9]+/).filter((w) => w.length >= 2));
                         for (const kw of prefKeywords) {
-                            if (lower.includes(kw) || kw.includes(lower)) return 1;
+                            if (kw === lower || chipWords.has(kw)) return 1;
+                            if (kw.length >= 4 && (lower.includes(kw) || kw.includes(lower))) return 1;
                         }
                         return 2;
                     };
@@ -454,23 +515,25 @@ internal enum YouTubeFeedScripts: Sendable {
             }
         }
 
-        // 3. Watch Later Playlist (VLWL)
+        // 3. Watch Later Playlist (VLWL) — only mark didFetchWatchLater when a valid playlist shell arrived.
         if (includeWatchLater) {
             const wlLimit = typeof maxWatchLaterPages === 'number' ? Math.max(1, Math.floor(maxWatchLaterPages)) : 1;
             const firstWL = await browsePost({ browseId: 'VLWL' });
-            if (firstWL) {
-                result.didFetchWatchLater = true;
+            if (firstWL && firstWL.contents) {
                 const trimmed = trimBrowsePayload(firstWL);
-                if (trimmed) result.watchLaterPages.push(trimmed);
-                let nextTok = findContinuationToken(firstWL.contents);
-                const seenToks = new Set();
-                for (let p = 1; p < wlLimit && nextTok && !seenToks.has(nextTok); p++) {
-                    seenToks.add(nextTok);
-                    const data = await browsePost({ continuation: nextTok });
-                    if (!data) break;
-                    const pageStr = trimBrowsePayload(data);
-                    if (pageStr) result.watchLaterPages.push(pageStr);
-                    nextTok = findContinuationToken(data.onResponseReceivedActions || data.contents);
+                if (trimmed && (trimmed.includes('playlistVideoListRenderer') || trimmed.includes('playlistVideoRenderer') || trimmed.includes('messageRenderer'))) {
+                    result.didFetchWatchLater = true;
+                    result.watchLaterPages.push(trimmed);
+                    let nextTok = findContinuationToken(firstWL.contents);
+                    const seenToks = new Set();
+                    for (let p = 1; p < wlLimit && nextTok && !seenToks.has(nextTok); p++) {
+                        seenToks.add(nextTok);
+                        const data = await browsePost({ continuation: nextTok });
+                        if (!data) break;
+                        const pageStr = trimBrowsePayload(data);
+                        if (pageStr) result.watchLaterPages.push(pageStr);
+                        nextTok = findContinuationToken(data.onResponseReceivedActions || data.contents);
+                    }
                 }
             }
         }
@@ -536,6 +599,7 @@ private final class OffscreenFeedWebViewSession: NSObject, WKNavigationDelegate 
         let likedVideosPages: [String]?
         let tagFeedPages: [RawTagPage]?
         let didFetchWatchLater: Bool?
+        let authRequired: Bool?
     }
 
     init(dataStore: WKWebsiteDataStore, timeoutSeconds: TimeInterval) {
@@ -593,7 +657,8 @@ private final class OffscreenFeedWebViewSession: NSObject, WKNavigationDelegate 
             "maxSubscriptionPages": request.maxSubscriptionPages,
             "maxWatchLaterPages": request.maxWatchLaterPages,
             "preferredTopicKeywords": request.preferredTopicKeywords,
-            "tagQueries": serializedTagQueries
+            "tagQueries": serializedTagQueries,
+            "preferredLanguageCode": request.preferredLanguageCode ?? ""
         ]
 
         guard let rawJSON = try await callAsyncJavaScriptString(
@@ -603,11 +668,20 @@ private final class OffscreenFeedWebViewSession: NSObject, WKNavigationDelegate 
             throw DomainError.decodingError("Offscreen WKWebView returned empty feed payload.")
         }
 
+        // Decode large JSON bundle off @MainActor inside an autoreleasepool to avoid UI stalls and RAM spikes.
         let decoded: RawScriptBundle
         do {
-            decoded = try JSONDecoder().decode(RawScriptBundle.self, from: Data(rawJSON.utf8))
+            decoded = try await Task.detached(priority: .userInitiated) {
+                try autoreleasepool {
+                    try JSONDecoder().decode(RawScriptBundle.self, from: Data(rawJSON.utf8))
+                }
+            }.value
         } catch {
             throw DomainError.decodingError("Failed to decode YouTube feed bundle: \(error.localizedDescription)")
+        }
+
+        if decoded.authRequired == true {
+            throw DomainError.authenticationRequired
         }
 
         return YouTubeWebFeedPayload(
@@ -660,6 +734,8 @@ private final class OffscreenFeedWebViewSession: NSObject, WKNavigationDelegate 
         webView.stopLoading()
         webView.navigationDelegate = nil
         webView.configuration.userContentController.removeAllUserScripts()
+        // Unload active document immediately so timed-out/cancelled JS fetch loops terminate.
+        webView.loadHTMLString("", baseURL: nil)
     }
 
     private func waitForNavigation(to url: URL) async throws {

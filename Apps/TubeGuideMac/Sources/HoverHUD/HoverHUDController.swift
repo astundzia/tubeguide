@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import Observation
 import TubeGuideDomain
@@ -51,6 +52,7 @@ public final class HoverHUDController {
     @ObservationIgnored private var channelBannerTask: Task<Void, Never>?
     @ObservationIgnored private var channelBannerGeneration: UInt64 = 0
     @ObservationIgnored private var autoHideDeadline: ContinuousClock.Instant?
+    @ObservationIgnored private var lastPointerLocation: CGPoint?
 
     public init(
         fadeInDurationSec: Double = HoverHUDController.defaultFadeInDurationSec,
@@ -84,8 +86,31 @@ public final class HoverHUDController {
         scheduleAutoHideIfAllowed()
     }
 
+    /// Coordinate-aware pointer hover handler ignoring stationary layout-induced `.active(samePoint)`
+    /// callbacks (less than 2 pt delta) so layout shifts or Full Screen entry never falsely wake the HUD.
+    public func handlePointerMoved(to location: CGPoint) {
+        if let previous = lastPointerLocation {
+            let distance = hypot(location.x - previous.x, location.y - previous.y)
+            guard distance >= 2.0 else { return }
+            lastPointerLocation = location
+            handlePointerMoved()
+        } else {
+            lastPointerLocation = location
+            if !isPointerInside { isPointerInside = true }
+            if isHUDVisible {
+                scheduleAutoHideIfAllowed()
+            }
+        }
+    }
+
+    /// Clears the cached pointer location (e.g. on Full Screen / Split-Deck transitions).
+    public func resetPointerLocation() {
+        lastPointerLocation = nil
+    }
+
     /// Called when the pointer exits the player surface; hides HUD immediately unless a menu popover is open.
     public func handlePointerExited() {
+        lastPointerLocation = nil
         if isPointerInside { isPointerInside = false }
         cancelAutoHideTimer()
         if !isAnyMenuPresented, isHUDVisible {

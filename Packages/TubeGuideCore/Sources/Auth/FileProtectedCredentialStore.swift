@@ -139,7 +139,16 @@ public final class FileProtectedCredentialStore: CredentialStoring, @unchecked S
         processLock.lock()
         defer { processLock.unlock() }
 
-        let dirPath = fileURL.deletingLastPathComponent().path
+        let dirURL = fileURL.deletingLastPathComponent()
+        let dirPath = dirURL.path
+        if exclusive {
+            try? FileManager.default.createDirectory(
+                at: dirURL,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            _ = Darwin.chmod(dirPath, mode_t(0o700))
+        }
         let dirFD = Darwin.open(dirPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         if dirFD >= 0 {
             let flockOp = exclusive ? LOCK_EX : LOCK_SH
@@ -249,6 +258,12 @@ public final class FileProtectedCredentialStore: CredentialStoring, @unchecked S
         )
         if Darwin.rename(fileURL.path, quarantineURL.path) != 0 {
             _ = Darwin.unlink(fileURL.path)
+        } else {
+            _ = Darwin.chmod(quarantineURL.path, mode_t(0o600))
+            var mutableQ = quarantineURL
+            var rv = URLResourceValues()
+            rv.isExcludedFromBackup = true
+            try? mutableQ.setResourceValues(rv)
         }
     }
 

@@ -401,19 +401,24 @@ public struct LiveGuideSplitDeckView<PlayerSurface: View>: View {
 
                 // Vertically Scrollable Channel + Timeline Matrix
                 if guideViewModel.themes.isEmpty {
+                    let onlyHiddenWatchLater = guideViewModel.hasAnyActiveThemesInStore
                     VStack(spacing: 10) {
-                        Image(systemName: "tv")
+                        Image(systemName: onlyHiddenWatchLater ? "clock.badge.checkmark" : "tv")
                             .font(.system(size: 28))
                             .foregroundStyle(BroadcastTheme.textMuted)
-                        Text("No Active Channels Scheduled Yet")
+                        Text(onlyHiddenWatchLater ? "Watch Later Queue Is Empty" : "No Active Channels Scheduled Yet")
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(BroadcastTheme.textPrimary)
-                        Text("Sign in with Google OAuth to automatically import your YouTube subscriptions and build starter TV channels, or create custom channels under Themes & Channels.")
+                        Text(
+                            onlyHiddenWatchLater
+                                ? "Your Watch Later channel is automatically hidden while empty. Add videos to Watch Later on YouTube or activate another channel under Themes & Channels."
+                                : "Sign in with Google OAuth to automatically import your YouTube subscriptions and build starter TV channels, or create custom channels under Themes & Channels."
+                        )
                             .font(.system(size: 12))
                             .foregroundStyle(BroadcastTheme.textSecondary)
                             .multilineTextAlignment(.center)
                             .frame(maxWidth: 460)
-                        if let onOpenSetup {
+                        if !onlyHiddenWatchLater, let onOpenSetup {
                             Button("Sign In & Sync Subscriptions") {
                                 onOpenSetup()
                             }
@@ -904,10 +909,11 @@ public struct LiveGuideSplitDeckView<PlayerSurface: View>: View {
                     Text(badge)
                         .font(.system(size: 9, weight: .bold))
                         .foregroundStyle(pillColor)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(pillColor.opacity(0.14), in: Capsule())
-                        .lineLimit(1)
                 }
 
                 if let age = VideoPublishAgeFormatter.format(
@@ -919,6 +925,8 @@ public struct LiveGuideSplitDeckView<PlayerSurface: View>: View {
                         Text("NEW")
                             .font(.system(size: 8.5, weight: .heavy, design: .monospaced))
                             .foregroundStyle(Color.white)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1.5)
                             .background(Color(hex: "#10B981"), in: Capsule())
@@ -927,6 +935,7 @@ public struct LiveGuideSplitDeckView<PlayerSurface: View>: View {
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
                         .foregroundStyle(age.isNew ? Color(hex: "#34D399") : BroadcastTheme.textMuted)
                         .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
 
                 Spacer(minLength: 6)
@@ -988,7 +997,7 @@ public struct LiveGuideSplitDeckView<PlayerSurface: View>: View {
         .shadow(color: Color.black.opacity(0.6), radius: 16, y: 6)
     }
 
-    private static func provenanceAccentColor(for style: SlotProvenanceStyle?) -> Color {
+    internal static func provenanceAccentColor(for style: SlotProvenanceStyle?) -> Color {
         switch style {
         case .geminiDecision:
             return Color(hex: "#38BDF8")
@@ -1001,7 +1010,7 @@ public struct LiveGuideSplitDeckView<PlayerSurface: View>: View {
         }
     }
 
-    private static func provenanceIconName(for style: SlotProvenanceStyle?) -> String {
+    internal static func provenanceIconName(for style: SlotProvenanceStyle?) -> String {
         switch style {
         case .geminiDecision:
             return "sparkles"
@@ -1261,7 +1270,7 @@ private struct LiveGuideHoverPreviewLayer<Card: View>: View {
     var body: some View {
         if let hovered = hoverController.activePreview {
             let cardWidth: CGFloat = 370
-            let estimatedHeight: CGFloat = 158
+            let estimatedHeight: CGFloat = 220
             let margin: CGFloat = 12
             let preferredX = hovered.cellFrame.minX + 20
             let clampedX = min(
@@ -1344,11 +1353,14 @@ private struct LiveGuideTopDeckClockLeaf: View {
             )
             .font(.system(size: 11, weight: .medium, design: .monospaced))
             .foregroundStyle(BroadcastTheme.textSecondary)
+            .lineLimit(1)
 
             Text("(\(DurationFormatter.formatRemaining(elapsed: activeElapsedSeconds, duration: activeDurationSeconds)))")
                 .font(.system(size: 11, weight: .medium, design: .monospaced))
                 .foregroundStyle(BroadcastTheme.textMuted)
+                .lineLimit(1)
         }
+        .fixedSize(horizontal: true, vertical: false)
     }
 }
 
@@ -1541,21 +1553,16 @@ private struct LiveGuideTopDeckView<PlayerSurface: View>: View {
                             .lineLimit(1)
 
                         if let badge = activeSlot.provenanceBadge, !badge.isEmpty {
-                            let pillColor: Color = {
-                                switch activeSlot.provenanceStyle {
-                                case .geminiDecision: return Color(hex: "#38BDF8")
-                                case .tagFeed: return Color(hex: "#14B8A6")
-                                case .recentUpload: return Color(hex: "#34D399")
-                                case .feedSignal, .localSmartMatch, .none: return BroadcastTheme.premiumGold
-                                }
-                            }()
-                            let iconName = activeSlot.provenanceStyle == .tagFeed ? "number" : "sparkles"
+                            let pillColor = LiveGuideSplitDeckView<PlayerSurface>.provenanceAccentColor(for: activeSlot.provenanceStyle)
+                            let iconName = LiveGuideSplitDeckView<PlayerSurface>.provenanceIconName(for: activeSlot.provenanceStyle)
                             HStack(spacing: 3) {
                                 Image(systemName: iconName)
                                     .font(.system(size: 8.5, weight: .bold))
                                 Text(badge)
                                     .font(.system(size: 9.5, weight: .bold))
+                                    .lineLimit(1)
                             }
+                            .fixedSize(horizontal: true, vertical: false)
                             .foregroundStyle(pillColor)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
@@ -1573,6 +1580,8 @@ private struct LiveGuideTopDeckView<PlayerSurface: View>: View {
                                     Text("NEW")
                                         .font(.system(size: 8.5, weight: .heavy, design: .monospaced))
                                         .foregroundStyle(Color.white)
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
                                         .padding(.horizontal, 5)
                                         .padding(.vertical, 1.5)
                                         .background(Color(hex: "#10B981"), in: Capsule())
@@ -1580,7 +1589,9 @@ private struct LiveGuideTopDeckView<PlayerSurface: View>: View {
                                 Text(age.label)
                                     .font(.system(size: 11, weight: .medium, design: .monospaced))
                                     .foregroundStyle(age.isNew ? Color(hex: "#34D399") : BroadcastTheme.textSecondary)
+                                    .lineLimit(1)
                             }
+                            .fixedSize(horizontal: true, vertical: false)
                             .help("Published \(age.exactDateLabel)")
                         }
 

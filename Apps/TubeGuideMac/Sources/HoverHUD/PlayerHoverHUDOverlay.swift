@@ -260,6 +260,7 @@ public struct PlayerHoverHUDOverlay: View {
                 topBarContainer
                     .opacity(controller.isHUDVisible ? 1.0 : 0.0)
                     .allowsHitTesting(controller.isHUDVisible)
+                    .accessibilityHidden(!controller.isHUDVisible)
                     .animation(.easeInOut(duration: controller.fadeInDurationSec), value: controller.isHUDVisible)
 
                 Spacer(minLength: 0)
@@ -280,6 +281,8 @@ public struct PlayerHoverHUDOverlay: View {
                                             Text("NEW")
                                                 .font(.system(size: 8.5, weight: .heavy, design: .monospaced))
                                                 .foregroundStyle(Color.white)
+                                                .lineLimit(1)
+                                                .fixedSize(horizontal: true, vertical: false)
                                                 .padding(.horizontal, 5)
                                                 .padding(.vertical, 1.5)
                                                 .background(Color(hex: "#10B981"), in: Capsule())
@@ -288,7 +291,9 @@ public struct PlayerHoverHUDOverlay: View {
                                             .font(.system(size: 9.5, weight: .semibold))
                                         Text(age.label)
                                             .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                            .lineLimit(1)
                                     }
+                                    .fixedSize(horizontal: true, vertical: false)
                                     .foregroundStyle(age.isNew ? Color(hex: "#34D399") : Color.white.opacity(0.9))
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 4)
@@ -365,6 +370,7 @@ public struct PlayerHoverHUDOverlay: View {
                             }
                             .opacity(controller.isHUDVisible ? 1.0 : 0.0)
                             .allowsHitTesting(controller.isHUDVisible)
+                            .accessibilityHidden(!controller.isHUDVisible)
                             .animation(.easeInOut(duration: controller.fadeInDurationSec), value: controller.isHUDVisible)
                         }
 
@@ -1228,8 +1234,8 @@ private struct PointerHoverTrackingModifier: ViewModifier {
         if enabled {
             content.onContinuousHover { phase in
                 switch phase {
-                case .active:
-                    controller.handlePointerMoved()
+                case .active(let location):
+                    controller.handlePointerMoved(to: location)
                 case .ended:
                     controller.handlePointerExited()
                 }

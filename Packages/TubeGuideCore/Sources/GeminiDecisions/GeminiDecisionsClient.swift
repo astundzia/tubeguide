@@ -20,15 +20,27 @@ private final class GeminiNoRedirectDelegate: NSObject, URLSessionTaskDelegate, 
 /// Zero-dependency Swift actor implementing Google's Gemini Decisions API
 /// (`POST https://generativelanguage.googleapis.com/v1beta/decisions`) with:
 /// - `x-goog-api-key` authentication (never in URL, redirects blocked, secret redaction)
-/// - Actor-serialized FIFO daily request budget gate (`America/Los_Angeles` midnight reset)
+/// - Actor-serialized cancellable FIFO daily request & estimated USD spend cap gate (`America/Los_Angeles` midnight reset)
+/// - Official v1beta snake_case error decoding (HTTP 400 safety block mapping, HTTP 402 payment required)
 /// - Exponential backoff + `Retry-After` handling on HTTP 429/503 & transient `URLError`
-/// - Half-open circuit breaker on repeated transient failures + per-key auth failure lockout
+/// - Epoch-guarded half-open circuit breaker + per-key auth failure lockout
 public actor GeminiDecisionsClient: GeminiDecisionsClienting {
     public static let defaultEndpointURL = URL(string: ConfigConstants.geminiDecisionsEndpointURL)!
     public static let quotaTimeZoneIdentifier = "America/Los_Angeles"
     public static let maxInRequestRetryDelaySec: TimeInterval = 10.0
     public static let maxCircuitBreakerCooldownSec: Int = 300
     public static let transientFailureTripThreshold: Int = 3
+
+    private static let safetyErrorCodes: Set<String> = [
+        "safety",
+        "prohibited_content",
+        "blocklist",
+        "image_safety",
+        "content_blocked",
+        "recitation",
+        "spii",
+        "language"
+    ]
 
     public static let defaultURLSession: URLSession = {
         let config = URLSessionConfiguration.ephemeral
@@ -41,13 +53,54 @@ public actor GeminiDecisionsClient: GeminiDecisionsClienting {
         return URLSession(configuration: config, delegate: GeminiNoRedirectDelegate.shared, delegateQueue: nil)
     }()
 
+    /// Decodes both official Interactions/Decisions v1beta string error codes (`"safety"`, `"authentication"`,
+    /// `"rate_limit_exceeded"`, etc.) and legacy numeric codes (`403`, `503`).
     private struct GeminiAPIErrorEnvelope: Decodable {
+        enum CodeValue: Decodable {
+            case string(String)
+            case int(Int)
+
+            init(from decoder: Decoder) throws {
+                let single = try decoder.singleValueContainer()
+                if let str = try? single.decode(String.self) {
+                    self = .string(str)
+                    return
+                }
+                if let num = try? single.decode(Int.self) {
+                    self = .int(num)
+                    return
+                }
+                throw DecodingError.typeMismatch(
+                    String.self,
+                    .init(codingPath: decoder.codingPath, debugDescription: "Expected String or Int error code.")
+                )
+            }
+
+            var stringValue: String {
+                switch self {
+                case .string(let value): return value
+                case .int(let value): return String(value)
+                }
+            }
+        }
+
         struct ErrorBody: Decodable {
-            let code: Int?
+            let code: CodeValue?
             let message: String?
             let status: String?
         }
+
         let error: ErrorBody?
+    }
+
+    private struct BudgetGateWaiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Void, Error>
+    }
+
+    private struct BudgetReservation {
+        let dateKey: String
+        let reservedCostUSD: Double
     }
 
     private let apiKeyStore: any GeminiAPIKeyStoring
@@ -58,19 +111,22 @@ public actor GeminiDecisionsClient: GeminiDecisionsClienting {
     private let timeoutInterval: TimeInterval
     private let maxRetries: Int
     private let dailyBudgetOverride: Int?
+    private let dailyCostCapOverrideUSD: Double?
     private let retryDelay: @Sendable (Int, TimeInterval?) async throws -> Void
     private let jitterFactor: @Sendable () -> Double
 
-    // Actor-serialized FIFO gate for atomic daily budget check & reservation.
+    // Actor-serialized cancellable FIFO gate for atomic daily request + USD spend reservation & commit.
     private var isBudgetGateActive: Bool = false
-    private var budgetGateWaiters: [CheckedContinuation<Void, Never>] = []
+    private var budgetGateWaiters: [BudgetGateWaiter] = []
     private var reservedRequestsByDate: [String: Int] = [:]
+    private var reservedCostUSDByDate: [String: Double] = [:]
 
-    // Circuit breaker & auth lockout state.
+    // Epoch-guarded circuit breaker & auth lockout state.
+    private var breakerEpoch: UInt64 = 0
     private var consecutiveTransientFailures: Int = 0
     private var breakerTripCount: Int = 0
     private var breakerOpenUntilUnix: Int?
-    private var isHalfOpenProbeInFlight: Bool = false
+    private var activeHalfOpenProbeId: UUID?
     private var authFailureKeyFingerprint: String?
 
     public init(
@@ -82,6 +138,7 @@ public actor GeminiDecisionsClient: GeminiDecisionsClienting {
         timeoutInterval: TimeInterval = ConfigConstants.geminiRequestTimeoutSec,
         maxRetries: Int = ConfigConstants.geminiMaxRetries,
         dailyBudgetOverride: Int? = nil,
+        dailyCostCapOverrideUSD: Double? = nil,
         retryDelay: (@Sendable (Int, TimeInterval?) async throws -> Void)? = nil,
         jitterFactor: (@Sendable () -> Double)? = nil
     ) {
@@ -93,6 +150,7 @@ public actor GeminiDecisionsClient: GeminiDecisionsClienting {
         self.timeoutInterval = max(1.0, timeoutInterval)
         self.maxRetries = max(0, maxRetries)
         self.dailyBudgetOverride = dailyBudgetOverride
+        self.dailyCostCapOverrideUSD = dailyCostCapOverrideUSD
         self.jitterFactor = jitterFactor ?? { Double.random(in: 0.0...1.0) }
         if let retryDelay {
             self.retryDelay = retryDelay
@@ -156,26 +214,37 @@ public actor GeminiDecisionsClient: GeminiDecisionsClienting {
     public func circuitBreakerState() async -> GeminiCircuitBreakerSnapshot {
         let now = clock.nowUnix
         let state: GeminiCircuitBreakerSnapshot.State
-        if isHalfOpenProbeInFlight {
+        if activeHalfOpenProbeId != nil {
             state = .halfOpen
         } else if let openUntil = breakerOpenUntilUnix {
             state = now < openUntil ? .open : .halfOpen
         } else {
             state = .closed
         }
+
+        // Only report an auth failure lockout if it still matches the currently saved key.
+        var activeAuthFailureFingerprint: String? = nil
+        if let failedFingerprint = authFailureKeyFingerprint,
+           let rawKey = try? apiKeyStore.loadAPIKey(),
+           let currentKey = try? validateCandidateKeyFormat(rawKey),
+           Self.sha256Hex(currentKey) == failedFingerprint {
+            activeAuthFailureFingerprint = failedFingerprint
+        }
+
         return GeminiCircuitBreakerSnapshot(
             state: state,
             openUntilUnix: breakerOpenUntilUnix,
             consecutiveFailures: consecutiveTransientFailures,
-            authFailureKeyFingerprint: authFailureKeyFingerprint
+            authFailureKeyFingerprint: activeAuthFailureFingerprint
         )
     }
 
     public func resetCircuitBreaker() async {
+        breakerEpoch &+= 1
         consecutiveTransientFailures = 0
         breakerTripCount = 0
         breakerOpenUntilUnix = nil
-        isHalfOpenProbeInFlight = false
+        activeHalfOpenProbeId = nil
         authFailureKeyFingerprint = nil
     }
 
@@ -183,7 +252,7 @@ public actor GeminiDecisionsClient: GeminiDecisionsClienting {
     public func validateAPIKey(_ candidateKey: String, model: String = ConfigConstants.geminiDefaultModel) async throws -> GeminiDecisionUsage {
         try Self.validateEndpointURL(endpointURL)
         let key = try validateCandidateKeyFormat(candidateKey)
-        let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedModel = Self.normalizeModelIdentifier(model)
         let targetModel = trimmedModel.isEmpty ? ConfigConstants.geminiDefaultModel : trimmedModel
         let probe = GeminiDecisionRequest(
             model: targetModel,
@@ -192,9 +261,12 @@ public actor GeminiDecisionsClient: GeminiDecisionsClienting {
                 "ok": .noul(instructions: "Is this about Swift programming?")
             ]
         )
+        let callEpoch = breakerEpoch
         let response = try await executeHTTPWithRetry(
             requestBody: probe,
             apiKey: key,
+            keyFingerprint: Self.sha256Hex(key),
+            callEpoch: callEpoch,
             allowRetries: false,
             trackBreaker: false
         )
@@ -204,11 +276,12 @@ public actor GeminiDecisionsClient: GeminiDecisionsClienting {
         return response.usage
     }
 
-    /// Evaluates a `GeminiDecisionRequest` enforcing HTTPS transport, daily budget caps, retries, and circuit breaker.
+    /// Evaluates a `GeminiDecisionRequest` enforcing HTTPS transport, daily request & USD spend caps,
+    /// retries, and epoch-guarded circuit breaker.
     public func evaluate(_ request: GeminiDecisionRequest) async throws -> GeminiDecisionResponse {
         try Task.checkCancellation()
         try Self.validateEndpointURL(endpointURL)
-        try validateRequest(request)
+        let normalizedRequest = try validateAndNormalizeRequest(request)
 
         guard let rawKey = try? apiKeyStore.loadAPIKey(),
               let apiKey = try? validateCandidateKeyFormat(rawKey) else {
@@ -216,63 +289,71 @@ public actor GeminiDecisionsClient: GeminiDecisionsClienting {
         }
 
         let keyFingerprint = Self.sha256Hex(apiKey)
-        if let failedFingerprint = authFailureKeyFingerprint {
-            if failedFingerprint == keyFingerprint {
-                throw GeminiDecisionsError.invalidAPIKey(
-                    statusCode: 401,
-                    message: "Saved Gemini API key was previously rejected. Update or test the key in Settings."
-                )
-            } else {
-                // User replaced the API key; clear prior key's auth lockout.
-                authFailureKeyFingerprint = nil
-            }
-        }
+        try checkAuthLockout(for: keyFingerprint)
 
-        let enteredHalfOpen = try acquireBreakerPermission(now: clock.nowUnix)
-        var didReleaseHalfOpen = false
-        func releaseHalfOpenIfNeeded() {
-            if enteredHalfOpen && !didReleaseHalfOpen {
-                isHalfOpenProbeInFlight = false
-                didReleaseHalfOpen = true
+        let callEpoch = breakerEpoch
+        let probeId = try acquireBreakerPermission(now: clock.nowUnix)
+        var didReleaseProbe = false
+        func releaseProbeIfNeeded() {
+            if let probeId, !didReleaseProbe {
+                if activeHalfOpenProbeId == probeId {
+                    activeHalfOpenProbeId = nil
+                }
+                didReleaseProbe = true
             }
         }
-        defer { releaseHalfOpenIfNeeded() }
+        defer { releaseProbeIfNeeded() }
 
         let dateKey = Self.quotaDateKey(for: clock.nowDate)
-        let reservedDateKey = try await reserveDailyBudgetSlot(dateKey: dateKey)
+        let estimatedCallCostUSD = Self.estimateConservativeCallCostUSD(for: normalizedRequest)
+        let reservation = try await reserveDailyBudgetSlot(
+            dateKey: dateKey,
+            estimatedCallCostUSD: estimatedCallCostUSD
+        )
         var budgetCommitted = false
         defer {
             if !budgetCommitted {
-                releaseDailyBudgetReservation(dateKey: reservedDateKey)
+                releaseDailyBudgetReservation(reservation)
             }
+        }
+
+        // Re-check auth lockout & breaker state after awaiting the budget gate.
+        try checkAuthLockout(for: keyFingerprint)
+        if probeId == nil, let openUntil = breakerOpenUntilUnix, clock.nowUnix < openUntil {
+            throw GeminiDecisionsError.circuitBreakerOpen(retryAfterSec: max(1, openUntil - clock.nowUnix))
         }
 
         do {
             let response = try await executeHTTPWithRetry(
-                requestBody: request,
+                requestBody: normalizedRequest,
                 apiKey: apiKey,
+                keyFingerprint: keyFingerprint,
+                callEpoch: callEpoch,
                 allowRetries: true,
                 trackBreaker: true
             )
 
-            // Success closes any half-open/transient breaker state.
-            consecutiveTransientFailures = 0
-            breakerTripCount = 0
-            breakerOpenUntilUnix = nil
-            releaseHalfOpenIfNeeded()
+            // Success closes any half-open/transient breaker state only if epoch wasn't reset mid-flight.
+            if breakerEpoch == callEpoch {
+                consecutiveTransientFailures = 0
+                breakerTripCount = 0
+                breakerOpenUntilUnix = nil
+            }
+            releaseProbeIfNeeded()
 
-            // Commit actual usage to SQLite ledger and release in-memory reservation.
-            _ = try? await store.recordGeminiUsage(
-                dateKey: reservedDateKey,
-                requestDelta: 1,
-                candidatesDelta: 0,
-                inputTokensDelta: response.usage.totalInputTokens,
-                cachedTokensDelta: response.usage.totalCachedTokens,
-                cacheHitsDelta: 0,
-                errorsDelta: 0,
+            // Commit actual usage & USD cost atomically inside `budgetGate` alongside releasing the reservation
+            // so concurrent callers never observe double-counted or un-committed budget state.
+            let callCostUSD = GeminiDecisionsPricing.estimatedCostUSD(
+                inputTokens: response.usage.totalInputTokens,
+                model: normalizedRequest.model
+            )
+            await commitAndReleaseBudgetReservation(
+                reservation,
+                inputTokens: response.usage.totalInputTokens,
+                cachedTokens: response.usage.totalCachedTokens,
+                actualCostUSD: callCostUSD,
                 updatedAt: clock.nowUnix
             )
-            releaseDailyBudgetReservation(dateKey: reservedDateKey)
             budgetCommitted = true
 
             if response.isPromptBlocked {
@@ -284,14 +365,14 @@ public actor GeminiDecisionsClient: GeminiDecisionsClienting {
             throw CancellationError()
         } catch let err as GeminiDecisionsError {
             if case .invalidAPIKey = err {
-                authFailureKeyFingerprint = keyFingerprint
+                recordAuthFailureIfKeyCurrent(keyFingerprint: keyFingerprint, callEpoch: callEpoch)
             }
             if case .promptBlocked = err {
-                // Input block already charged as a valid HTTP 200 evaluation above; do not trip breaker.
+                // Input policy block (HTTP 200 or HTTP 400 safety) does not trip transient failure breaker.
                 throw err
             }
             _ = try? await store.recordGeminiUsage(
-                dateKey: reservedDateKey,
+                dateKey: reservation.dateKey,
                 requestDelta: 0,
                 candidatesDelta: 0,
                 inputTokensDelta: 0,
@@ -302,14 +383,32 @@ public actor GeminiDecisionsClient: GeminiDecisionsClienting {
             )
             throw err
         } catch {
+            _ = try? await store.recordGeminiUsage(
+                dateKey: reservation.dateKey,
+                requestDelta: 0,
+                candidatesDelta: 0,
+                inputTokensDelta: 0,
+                cachedTokensDelta: 0,
+                cacheHitsDelta: 0,
+                errorsDelta: 1,
+                updatedAt: clock.nowUnix
+            )
             throw GeminiDecisionsError.networkFailed(Self.redactSecret(error.localizedDescription, secret: apiKey))
         }
     }
 
-    // MARK: - Request Validation
+    // MARK: - Request Validation & Pre-Flight Cost Estimation
 
-    private func validateRequest(_ request: GeminiDecisionRequest) throws {
-        let model = request.model.trimmingCharacters(in: .whitespacesAndNewlines)
+    private static func normalizeModelIdentifier(_ raw: String) -> String {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.lowercased().hasPrefix("models/") {
+            trimmed = String(trimmed.dropFirst("models/".count))
+        }
+        return trimmed
+    }
+
+    private func validateAndNormalizeRequest(_ request: GeminiDecisionRequest) throws -> GeminiDecisionRequest {
+        let model = Self.normalizeModelIdentifier(request.model)
         guard !model.isEmpty else {
             throw GeminiDecisionsError.invalidRequest("Model identifier cannot be empty.")
         }
@@ -321,6 +420,38 @@ public actor GeminiDecisionsClient: GeminiDecisionsClienting {
                 "Question count (\(request.questions.count)) exceeds maximum of \(ConfigConstants.geminiMaxQuestionsPerRequest)."
             )
         }
+
+        for (qid, question) in request.questions {
+            guard !qid.isEmpty, qid.count <= 64, Self.isValidQuestionKey(qid) else {
+                throw GeminiDecisionsError.invalidRequest(
+                    "Invalid Gemini question key '\(qid)' (must match [A-Za-z0-9_-]{1,64})."
+                )
+            }
+            guard !question.instructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw GeminiDecisionsError.invalidRequest("Question '\(qid)' instructions cannot be empty.")
+            }
+            switch question.type {
+            case .noul:
+                break
+            case .choice:
+                if case .choice(let options) = question.criteria {
+                    guard options.count >= 2 && options.count <= 255 else {
+                        throw GeminiDecisionsError.invalidRequest("Choice question '\(qid)' must have 2–255 options.")
+                    }
+                } else {
+                    throw GeminiDecisionsError.invalidRequest("Choice question '\(qid)' requires choice criteria.")
+                }
+            case .score:
+                if case .score(let levels) = question.criteria {
+                    guard levels.count >= 2 && levels.count <= 255 else {
+                        throw GeminiDecisionsError.invalidRequest("Score question '\(qid)' must have 2–255 levels.")
+                    }
+                } else {
+                    throw GeminiDecisionsError.invalidRequest("Score question '\(qid)' requires score levels.")
+                }
+            }
+        }
+
         switch request.input {
         case .text(let value):
             guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -330,7 +461,78 @@ public actor GeminiDecisionsClient: GeminiDecisionsClienting {
             guard !parts.isEmpty else {
                 throw GeminiDecisionsError.invalidRequest("Input parts cannot be empty.")
             }
+            for part in parts {
+                if part.type == "image" {
+                    let hasData = !(part.data?.isEmpty ?? true)
+                    let hasURI = !(part.uri?.isEmpty ?? true)
+                    guard hasData || hasURI else {
+                        throw GeminiDecisionsError.invalidRequest("Image input part must include data or uri.")
+                    }
+                    guard let mime = part.mimeType?.trimmingCharacters(in: .whitespacesAndNewlines), !mime.isEmpty else {
+                        throw GeminiDecisionsError.invalidRequest("Image input part must specify mime_type.")
+                    }
+                }
+            }
         }
+
+        var normalized = request
+        normalized.model = model
+        return normalized
+    }
+
+    private static func isValidQuestionKey(_ key: String) -> Bool {
+        for scalar in key.unicodeScalars {
+            let v = scalar.value
+            let isValid = (0x41...0x5A).contains(v)
+                || (0x61...0x7A).contains(v)
+                || (0x30...0x39).contains(v)
+                || v == 0x5F // '_'
+                || v == 0x2D // '-'
+            if !isValid { return false }
+        }
+        return true
+    }
+
+    /// Conservative pre-flight USD estimate used strictly for concurrent in-flight cost reservation
+    /// (actual billing is reconciled from `response.usage.totalInputTokens`).
+    internal static func estimateConservativeCallCostUSD(for request: GeminiDecisionRequest) -> Double {
+        var textBytes = 0
+        var imageCount = 0
+
+        switch request.input {
+        case .text(let value):
+            textBytes += value.utf8.count
+        case .parts(let parts):
+            for part in parts {
+                if let text = part.text {
+                    textBytes += text.utf8.count
+                }
+                if part.type == "image" {
+                    imageCount += 1
+                }
+            }
+        }
+
+        for (_, question) in request.questions {
+            textBytes += question.instructions.utf8.count + 24
+            if let criteria = question.criteria {
+                switch criteria {
+                case .noul(let c):
+                    textBytes += (c.trueDescription?.utf8.count ?? 0) + (c.falseDescription?.utf8.count ?? 0)
+                case .choice(let opts):
+                    for (k, v) in opts {
+                        textBytes += k.utf8.count + v.utf8.count + 8
+                    }
+                case .score(let levels):
+                    for level in levels {
+                        textBytes += level.utf8.count + 4
+                    }
+                }
+            }
+        }
+
+        let estimatedTokens = max(100, (textBytes / 3) + (imageCount * 300))
+        return max(0.00005, GeminiDecisionsPricing.estimatedCostUSD(inputTokens: estimatedTokens, model: request.model))
     }
 
     private func validateCandidateKeyFormat(_ raw: String) throws -> String {
@@ -344,74 +546,195 @@ public actor GeminiDecisionsClient: GeminiDecisionsClienting {
         return trimmed
     }
 
-    // MARK: - FIFO Daily Budget Gate
+    // MARK: - Cancellable FIFO Daily Budget & Spend Cap Gate
 
-    private func acquireBudgetGate() async {
+    private func acquireBudgetGate() async throws {
+        try Task.checkCancellation()
         if !isBudgetGateActive {
             isBudgetGateActive = true
             return
         }
-        await withCheckedContinuation { continuation in
-            budgetGateWaiters.append(continuation)
+        let waiterId = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                budgetGateWaiters.append(BudgetGateWaiter(id: waiterId, continuation: continuation))
+            }
+        } onCancel: {
+            Task { await self.cancelBudgetGateWaiter(id: waiterId) }
+        }
+    }
+
+    private func cancelBudgetGateWaiter(id: UUID) {
+        if let idx = budgetGateWaiters.firstIndex(where: { $0.id == id }) {
+            let removed = budgetGateWaiters.remove(at: idx)
+            removed.continuation.resume(throwing: CancellationError())
         }
     }
 
     private func releaseBudgetGate() {
         if !budgetGateWaiters.isEmpty {
             let next = budgetGateWaiters.removeFirst()
-            next.resume()
+            next.continuation.resume()
         } else {
             isBudgetGateActive = false
         }
     }
 
-    private func reserveDailyBudgetSlot(dateKey: String) async throws -> String {
-        await acquireBudgetGate()
+    private func reserveDailyBudgetSlot(
+        dateKey: String,
+        estimatedCallCostUSD: Double
+    ) async throws -> BudgetReservation {
+        try await acquireBudgetGate()
+        defer { releaseBudgetGate() }
+        try Task.checkCancellation()
+
+        // Fail CLOSED on persistence errors so a transient SQLITE_BUSY can never reset daily spend to $0.
+        let requestCap: Int
+        let costCapUSD: Double
+        if let budgetOverride = dailyBudgetOverride, let costOverride = dailyCostCapOverrideUSD {
+            requestCap = max(0, budgetOverride)
+            costCapUSD = max(0.0, costOverride)
+        } else {
+            let settings: CurationSettings
+            do {
+                settings = try await store.fetchCurationSettings()
+            } catch {
+                throw GeminiDecisionsError.serviceUnavailable(
+                    statusCode: 503,
+                    message: "Could not verify daily Gemini budget settings: \(error.localizedDescription)"
+                )
+            }
+            requestCap = dailyBudgetOverride.map { max(0, $0) } ?? settings.geminiDailyRequestBudget
+            costCapUSD = dailyCostCapOverrideUSD.map { max(0.0, $0) } ?? settings.geminiDailyCostCapUSD
+        }
+
+        let currentUsage: GeminiDailyUsage
+        do {
+            currentUsage = try await store.fetchGeminiDailyUsage(dateKey: dateKey)
+        } catch {
+            throw GeminiDecisionsError.serviceUnavailable(
+                statusCode: 503,
+                message: "Could not read daily Gemini usage ledger: \(error.localizedDescription)"
+            )
+        }
+        try Task.checkCancellation()
+
+        let reservedReqs = reservedRequestsByDate[dateKey, default: 0]
+        let effectiveUsedReqs = currentUsage.requestCount + reservedReqs
+        if effectiveUsedReqs + 1 > requestCap {
+            throw GeminiDecisionsError.dailyBudgetExceeded(used: effectiveUsedReqs, limit: requestCap)
+        }
+
+        let reservedCost = reservedCostUSDByDate[dateKey, default: 0.0]
+        let effectiveSpentUSD = currentUsage.effectiveEstimatedCostUSD + reservedCost
+        if costCapUSD > 0 {
+            if effectiveSpentUSD >= costCapUSD {
+                throw GeminiDecisionsError.dailyCostCapExceeded(
+                    spentUSD: effectiveSpentUSD,
+                    limitUSD: costCapUSD
+                )
+            }
+            // Reject concurrent bursts whose combined pre-flight estimates exceed the cap once at least 1 call is in-flight/committed.
+            if (effectiveUsedReqs > 0) && (effectiveSpentUSD + estimatedCallCostUSD > costCapUSD) {
+                throw GeminiDecisionsError.dailyCostCapExceeded(
+                    spentUSD: effectiveSpentUSD,
+                    limitUSD: costCapUSD
+                )
+            }
+        }
+
+        reservedRequestsByDate[dateKey] = reservedReqs + 1
+        reservedCostUSDByDate[dateKey] = reservedCost + estimatedCallCostUSD
+        return BudgetReservation(dateKey: dateKey, reservedCostUSD: estimatedCallCostUSD)
+    }
+
+    private func releaseDailyBudgetReservation(_ reservation: BudgetReservation) {
+        let currentReqs = reservedRequestsByDate[reservation.dateKey, default: 0]
+        if currentReqs <= 1 {
+            reservedRequestsByDate.removeValue(forKey: reservation.dateKey)
+            reservedCostUSDByDate.removeValue(forKey: reservation.dateKey)
+        } else {
+            reservedRequestsByDate[reservation.dateKey] = currentReqs - 1
+            let remainingCost = max(0.0, reservedCostUSDByDate[reservation.dateKey, default: 0.0] - reservation.reservedCostUSD)
+            reservedCostUSDByDate[reservation.dateKey] = remainingCost
+        }
+    }
+
+    private func commitAndReleaseBudgetReservation(
+        _ reservation: BudgetReservation,
+        inputTokens: Int,
+        cachedTokens: Int,
+        actualCostUSD: Double,
+        updatedAt: Int
+    ) async {
+        // Run commit + release inside budgetGate (ignoring outer task cancellation so committed spend is recorded).
+        if !isBudgetGateActive {
+            isBudgetGateActive = true
+        } else {
+            let waiterId = UUID()
+            _ = try? await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                budgetGateWaiters.append(BudgetGateWaiter(id: waiterId, continuation: continuation))
+            }
+        }
         defer { releaseBudgetGate() }
 
-        let cap: Int
-        if let override = dailyBudgetOverride {
-            cap = max(0, override)
-        } else {
-            let settings = (try? await store.fetchCurationSettings()) ?? CurationSettings()
-            cap = settings.geminiDailyRequestBudget
-        }
-        let currentUsage = (try? await store.fetchGeminiDailyUsage(dateKey: dateKey)) ?? GeminiDailyUsage(dateKey: dateKey)
-        let reserved = reservedRequestsByDate[dateKey, default: 0]
-        if currentUsage.requestCount + reserved + 1 > cap {
-            throw GeminiDecisionsError.dailyBudgetExceeded(used: currentUsage.requestCount, limit: cap)
-        }
-        reservedRequestsByDate[dateKey] = reserved + 1
-        return dateKey
+        _ = try? await store.recordGeminiUsage(
+            dateKey: reservation.dateKey,
+            requestDelta: 1,
+            candidatesDelta: 0,
+            inputTokensDelta: inputTokens,
+            cachedTokensDelta: cachedTokens,
+            cacheHitsDelta: 0,
+            errorsDelta: 0,
+            estimatedCostUSDDelta: actualCostUSD,
+            updatedAt: updatedAt
+        )
+        releaseDailyBudgetReservation(reservation)
     }
 
-    private func releaseDailyBudgetReservation(dateKey: String) {
-        let current = reservedRequestsByDate[dateKey, default: 0]
-        if current <= 1 {
-            reservedRequestsByDate.removeValue(forKey: dateKey)
-        } else {
-            reservedRequestsByDate[dateKey] = current - 1
+    // MARK: - Epoch-Guarded Circuit Breaker & Auth Lockout
+
+    private func checkAuthLockout(for keyFingerprint: String) throws {
+        if let failedFingerprint = authFailureKeyFingerprint {
+            if failedFingerprint == keyFingerprint {
+                throw GeminiDecisionsError.invalidAPIKey(
+                    statusCode: 401,
+                    message: "Saved Gemini API key was previously rejected. Update or test the key in Settings."
+                )
+            } else {
+                // User replaced the API key; clear prior key's auth lockout.
+                authFailureKeyFingerprint = nil
+            }
         }
     }
 
-    // MARK: - Circuit Breaker
+    private func recordAuthFailureIfKeyCurrent(keyFingerprint: String, callEpoch: UInt64) {
+        guard breakerEpoch == callEpoch else { return }
+        if let rawKey = try? apiKeyStore.loadAPIKey(),
+           let currentKey = try? validateCandidateKeyFormat(rawKey),
+           Self.sha256Hex(currentKey) == keyFingerprint {
+            authFailureKeyFingerprint = keyFingerprint
+        }
+    }
 
-    private func acquireBreakerPermission(now: Int) throws -> Bool {
-        if isHalfOpenProbeInFlight {
+    private func acquireBreakerPermission(now: Int) throws -> UUID? {
+        if activeHalfOpenProbeId != nil {
             throw GeminiDecisionsError.circuitBreakerOpen(retryAfterSec: 1)
         }
         if let openUntil = breakerOpenUntilUnix {
             if now < openUntil {
                 throw GeminiDecisionsError.circuitBreakerOpen(retryAfterSec: max(1, openUntil - now))
             }
-            // Cooldown elapsed: allow a single half-open probe.
-            isHalfOpenProbeInFlight = true
-            return true
+            // Cooldown elapsed: allow a single half-open probe identified by UUID.
+            let probeId = UUID()
+            activeHalfOpenProbeId = probeId
+            return probeId
         }
-        return false
+        return nil
     }
 
-    private func recordTransientFailure(now: Int, explicitCooldownSec: Int? = nil) {
+    private func recordTransientFailure(now: Int, callEpoch: UInt64, explicitCooldownSec: Int? = nil) {
+        guard breakerEpoch == callEpoch else { return }
         if let explicitCooldownSec, explicitCooldownSec > 0 {
             let capped = min(Self.maxCircuitBreakerCooldownSec, explicitCooldownSec)
             breakerTripCount = min(breakerTripCount + 1, 4)
@@ -420,7 +743,7 @@ public actor GeminiDecisionsClient: GeminiDecisionsClienting {
             return
         }
         consecutiveTransientFailures += 1
-        if consecutiveTransientFailures >= Self.transientFailureTripThreshold || isHalfOpenProbeInFlight {
+        if consecutiveTransientFailures >= Self.transientFailureTripThreshold || activeHalfOpenProbeId != nil {
             let shift = min(breakerTripCount, 3)
             let cooldown = min(Self.maxCircuitBreakerCooldownSec, 60 * (1 << shift))
             breakerTripCount = min(breakerTripCount + 1, 4)
@@ -433,6 +756,8 @@ public actor GeminiDecisionsClient: GeminiDecisionsClienting {
     private func executeHTTPWithRetry(
         requestBody: GeminiDecisionRequest,
         apiKey: String,
+        keyFingerprint: String,
+        callEpoch: UInt64,
         allowRetries: Bool,
         trackBreaker: Bool
     ) async throws -> GeminiDecisionResponse {
@@ -450,6 +775,12 @@ public actor GeminiDecisionsClient: GeminiDecisionsClienting {
 
         while attempt < maxAttempts {
             try Task.checkCancellation()
+            if trackBreaker && attempt > 0 {
+                try checkAuthLockout(for: keyFingerprint)
+                if let openUntil = breakerOpenUntilUnix, clock.nowUnix < openUntil {
+                    throw GeminiDecisionsError.circuitBreakerOpen(retryAfterSec: max(1, openUntil - clock.nowUnix))
+                }
+            }
 
             var urlRequest = URLRequest(url: endpointURL, timeoutInterval: timeoutInterval)
             urlRequest.httpMethod = "POST"
@@ -481,6 +812,7 @@ public actor GeminiDecisionsClient: GeminiDecisionsClienting {
 
                 let parsedError = parseAPIErrorMessage(from: data, secret: apiKey)
                 let status = http.statusCode
+                let normalizedCode = parsedError.code?.lowercased()
 
                 // Auth rejections: never retry.
                 if status == 401 || status == 403 || Self.isAPIKeyError(status: status, detail: parsedError) {
@@ -490,9 +822,20 @@ public actor GeminiDecisionsClient: GeminiDecisionsClienting {
                     )
                 }
 
+                // Payment / prepay balance depleted (HTTP 402): never retry, abort run.
+                if status == 402 || normalizedCode == "payment_required" {
+                    throw GeminiDecisionsError.paymentRequired(message: parsedError.message)
+                }
+
+                // Official Decisions API v1beta HTTP 400 input safety block -> `.promptBlocked` so multi-video batches isolate cleanly.
+                if status == 400, let normalizedCode, Self.safetyErrorCodes.contains(normalizedCode) {
+                    throw GeminiDecisionsError.promptBlocked(reason: normalizedCode)
+                }
+
                 // Non-retryable client errors.
                 if status == 400 || status == 404 || status == 413 || status == 422 {
-                    throw GeminiDecisionsError.invalidRequest("HTTP \(status): \(parsedError.message)")
+                    let codePrefix = normalizedCode.map { "[\($0)] " } ?? ""
+                    throw GeminiDecisionsError.invalidRequest("HTTP \(status): \(codePrefix)\(parsedError.message)")
                 }
 
                 // Rate limit (HTTP 429).
@@ -500,7 +843,7 @@ public actor GeminiDecisionsClient: GeminiDecisionsClienting {
                     let retryAfter = Self.parseRetryAfterSeconds(from: http, now: clock.nowDate)
                     if let retryAfter, retryAfter > Self.maxInRequestRetryDelaySec {
                         if trackBreaker {
-                            recordTransientFailure(now: clock.nowUnix, explicitCooldownSec: Int(ceil(retryAfter)))
+                            recordTransientFailure(now: clock.nowUnix, callEpoch: callEpoch, explicitCooldownSec: Int(ceil(retryAfter)))
                         }
                         throw GeminiDecisionsError.rateLimited(
                             retryAfterSec: Int(ceil(retryAfter)),
@@ -515,6 +858,7 @@ public actor GeminiDecisionsClient: GeminiDecisionsClienting {
                     if trackBreaker {
                         recordTransientFailure(
                             now: clock.nowUnix,
+                            callEpoch: callEpoch,
                             explicitCooldownSec: retryAfter.map { Int(ceil($0)) }
                         )
                     }
@@ -529,7 +873,7 @@ public actor GeminiDecisionsClient: GeminiDecisionsClienting {
                     let retryAfter = Self.parseRetryAfterSeconds(from: http, now: clock.nowDate)
                     if let retryAfter, retryAfter > Self.maxInRequestRetryDelaySec {
                         if trackBreaker {
-                            recordTransientFailure(now: clock.nowUnix, explicitCooldownSec: Int(ceil(retryAfter)))
+                            recordTransientFailure(now: clock.nowUnix, callEpoch: callEpoch, explicitCooldownSec: Int(ceil(retryAfter)))
                         }
                         throw GeminiDecisionsError.serviceUnavailable(
                             statusCode: status,
@@ -542,7 +886,7 @@ public actor GeminiDecisionsClient: GeminiDecisionsClienting {
                         continue
                     }
                     if trackBreaker {
-                        recordTransientFailure(now: clock.nowUnix)
+                        recordTransientFailure(now: clock.nowUnix, callEpoch: callEpoch)
                     }
                     throw GeminiDecisionsError.serviceUnavailable(
                         statusCode: status,
@@ -563,7 +907,7 @@ public actor GeminiDecisionsClient: GeminiDecisionsClienting {
                     continue
                 }
                 if trackBreaker && Self.isTransientURLError(urlError) {
-                    recordTransientFailure(now: clock.nowUnix)
+                    recordTransientFailure(now: clock.nowUnix, callEpoch: callEpoch)
                 }
                 throw GeminiDecisionsError.networkFailed(
                     Self.redactSecret(urlError.localizedDescription, secret: apiKey)
@@ -578,21 +922,25 @@ public actor GeminiDecisionsClient: GeminiDecisionsClienting {
 
     // MARK: - Helpers
 
-    private func parseAPIErrorMessage(from data: Data, secret: String) -> (status: String?, message: String) {
+    private func parseAPIErrorMessage(from data: Data, secret: String) -> (code: String?, status: String?, message: String) {
         if let envelope = try? JSONDecoder().decode(GeminiAPIErrorEnvelope.self, from: data),
            let body = envelope.error {
             let msg = body.message?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Unknown API error"
-            return (body.status, Self.redactSecret(msg, secret: secret))
+            return (body.code?.stringValue, body.status, Self.redactSecret(msg, secret: secret))
         }
         if let raw = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
            !raw.isEmpty {
-            return (nil, Self.redactSecret(String(raw.prefix(240)), secret: secret))
+            return (nil, nil, Self.redactSecret(String(raw.prefix(240)), secret: secret))
         }
-        return (nil, "Unknown Gemini Decisions API error")
+        return (nil, nil, "Unknown Gemini Decisions API error")
     }
 
-    private static func isAPIKeyError(status: Int, detail: (status: String?, message: String)) -> Bool {
+    private static func isAPIKeyError(status: Int, detail: (code: String?, status: String?, message: String)) -> Bool {
         if status == 401 || status == 403 {
+            return true
+        }
+        let lowerCode = (detail.code ?? "").lowercased()
+        if lowerCode == "authentication" || lowerCode == "permission_denied" || lowerCode == "unauthenticated" {
             return true
         }
         if status == 400 {

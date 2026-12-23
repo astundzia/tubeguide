@@ -26,10 +26,21 @@ public protocol ChannelRepository: Sendable {
     func fetchBlockedChannels() async throws -> [Channel]
     func setChannelBlocked(channelId: String, isBlocked: Bool) async throws
     func updateChannelRSSMetadata(channelId: String, etag: String?, lastModified: String?, lastPolledAt: Int) async throws
+    func updateChannelRSSMetadataBatch(_ updates: [(channelId: String, etag: String?, lastModified: String?, lastPolledAt: Int)]) async throws
     func updateChannelMedianViews(channelId: String, medianViews: Int) async throws
 }
 
 public extension ChannelRepository {
+    func updateChannelRSSMetadataBatch(_ updates: [(channelId: String, etag: String?, lastModified: String?, lastPolledAt: Int)]) async throws {
+        for item in updates {
+            try await updateChannelRSSMetadata(
+                channelId: item.channelId,
+                etag: item.etag,
+                lastModified: item.lastModified,
+                lastPolledAt: item.lastPolledAt
+            )
+        }
+    }
     func insertChannelsIfAbsent(_ channels: [Channel]) async throws {
         guard !channels.isEmpty else { return }
         let existingIds = Set((try await fetchAllChannels()).map(\.channelId))
@@ -92,11 +103,17 @@ public protocol VideoRepository: Sendable {
     func countVideos() async throws -> Int
     func fetchCandidateVideos() async throws -> [Video]
     func updateEffectiveDuration(videoId: String, effectiveDurationSec: Int) async throws
+    func updateEffectiveDurationsBatch(_ updates: [(videoId: String, effectiveDurationSec: Int)]) async throws
     func setVideoDismissed(videoId: String, isDismissed: Bool) async throws
     func setVideoUnavailable(videoId: String, isUnavailable: Bool) async throws
 }
 
 public extension VideoRepository {
+    func updateEffectiveDurationsBatch(_ updates: [(videoId: String, effectiveDurationSec: Int)]) async throws {
+        for item in updates {
+            try await updateEffectiveDuration(videoId: item.videoId, effectiveDurationSec: item.effectiveDurationSec)
+        }
+    }
     func countVideos() async throws -> Int {
         try await fetchAllVideos().count
     }
@@ -274,12 +291,21 @@ public protocol QuotaRepository: Sendable {
 public protocol FeedSignalRepository: Sendable {
     func upsertFeedSignals(_ signals: [FeedSignal]) async throws
     func fetchFeedSignals(forVideos videoIds: [String]) async throws -> [String: [FeedSignal]]
+    func fetchFeedSignals(forVideos videoIds: [String], since cutoffUnix: Int?) async throws -> [String: [FeedSignal]]
     func fetchAllFeedSignals(since cutoffUnix: Int?) async throws -> [FeedSignal]
     func fetchFeedVideoIds(sources: [VideoFeedSource], since cutoffUnix: Int?) async throws -> Set<String>
     func replaceWatchLaterSignals(_ signals: [FeedSignal]) async throws
     func pruneFeedSignals(olderThan cutoffUnix: Int) async throws
 
     func upsertSmartThemeAssignments(_ assignments: [SmartThemeAssignment]) async throws
+    func insertSmartThemeAssignmentsIfAbsent(_ assignments: [SmartThemeAssignment]) async throws
+    func replaceSmartThemeAssignments(
+        forThemeIds themeIds: [String],
+        replacingOnlySource: SmartThemeAssignmentSource?,
+        preservingGeminiBacked: Bool,
+        with assignments: [SmartThemeAssignment],
+        pruneOlderThan cutoffUnix: Int?
+    ) async throws
     func fetchSmartThemeAssignments(forTheme themeId: String) async throws -> [SmartThemeAssignment]
     func fetchAllSmartThemeAssignments() async throws -> [SmartThemeAssignment]
     func deleteSmartThemeAssignments(forTheme themeId: String) async throws
@@ -336,11 +362,33 @@ public protocol GeminiDecisionRepository: Sendable {
         cachedTokensDelta: Int,
         cacheHitsDelta: Int,
         errorsDelta: Int,
+        estimatedCostUSDDelta: Double,
         updatedAt: Int
     ) async throws -> GeminiDailyUsage
 
     func fetchRecentGeminiUsage(limitDays: Int) async throws -> [GeminiDailyUsage]
     func pruneGeminiUsageLedger(beforeDateKey cutoffDateKey: String) async throws
+
+    func fetchGeminiStoryPairs(
+        forVideoIds videoIds: [String],
+        model: String
+    ) async throws -> [GeminiStoryPairEntry]
+    func fetchRecentGeminiStoryPairs(
+        model: String,
+        since cutoffUnix: Int
+    ) async throws -> [GeminiStoryPairEntry]
+    func upsertGeminiStoryPairs(_ entries: [GeminiStoryPairEntry]) async throws
+    func pruneGeminiStoryPairs(olderThan cutoffUnix: Int) async throws
+
+    func fetchGeminiSyntheticFlaggedVideoIds(
+        belowAuthenticityProb threshold: Double,
+        model: String
+    ) async throws -> Set<String>
+    func fetchGeminiSyntheticFlaggedVideoIds(
+        belowAuthenticityProb threshold: Double,
+        model: String,
+        since cutoffUnix: Int?
+    ) async throws -> Set<String>
 }
 
 public protocol DatabaseStore:
@@ -377,6 +425,19 @@ public extension DatabaseStore {
 
     func upsertFeedSignals(_ signals: [FeedSignal]) async throws { _ = signals }
     func fetchFeedSignals(forVideos videoIds: [String]) async throws -> [String: [FeedSignal]] { _ = videoIds; return [:] }
+    func fetchFeedSignals(forVideos videoIds: [String], since cutoffUnix: Int?) async throws -> [String: [FeedSignal]] {
+        let all = try await fetchFeedSignals(forVideos: videoIds)
+        guard let cutoffUnix else { return all }
+        var filtered: [String: [FeedSignal]] = [:]
+        filtered.reserveCapacity(all.count)
+        for (vid, list) in all {
+            let valid = list.filter { $0.seenAt >= cutoffUnix }
+            if !valid.isEmpty {
+                filtered[vid] = valid
+            }
+        }
+        return filtered
+    }
     func fetchAllFeedSignals(since cutoffUnix: Int?) async throws -> [FeedSignal] { _ = cutoffUnix; return [] }
     func fetchFeedVideoIds(sources: [VideoFeedSource], since cutoffUnix: Int?) async throws -> Set<String> {
         _ = sources
@@ -387,6 +448,44 @@ public extension DatabaseStore {
     func pruneFeedSignals(olderThan cutoffUnix: Int) async throws { _ = cutoffUnix }
 
     func upsertSmartThemeAssignments(_ assignments: [SmartThemeAssignment]) async throws { _ = assignments }
+    func insertSmartThemeAssignmentsIfAbsent(_ assignments: [SmartThemeAssignment]) async throws {
+        guard !assignments.isEmpty else { return }
+        let existing = try await fetchAllSmartThemeAssignments()
+        let existingKeys = Set(existing.map { "\($0.videoId):\($0.themeId)" })
+        let absent = assignments.filter { !existingKeys.contains("\($0.videoId):\($0.themeId)") }
+        if !absent.isEmpty {
+            try await upsertSmartThemeAssignments(absent)
+        }
+    }
+    func replaceSmartThemeAssignments(
+        forThemeIds themeIds: [String],
+        replacingOnlySource: SmartThemeAssignmentSource?,
+        preservingGeminiBacked: Bool,
+        with assignments: [SmartThemeAssignment],
+        pruneOlderThan cutoffUnix: Int?
+    ) async throws {
+        for themeId in themeIds {
+            if let source = replacingOnlySource {
+                try await deleteSmartThemeAssignments(forTheme: themeId, source: source)
+            } else {
+                try await deleteSmartThemeAssignments(forTheme: themeId)
+            }
+        }
+        let filtered: [SmartThemeAssignment]
+        if preservingGeminiBacked {
+            let existing = try await fetchAllSmartThemeAssignments()
+            let protectedKeys = Set(existing.filter { $0.source.isGeminiBacked }.map { "\($0.videoId):\($0.themeId)" })
+            filtered = assignments.filter { !protectedKeys.contains("\($0.videoId):\($0.themeId)") }
+        } else {
+            filtered = assignments
+        }
+        if !filtered.isEmpty {
+            try await upsertSmartThemeAssignments(filtered)
+        }
+        if let cutoffUnix {
+            try await pruneSmartThemeAssignments(olderThan: cutoffUnix)
+        }
+    }
     func fetchSmartThemeAssignments(forTheme themeId: String) async throws -> [SmartThemeAssignment] { _ = themeId; return [] }
     func fetchAllSmartThemeAssignments() async throws -> [SmartThemeAssignment] { [] }
     func deleteSmartThemeAssignments(forTheme themeId: String) async throws { _ = themeId }
@@ -457,10 +556,35 @@ public extension DatabaseStore {
         cachedTokensDelta: Int,
         cacheHitsDelta: Int,
         errorsDelta: Int,
+        estimatedCostUSDDelta: Double,
         updatedAt: Int
     ) async throws -> GeminiDailyUsage {
-        _ = (requestDelta, candidatesDelta, inputTokensDelta, cachedTokensDelta, cacheHitsDelta, errorsDelta, updatedAt)
+        _ = (requestDelta, candidatesDelta, inputTokensDelta, cachedTokensDelta, cacheHitsDelta, errorsDelta, estimatedCostUSDDelta, updatedAt)
         return GeminiDailyUsage(dateKey: dateKey)
+    }
+
+    @discardableResult
+    func recordGeminiUsage(
+        dateKey: String,
+        requestDelta: Int,
+        candidatesDelta: Int,
+        inputTokensDelta: Int,
+        cachedTokensDelta: Int,
+        cacheHitsDelta: Int,
+        errorsDelta: Int,
+        updatedAt: Int
+    ) async throws -> GeminiDailyUsage {
+        try await recordGeminiUsage(
+            dateKey: dateKey,
+            requestDelta: requestDelta,
+            candidatesDelta: candidatesDelta,
+            inputTokensDelta: inputTokensDelta,
+            cachedTokensDelta: cachedTokensDelta,
+            cacheHitsDelta: cacheHitsDelta,
+            errorsDelta: errorsDelta,
+            estimatedCostUSDDelta: 0.0,
+            updatedAt: updatedAt
+        )
     }
 
     func fetchRecentGeminiUsage(limitDays: Int) async throws -> [GeminiDailyUsage] {
@@ -470,6 +594,50 @@ public extension DatabaseStore {
 
     func pruneGeminiUsageLedger(beforeDateKey cutoffDateKey: String) async throws {
         _ = cutoffDateKey
+    }
+
+    func fetchGeminiStoryPairs(
+        forVideoIds videoIds: [String],
+        model: String
+    ) async throws -> [GeminiStoryPairEntry] {
+        _ = (videoIds, model)
+        return []
+    }
+
+    func fetchRecentGeminiStoryPairs(
+        model: String,
+        since cutoffUnix: Int
+    ) async throws -> [GeminiStoryPairEntry] {
+        _ = (model, cutoffUnix)
+        return []
+    }
+
+    func upsertGeminiStoryPairs(_ entries: [GeminiStoryPairEntry]) async throws {
+        _ = entries
+    }
+
+    func pruneGeminiStoryPairs(olderThan cutoffUnix: Int) async throws {
+        _ = cutoffUnix
+    }
+
+    func fetchGeminiSyntheticFlaggedVideoIds(
+        belowAuthenticityProb threshold: Double,
+        model: String
+    ) async throws -> Set<String> {
+        try await fetchGeminiSyntheticFlaggedVideoIds(
+            belowAuthenticityProb: threshold,
+            model: model,
+            since: nil
+        )
+    }
+
+    func fetchGeminiSyntheticFlaggedVideoIds(
+        belowAuthenticityProb threshold: Double,
+        model: String,
+        since cutoffUnix: Int?
+    ) async throws -> Set<String> {
+        _ = (threshold, model, cutoffUnix)
+        return []
     }
 }
 
@@ -505,8 +673,26 @@ public protocol GeminiDecisionsClienting: Sendable {
     func resetCircuitBreaker() async
 }
 
+public struct FetchedVideoThumbnail: Sendable, Equatable {
+    public var data: Data
+    public var mimeType: String
+
+    public init(data: Data, mimeType: String = "image/jpeg") {
+        self.data = data
+        self.mimeType = mimeType
+    }
+}
+
 public protocol VideoThumbnailFetching: Sendable {
     func fetchJPEGData(for thumbnailURL: String) async -> Data?
+    func fetchThumbnail(for thumbnailURL: String) async -> FetchedVideoThumbnail?
+}
+
+public extension VideoThumbnailFetching {
+    func fetchThumbnail(for thumbnailURL: String) async -> FetchedVideoThumbnail? {
+        guard let data = await fetchJPEGData(for: thumbnailURL) else { return nil }
+        return FetchedVideoThumbnail(data: data, mimeType: "image/jpeg")
+    }
 }
 
 public protocol AuthProviding: Sendable {
@@ -549,9 +735,16 @@ public protocol EPGScheduling: Sendable {
     func blockChannelGlobally(channelId: String, activeThemeId: String?, currentVideoId: String?, now: Int) async throws -> CurationUndoAction
     func undoCurationAction(_ action: CurationUndoAction, now: Int) async throws
     func replaceUnplayableVideo(themeId: String, videoId: String, now: Int) async throws -> EPGSlot?
+    @discardableResult
+    func persistThemeSlotsPreservingPast(themeId: String, newSlots: [EPGSlot], now: Int) async throws -> Bool
 }
 
 public extension EPGScheduling {
+    @discardableResult
+    func persistThemeSlotsPreservingPast(themeId: String, newSlots: [EPGSlot], now: Int) async throws -> Bool {
+        _ = (themeId, newSlots, now)
+        return false
+    }
     func ensureRollingSchedule(
         now: Int,
         preservingActiveVideo: (themeId: String, videoId: String)?

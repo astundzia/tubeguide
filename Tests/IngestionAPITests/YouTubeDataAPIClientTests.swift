@@ -748,8 +748,8 @@ struct YouTubeDataAPIClientTests {
                 searchCallNumber.record(request)
                 #expect(query["part"] == "snippet")
                 #expect(query["type"] == "video")
-                #expect(query["videoEmbeddable"] == "true")
-                #expect(query["maxResults"] == "25")
+                #expect(query["videoEmbeddable"] == nil)
+                #expect(query["maxResults"] == "50")
                 #expect(query["q"] == "Swift Concurrency")
 
                 if searchCallNumber.count == 1 {
@@ -1068,8 +1068,9 @@ struct YouTubeDataAPIClientTests {
             #expect(error == .quotaExceeded(operation: "videos.list", remaining: 0))
         }
 
+        // HTTP 500 reached Google's endpoint (1 unit billed), while 401 and 403 quotaExceeded did not bill local quota.
         let quota = try await client.currentQuotaStatus()
-        #expect(quota.totalUnitsUsed == 0)
+        #expect(quota.totalUnitsUsed == 1)
         #expect(quota.searchUnitsUsed == 0)
     }
 
@@ -1515,8 +1516,18 @@ struct YouTubeDataAPIClientTests {
         }
         #expect(recorder.count == 2)
 
-        // 5. After remote-quota cooldown elapses, circuit breaker clears and requests succeed again.
+        // 5. Still paused after 15 minutes (daily quota only resets at midnight Pacific Time).
         clock.advance(by: YouTubeDataAPIClient.defaultRemoteQuotaCooldownSec)
+        do {
+            _ = try await client.syncSubscriptions()
+            Issue.record("Expected remote-quota circuit breaker to stay active until Pacific midnight")
+        } catch let error as DomainError {
+            #expect(error == .quotaExceeded(operation: "subscriptions.list", remaining: 0))
+        }
+        #expect(recorder.count == 2)
+
+        // 6. After midnight Pacific Time passes, circuit breaker clears and requests succeed again.
+        clock.advance(by: 24 * 3600)
         let synced = try await client.syncSubscriptions()
         #expect(synced.isEmpty)
         #expect(recorder.count == 3)
@@ -1712,9 +1723,9 @@ struct YouTubeDataAPIClientTests {
         #expect(lastQuery["playlistId"] == "UU_DEEP_1")
         #expect(lastQuery["pageToken"] == "page_2_tok")
 
-        // Quota: 2 successful playlistItems.list (404 not charged) + 2 videos.list = 4 units total
+        // Quota: 3 reached playlistItems.list calls (including HTTP 404, which YouTube charges 1 unit for) + 2 videos.list = 5 units total
         let quota = try await client.currentQuotaStatus()
-        #expect(quota.totalUnitsUsed == 4)
+        #expect(quota.totalUnitsUsed == 5)
     }
 
     @Test("discoverVideos with forceRefresh bypasses 48h cache, advances pageToken, rotates order, and tags discoveryThemeId")

@@ -70,6 +70,7 @@ public actor BackgroundFeedSyncService {
     private var lastTagFeedCount: Int = 0
     private var lastRoutedCount: Int = 0
     private var tagRotationCursor: Int = 0
+    private var tagVariantTick: Int = 0
     private var lastError: String?
 
     public init(
@@ -128,8 +129,9 @@ public actor BackgroundFeedSyncService {
     }
 
     /// Runs a single coalesced multi-feed sync respecting `CurationSettings` toggles (unless `force` is `true`).
+    /// Pass `notifyObservers: true` only for periodic background ticks so explicit foreground callers never double-fire post-sync handlers.
     @discardableResult
-    public func syncFeedsNow(force: Bool = false) async throws -> FeedSyncSummary {
+    public func syncFeedsNow(force: Bool = false, notifyObservers: Bool = false) async throws -> FeedSyncSummary {
         try Task.checkCancellation()
 
         let settings = (try? await store.fetchCurationSettings()) ?? CurationSettings()
@@ -143,21 +145,24 @@ public actor BackgroundFeedSyncService {
         if let existingToken = inFlightSyncToken, inFlightSyncTask != nil {
             token = existingToken
         } else {
+            // Synchronously assign BOTH token and task before any `await` so concurrent callers
+            // can never race across actor suspension and spawn overlapping offscreen WKWebViews!
             let newToken = UUID()
             inFlightSyncToken = newToken
-            let tagPlan = await buildTagAndTopicChipPlan(maxTagQueries: force ? 10 : 6, onlyThemeId: nil)
-            let request = YouTubeWebFeedRequest(
-                includeHomeFeed: wantsHome,
-                includeSubscriptionsFeed: wantsHome,
-                includeWatchLater: wantsWatchLater,
-                includeLikedVideos: wantsHome || wantsWatchLater,
-                maxHomeTopicChips: 6,
-                preferredTopicKeywords: tagPlan.preferredKeywords,
-                tagQueries: settings.preferSubscribedRatio < 1.0 ? tagPlan.queries : []
-            )
             let newTask = Task<FeedSyncSummary, Error> {
                 do {
-                    let summary = try await self.performFeedSync(request: request)
+                    let tagPlan = await self.buildTagAndTopicChipPlan(maxTagQueries: force ? 10 : 6, onlyThemeId: nil)
+                    let request = YouTubeWebFeedRequest(
+                        includeHomeFeed: wantsHome,
+                        includeSubscriptionsFeed: wantsHome,
+                        includeWatchLater: wantsWatchLater,
+                        includeLikedVideos: wantsHome || wantsWatchLater,
+                        maxHomeTopicChips: 6,
+                        preferredTopicKeywords: tagPlan.preferredKeywords,
+                        tagQueries: settings.preferSubscribedRatio < 1.0 ? tagPlan.queries : [],
+                        preferredLanguageCode: settings.preferredVideoLanguage.isoCode
+                    )
+                    let summary = try await self.performFeedSync(request: request, notifyObservers: notifyObservers)
                     self.completeSyncWaiters(token: newToken, result: .success(summary))
                     return summary
                 } catch {
@@ -209,7 +214,7 @@ public actor BackgroundFeedSyncService {
                     guard let service = self else { return false }
                     if await service.shouldRunPeriodicSync() {
                         do {
-                            _ = try await service.syncFeedsNow(force: false)
+                            _ = try await service.syncFeedsNow(force: false, notifyObservers: true)
                         } catch is CancellationError {
                             return false
                         } catch {
@@ -234,16 +239,32 @@ public actor BackgroundFeedSyncService {
         periodicTaskToken = nil
         periodicTask?.cancel()
         periodicTask = nil
+        if let task = inFlightSyncTask {
+            inFlightSyncTask = nil
+            inFlightSyncToken = nil
+            task.cancel()
+        }
+        let waiters = Array(syncWaiters.values)
+        syncWaiters.removeAll()
+        for continuation in waiters {
+            continuation.resume(throwing: CancellationError())
+        }
     }
 
     /// Fetches zero-quota YouTube web search / hashtag videos specifically for a single channel's `topicTags`.
+    /// Waits for any in-flight full feed sync to finish so two offscreen WKWebViews never run concurrently.
     @discardableResult
-    public func syncChannelTagsNow(forThemeId themeId: String) async throws -> FeedSyncSummary {
+    public func syncChannelTagsNow(forThemeId themeId: String, notifyObservers: Bool = false) async throws -> FeedSyncSummary {
         try Task.checkCancellation()
+        if let activeTask = inFlightSyncTask {
+            _ = try? await activeTask.value
+            try Task.checkCancellation()
+        }
         let tagPlan = await buildTagAndTopicChipPlan(maxTagQueries: 8, onlyThemeId: themeId)
         guard !tagPlan.queries.isEmpty else {
             return FeedSyncSummary(syncedAt: clock.nowUnix)
         }
+        let settings = (try? await store.fetchCurationSettings()) ?? CurationSettings()
         let request = YouTubeWebFeedRequest(
             includeHomeFeed: false,
             includeSubscriptionsFeed: false,
@@ -254,9 +275,10 @@ public actor BackgroundFeedSyncService {
             maxSubscriptionPages: 0,
             maxWatchLaterPages: 0,
             preferredTopicKeywords: tagPlan.preferredKeywords,
-            tagQueries: tagPlan.queries
+            tagQueries: tagPlan.queries,
+            preferredLanguageCode: settings.preferredVideoLanguage.isoCode
         )
-        return try await performFeedSync(request: request)
+        return try await performFeedSync(request: request, notifyObservers: notifyObservers)
     }
 
     public func status() -> FeedSyncStatus {
@@ -273,10 +295,13 @@ public actor BackgroundFeedSyncService {
         )
     }
 
-    /// Standard YouTube search `sp` parameter: Video-only + Medium (4–20m) or Long (>20m) to auto-exclude Shorts.
-    private static let mediumVideoSearchParams = "EgIYAw%3D%3D"
-    private static let longVideoSearchParams = "EgIYAg%3D%3D"
-    private static let recentMonthVideoSearchParams = "EgIIBA%3D%3D"
+    /// Raw Base64 YouTube InnerTube `/youtubei/v1/search` `params` protobufs (NOT URL-percent-encoded!):
+    /// - `EgIYAw==`: type=VIDEO + duration=MEDIUM (4–20m)
+    /// - `EgIYAg==`: type=VIDEO + duration=LONG (>20m)
+    /// - `EgYIBBABGAM=`: upload_date=THIS_MONTH + type=VIDEO + duration=MEDIUM (4–20m)
+    private static let mediumVideoSearchParams = "EgIYAw=="
+    private static let longVideoSearchParams = "EgIYAg=="
+    private static let recentMonthVideoSearchParams = "EgYIBBABGAM="
 
     private func buildTagAndTopicChipPlan(
         maxTagQueries: Int,
@@ -317,7 +342,8 @@ public actor BackgroundFeedSyncService {
         }
 
         var allQueries: [TagFeedQuery] = []
-        let filterVariants = [Self.mediumVideoSearchParams, Self.longVideoSearchParams, Self.recentMonthVideoSearchParams]
+        let variantTick = tagVariantTick
+        tagVariantTick &+= 1
 
         for theme in orderedThemes {
             addPref(theme.name)
@@ -325,13 +351,20 @@ public actor BackgroundFeedSyncService {
                 addPref(tag)
             }
             let effectiveTags = !theme.topicTags.isEmpty ? theme.topicTags : Array(theme.discoveryQueries.prefix(2))
+            // Pick search filter variants that actually match the theme's duration bounds!
+            var themeVariants: [String] = []
+            if theme.minDurationSec < 1200 {
+                themeVariants.append(Self.mediumVideoSearchParams)
+                themeVariants.append(Self.recentMonthVideoSearchParams)
+            }
+            if theme.maxDurationSec >= 1200 {
+                themeVariants.append(Self.longVideoSearchParams)
+            }
+            if themeVariants.isEmpty {
+                themeVariants = [Self.mediumVideoSearchParams]
+            }
             for (tagIdx, tag) in effectiveTags.enumerated() {
-                let sp: String
-                if theme.minDurationSec >= 1200 {
-                    sp = Self.longVideoSearchParams
-                } else {
-                    sp = filterVariants[(tagRotationCursor + tagIdx) % filterVariants.count]
-                }
+                let sp = themeVariants[(variantTick + tagIdx) % themeVariants.count]
                 allQueries.append(TagFeedQuery(themeId: theme.themeId, tag: tag, searchParams: sp))
             }
         }
@@ -340,11 +373,11 @@ public actor BackgroundFeedSyncService {
             return (preferred, [])
         }
 
-        if onlyThemeId != nil || allQueries.count <= maxTagQueries {
-            return (preferred, Array(allQueries.prefix(maxTagQueries)))
+        if allQueries.count <= maxTagQueries {
+            return (preferred, allQueries)
         }
 
-        // Rotate deterministically across sync cycles so every channel's tags get fresh coverage.
+        // Rotate deterministically across sync cycles (including single-theme tag refreshes with >8 tags).
         let start = tagRotationCursor % allQueries.count
         var rotated: [TagFeedQuery] = []
         rotated.reserveCapacity(maxTagQueries)
@@ -357,119 +390,167 @@ public actor BackgroundFeedSyncService {
 
     // MARK: - Core Ingestion Pipeline
 
-    private func performFeedSync(request: YouTubeWebFeedRequest) async throws -> FeedSyncSummary {
+    private func performFeedSync(request: YouTubeWebFeedRequest, notifyObservers: Bool = false) async throws -> FeedSyncSummary {
         do {
             try Task.checkCancellation()
-            let payload = try await feedLoader.loadFeeds(request: request)
-            try Task.checkCancellation()
-
             let now = clock.nowUnix
 
             var homeVideos: [ParsedFeedVideo] = []
-            var seenHome: Set<String> = []
-            for rawPage in payload.homePages {
-                guard let parsed = try? parser.parseFeedPage(
-                    from: rawPage,
-                    topicLabel: nil,
-                    syncedAt: now,
-                    startingRank: homeVideos.count
-                ) else { continue }
-                for item in parsed.videos where !item.isShort && !item.isLiveOrUpcoming {
-                    if seenHome.insert(item.videoId).inserted {
-                        homeVideos.append(item)
-                    }
-                }
-            }
-
             var chipVideos: [ParsedFeedVideo] = []
-            var seenChip: Set<String> = []
             var chipNames: [String] = []
-            for chipPayload in payload.homeChipPages {
-                guard let parsed = try? parser.parseFeedPage(
-                    from: chipPayload.json,
-                    topicLabel: chipPayload.chipTitle,
-                    syncedAt: now,
-                    startingRank: chipVideos.count
-                ) else { continue }
-                if !parsed.videos.isEmpty {
-                    chipNames.append(chipPayload.chipTitle)
-                }
-                for item in parsed.videos where !item.isShort && !item.isLiveOrUpcoming {
-                    if seenChip.insert(item.videoId).inserted {
-                        chipVideos.append(item)
-                    }
-                }
-            }
-
             var subVideos: [ParsedFeedVideo] = []
-            var seenSub: Set<String> = []
-            for rawPage in payload.subscriptionsPages {
-                guard let parsed = try? parser.parseFeedPage(
-                    from: rawPage,
-                    topicLabel: nil,
-                    syncedAt: now,
-                    startingRank: subVideos.count
-                ) else { continue }
-                for item in parsed.videos where !item.isShort && !item.isLiveOrUpcoming {
-                    if seenSub.insert(item.videoId).inserted {
-                        subVideos.append(item)
-                    }
-                }
-            }
-
             var watchLaterVideos: [ParsedFeedVideo] = []
-            var seenWL: Set<String> = []
-            for rawPage in payload.watchLaterPages {
-                guard let parsed = try? parser.parseFeedPage(
-                    from: rawPage,
-                    topicLabel: "Watch Later",
-                    syncedAt: now,
-                    startingRank: watchLaterVideos.count
-                ) else { continue }
-                for item in parsed.videos where !item.isShort && !item.isLiveOrUpcoming {
-                    if seenWL.insert(item.videoId).inserted {
-                        watchLaterVideos.append(item)
-                    }
-                }
-            }
-
             var likedVideos: [ParsedFeedVideo] = []
-            var seenLiked: Set<String> = []
-            for rawPage in payload.likedVideosPages {
-                guard let parsed = try? parser.parseFeedPage(
-                    from: rawPage,
-                    topicLabel: nil,
-                    syncedAt: now,
-                    startingRank: likedVideos.count
-                ) else { continue }
-                for item in parsed.videos {
-                    if seenLiked.insert(item.videoId).inserted {
-                        likedVideos.append(item)
-                    }
-                }
-            }
-
             var tagVideos: [(themeId: String, tag: String, item: ParsedFeedVideo)] = []
-            var seenTagPairs: Set<String> = []
-            for tagPayload in payload.tagFeedPages {
-                guard let parsed = try? parser.parseFeedPage(
-                    from: tagPayload.json,
-                    topicLabel: tagPayload.tag,
-                    syncedAt: now,
-                    startingRank: tagVideos.count
-                ) else { continue }
-                for item in parsed.videos where !item.isShort && !item.isLiveOrUpcoming {
-                    let pairKey = "\(tagPayload.themeId):\(item.videoId)"
-                    if seenTagPairs.insert(pairKey).inserted {
-                        tagVideos.append((themeId: tagPayload.themeId, tag: tagPayload.tag, item: item))
+            var didFetchWatchLater = false
+
+            // Parse raw JSON strings inside a scoped autoreleasepool so the large multi-feed payload
+            // is freed immediately before network enrichment and SQLite persistence.
+            do {
+                let payload = try await feedLoader.loadFeeds(request: request)
+                try Task.checkCancellation()
+                didFetchWatchLater = payload.didFetchWatchLater
+
+                autoreleasepool {
+                    var seenHome: Set<String> = []
+                    for rawPage in payload.homePages {
+                        guard let parsed = try? parser.parseFeedPage(
+                            from: rawPage,
+                            topicLabel: nil,
+                            syncedAt: now,
+                            startingRank: homeVideos.count
+                        ) else { continue }
+                        for item in parsed.videos where !item.isShort && !item.isLiveOrUpcoming {
+                            if seenHome.insert(item.videoId).inserted {
+                                homeVideos.append(item)
+                            }
+                        }
+                    }
+
+                    var seenChip: Set<String> = []
+                    for chipPayload in payload.homeChipPages {
+                        guard let parsed = try? parser.parseFeedPage(
+                            from: chipPayload.json,
+                            topicLabel: chipPayload.chipTitle,
+                            syncedAt: now,
+                            startingRank: chipVideos.count
+                        ) else { continue }
+                        if !parsed.videos.isEmpty {
+                            chipNames.append(chipPayload.chipTitle)
+                        }
+                        for item in parsed.videos where !item.isShort && !item.isLiveOrUpcoming {
+                            if seenChip.insert(item.videoId).inserted {
+                                chipVideos.append(item)
+                            }
+                        }
+                    }
+
+                    var seenSub: Set<String> = []
+                    for rawPage in payload.subscriptionsPages {
+                        guard let parsed = try? parser.parseFeedPage(
+                            from: rawPage,
+                            topicLabel: nil,
+                            syncedAt: now,
+                            startingRank: subVideos.count
+                        ) else { continue }
+                        for item in parsed.videos where !item.isShort && !item.isLiveOrUpcoming {
+                            if seenSub.insert(item.videoId).inserted {
+                                subVideos.append(item)
+                            }
+                        }
+                    }
+
+                    var seenWL: Set<String> = []
+                    for rawPage in payload.watchLaterPages {
+                        guard let parsed = try? parser.parseFeedPage(
+                            from: rawPage,
+                            topicLabel: "Watch Later",
+                            syncedAt: now,
+                            startingRank: watchLaterVideos.count
+                        ) else { continue }
+                        for item in parsed.videos where !item.isShort && !item.isLiveOrUpcoming {
+                            if seenWL.insert(item.videoId).inserted {
+                                watchLaterVideos.append(item)
+                            }
+                        }
+                    }
+
+                    var seenLiked: Set<String> = []
+                    for rawPage in payload.likedVideosPages {
+                        guard let parsed = try? parser.parseFeedPage(
+                            from: rawPage,
+                            topicLabel: nil,
+                            syncedAt: now,
+                            startingRank: likedVideos.count
+                        ) else { continue }
+                        for item in parsed.videos {
+                            if seenLiked.insert(item.videoId).inserted {
+                                likedVideos.append(item)
+                            }
+                        }
+                    }
+
+                    var seenTagPairs: Set<String> = []
+                    for tagPayload in payload.tagFeedPages {
+                        guard let parsed = try? parser.parseFeedPage(
+                            from: tagPayload.json,
+                            topicLabel: tagPayload.tag,
+                            syncedAt: now,
+                            startingRank: tagVideos.count
+                        ) else { continue }
+                        for item in parsed.videos where !item.isShort && !item.isLiveOrUpcoming {
+                            let pairKey = "\(tagPayload.themeId):\(item.videoId)"
+                            if seenTagPairs.insert(pairKey).inserted {
+                                tagVideos.append((themeId: tagPayload.themeId, tag: tagPayload.tag, item: item))
+                            }
+                        }
                     }
                 }
             }
 
-            // Collect ordered unique candidate IDs for API batch enrichment (Watch Later + Home + Subs + Chips + Tags).
+            // Load active themes & channels early so tag-search spam/out-of-duration/blocked items are filtered
+            // BEFORE wasting API enrichment quota or persisting rejected videos into SQLite.
+            let initialChannelsById: [String: Channel] = Dictionary(
+                uniqueKeysWithValues: (((try? await store.fetchAllChannels()) ?? []))
+                    .map { ($0.channelId, $0) }
+            )
+            let themesById: [String: Theme] = Dictionary(
+                uniqueKeysWithValues: (((try? await store.fetchActiveThemes()) ?? []))
+                    .map { ($0.themeId, $0) }
+            )
+            let preFilteredTagVideos = tagVideos.filter { entry in
+                guard let theme = themesById[entry.themeId] else { return false }
+                if let chId = entry.item.channelId, initialChannelsById[chId]?.isBlocked == true {
+                    return false
+                }
+                if let dur = entry.item.durationSec, dur > 0 {
+                    if dur < theme.minDurationSec || dur > theme.maxDurationSec {
+                        return false
+                    }
+                }
+                let isSub = entry.item.channelId.flatMap { initialChannelsById[$0]?.isSubscribed } ?? false
+                if !isSub, let parsedViews = entry.item.viewCount {
+                    let ageSec = entry.item.estimatedPublishedAt.map { max(0, now - $0) } ?? (7 * 86_400)
+                    let minViews = ageSec <= (48 * 3600)
+                        ? ConfigConstants.minTagVideoViewsRecent48h
+                        : ConfigConstants.minTagVideoViewsOlder48h
+                    if parsedViews < minViews {
+                        return false
+                    }
+                }
+                return true
+            }
+
+            // Collect ordered unique candidate IDs for API batch enrichment (Watch Later + Home + Subs + Chips + pre-filtered Tags).
             var allParsedByVideoId: [String: ParsedFeedVideo] = [:]
             var enrichOrderIds: [String] = []
             var seenEnrichIds: Set<String> = []
+            let nonTagFeedIds: Set<String> = Set(
+                watchLaterVideos.map(\.videoId)
+                    + homeVideos.map(\.videoId)
+                    + subVideos.map(\.videoId)
+                    + chipVideos.map(\.videoId)
+            )
 
             func collectForEnrichment(_ list: [ParsedFeedVideo]) {
                 for item in list {
@@ -486,21 +567,31 @@ public actor BackgroundFeedSyncService {
             collectForEnrichment(homeVideos)
             collectForEnrichment(subVideos)
             collectForEnrichment(chipVideos)
-            collectForEnrichment(tagVideos.map(\.item))
+            collectForEnrichment(preFilteredTagVideos.map(\.item))
 
-            // 1. Batch-enrich uncached video IDs via YouTube Data API v3 (`videos.list`, 1 unit/50 videos)
-            //    when OAuth is connected.
+            // 1. Filter out already-cached SQLite videos BEFORE applying the 350 enrichment cap so
+            //    tag-fetched videos are never starved behind hundreds of already-cached Watch Later/Home items.
+            let preExistingVideos = enrichOrderIds.isEmpty
+                ? []
+                : ((try? await store.fetchVideos(ids: enrichOrderIds)) ?? [])
+            let cachedPlayableIds = Set(
+                preExistingVideos
+                    .filter { $0.rawDurationSec > 0 && !$0.isUnavailable && !$0.channelId.hasPrefix("feed-ch-") }
+                    .map(\.videoId)
+            )
+            let uncachedOrderIds = enrichOrderIds.filter { !cachedPlayableIds.contains($0) }
+
             var newlyEnrichedCount = 0
-            if !enrichOrderIds.isEmpty, let enrichFn = enrichUncachedVideos {
-                let capIds = Array(enrichOrderIds.prefix(350))
+            if !uncachedOrderIds.isEmpty, let enrichFn = enrichUncachedVideos {
+                let capIds = Array(uncachedOrderIds.prefix(350))
                 if let fetched = try? await enrichFn(capIds) {
                     newlyEnrichedCount = fetched.count
                 }
             }
 
             // 2. Zero-OAuth / quota-exhausted fallback: for any feed videos still absent from SQLite
-            //    that have parsed title & positive duration, persist clean Video + Channel rows directly
-            //    from the InnerTube feed card so the user's feed still works without burning quota.
+            //    that have parsed title & positive duration, persist clean Video + Channel rows directly.
+            //    Never stamp unknown publish dates with `now` (use `0` so old Watch Later items never display fake "NEW • Just now").
             let existingVideos = enrichOrderIds.isEmpty
                 ? []
                 : ((try? await store.fetchVideos(ids: enrichOrderIds)) ?? [])
@@ -517,6 +608,18 @@ public actor BackgroundFeedSyncService {
                       duration > 0
                 else {
                     continue
+                }
+                // For tag-only videos without API enrichment, require a known positive parsed view count
+                // meeting the quality floor so unparsed 0-view spam is never persisted into `videos`.
+                if !nonTagFeedIds.contains(vid) {
+                    let parsedViews = parsed.viewCount ?? 0
+                    let ageSec = parsed.estimatedPublishedAt.map { max(0, now - $0) } ?? (7 * 86_400)
+                    let minViews = ageSec <= (48 * 3600)
+                        ? ConfigConstants.minTagVideoViewsRecent48h
+                        : ConfigConstants.minTagVideoViewsOlder48h
+                    if parsedViews < minViews {
+                        continue
+                    }
                 }
                 let channelTitle = (parsed.channelTitle?.isEmpty == false) ? parsed.channelTitle! : "YouTube Creator"
                 let channelId: String
@@ -535,7 +638,7 @@ public actor BackgroundFeedSyncService {
                         )
                     )
                 }
-                let publishedAt = parsed.estimatedPublishedAt ?? now
+                let publishedAt = parsed.estimatedPublishedAt ?? 0
                 fallbackVideos.append(
                     Video(
                         videoId: vid,
@@ -563,18 +666,15 @@ public actor BackgroundFeedSyncService {
             }
 
             // 3. Persist FeedSignals for every video that actually exists in `videos` (FK-safe).
-            //    Apply a deterministic quality floor for unsubscribed tag-pulled videos.
-            let storedVideosById: [String: Video] = Dictionary(
-                uniqueKeysWithValues: (((try? await store.fetchVideos(ids: Array(persistedVideoIds))) ?? []))
-                    .map { ($0.videoId, $0) }
-            )
+            //    Defer language/synthetic filtering to SmartThemeRouter / CandidateFilter so toggling
+            //    settings immediately recovers tag signals without waiting for another scrape.
+            var storedVideosById = Dictionary(uniqueKeysWithValues: existingVideos.map { ($0.videoId, $0) })
+            for v in fallbackVideos where storedVideosById[v.videoId] == nil {
+                storedVideosById[v.videoId] = v
+            }
             let allChannelsById: [String: Channel] = Dictionary(
                 uniqueKeysWithValues: (((try? await store.fetchAllChannels()) ?? []))
                     .map { ($0.channelId, $0) }
-            )
-            let themesById: [String: Theme] = Dictionary(
-                uniqueKeysWithValues: (((try? await store.fetchActiveThemes()) ?? []))
-                    .map { ($0.themeId, $0) }
             )
 
             var acceptedTagCount = 0
@@ -615,7 +715,7 @@ public actor BackgroundFeedSyncService {
                     )
                 )
             }
-            for entry in tagVideos where persistedVideoIds.contains(entry.item.videoId) {
+            for entry in preFilteredTagVideos where persistedVideoIds.contains(entry.item.videoId) {
                 guard let video = storedVideosById[entry.item.videoId],
                       let theme = themesById[entry.themeId],
                       !video.isUnavailable, !video.isLiveOrUpcoming, !video.isDismissed else {
@@ -632,11 +732,11 @@ public actor BackgroundFeedSyncService {
                 }
                 let isSubscribed = allChannelsById[video.channelId]?.isSubscribed ?? false
                 if !isSubscribed {
-                    let ageSec = max(0, now - video.publishedAt)
+                    let ageSec = video.publishedAt > 0 ? max(0, now - video.publishedAt) : (7 * 86_400)
                     let minViews = ageSec <= (48 * 3600)
                         ? ConfigConstants.minTagVideoViewsRecent48h
                         : ConfigConstants.minTagVideoViewsOlder48h
-                    if video.viewCount > 0 && video.viewCount < minViews {
+                    if video.viewCount < minViews {
                         continue
                     }
                 }
@@ -668,10 +768,11 @@ public actor BackgroundFeedSyncService {
                 try await store.upsertFeedSignals(signalsToUpsert)
             }
             if !tagAssignmentsToUpsert.isEmpty {
-                try await store.upsertSmartThemeAssignments(tagAssignmentsToUpsert)
+                // Never downgrade existing `.geminiDecisions` or `.hybrid` rows!
+                try await store.insertSmartThemeAssignmentsIfAbsent(tagAssignmentsToUpsert)
             }
 
-            if payload.didFetchWatchLater {
+            if didFetchWatchLater {
                 let wlSignals = watchLaterVideos.compactMap { item -> FeedSignal? in
                     guard persistedVideoIds.contains(item.videoId) else { return nil }
                     return FeedSignal(
@@ -734,7 +835,7 @@ public actor BackgroundFeedSyncService {
             }
             lastError = nil
 
-            if let onFeedSynced {
+            if notifyObservers, let onFeedSynced {
                 await onFeedSynced(summary)
             }
             return summary

@@ -22,6 +22,59 @@ public enum GeminiDecisionModel: String, Sendable, Codable, CaseIterable, Hashab
         case .geminiDecision1: return "Decision 1"
         }
     }
+
+    /// Official Google Gemini Developer API paid-tier rate in USD per 1,000,000 input tokens (0 output tokens).
+    public var inputCostPerMillionTokensUSD: Double {
+        switch self {
+        case .geminiDecision2, .geminiDecision1:
+            return ConfigConstants.geminiStandardInputCostPerMillionUSD
+        }
+    }
+}
+
+/// Pure pricing & USD formatting helper for Google Gemini Decisions API (`$0.10 / 1M input tokens`, 0 output tokens).
+public enum GeminiDecisionsPricing: Sendable {
+    public static func inputCostPerMillionUSD(for model: String) -> Double {
+        let normalized = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let parsed = GeminiDecisionModel(rawValue: normalized) {
+            return parsed.inputCostPerMillionTokensUSD
+        }
+        return ConfigConstants.geminiStandardInputCostPerMillionUSD
+    }
+
+    public static func estimatedCostUSD(
+        inputTokens: Int,
+        model: String = ConfigConstants.geminiDefaultModel
+    ) -> Double {
+        guard inputTokens > 0 else { return 0.0 }
+        let rate = inputCostPerMillionUSD(for: model)
+        return (Double(inputTokens) / 1_000_000.0) * rate
+    }
+
+    /// Formats USD spend with sub-cent precision below `$0.01` so small token batches remain visible.
+    public static func formattedUSD(_ amount: Double, showSubCentPrecision: Bool = true) -> String {
+        guard amount.isFinite, amount > 0 else { return "$0.00" }
+        if showSubCentPrecision {
+            if amount < 0.0001 {
+                return "<$0.0001"
+            }
+            if amount < 0.01 {
+                return String(format: "$%.4f", amount)
+            }
+        }
+        return String(format: "$%.2f", amount)
+    }
+
+    /// Standard daily spend cap presets exposed in Settings (`0.0` = no dollar cap).
+    public static let dailyCostCapPresetsUSD: [Double] = [0.05, 0.10, 0.25, 0.50, 1.00, 2.50, 5.00, 0.0]
+
+    public static func formattedCapPreset(_ capUSD: Double) -> String {
+        guard capUSD.isFinite, capUSD > 0 else { return "No $ Cap" }
+        if capUSD < 0.01 {
+            return "\(formattedUSD(capUSD, showSubCentPrecision: true)) / day"
+        }
+        return "\(String(format: "$%.2f", capUSD)) / day"
+    }
 }
 
 /// Strategy controlling how optional Gemini Decisions routing layers onto on-device `SmartThemeRouter`.
@@ -252,12 +305,16 @@ public struct GeminiDecisionQuestion: Sendable, Codable, Equatable, Hashable {
         trueDescription: String? = nil,
         falseDescription: String? = nil
     ) -> GeminiDecisionQuestion {
+        let trimmedTrue = trueDescription?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedFalse = falseDescription?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let validTrue = (trimmedTrue?.isEmpty == false) ? trimmedTrue : nil
+        let validFalse = (trimmedFalse?.isEmpty == false) ? trimmedFalse : nil
         let criteria: GeminiDecisionCriteria?
-        if (trueDescription?.isEmpty == false) || (falseDescription?.isEmpty == false) {
+        if validTrue != nil || validFalse != nil {
             criteria = .noul(
                 GeminiNoulCriteria(
-                    trueDescription: trueDescription,
-                    falseDescription: falseDescription
+                    trueDescription: validTrue,
+                    falseDescription: validFalse
                 )
             )
         } else {
@@ -462,13 +519,16 @@ public struct GeminiDecisionUsage: Sendable, Codable, Equatable, Hashable {
 /// Input safety feedback from `CreateDecisionResponse.prompt_feedback`.
 public struct GeminiPromptFeedback: Sendable, Codable, Equatable, Hashable {
     public var blockReason: String?
+    public var blockReasonMessage: String?
 
     private enum CodingKeys: String, CodingKey {
         case blockReason = "block_reason"
+        case blockReasonMessage = "block_reason_message"
     }
 
-    public init(blockReason: String? = nil) {
+    public init(blockReason: String? = nil, blockReasonMessage: String? = nil) {
         self.blockReason = blockReason
+        self.blockReasonMessage = blockReasonMessage
     }
 }
 
@@ -515,7 +575,9 @@ public struct GeminiDecisionResponse: Sendable, Codable, Equatable {
 public enum GeminiDecisionsError: Error, Sendable, Equatable, LocalizedError {
     case apiKeyNotConfigured
     case invalidAPIKey(statusCode: Int, message: String)
+    case paymentRequired(message: String)
     case dailyBudgetExceeded(used: Int, limit: Int)
+    case dailyCostCapExceeded(spentUSD: Double, limitUSD: Double)
     case rateLimited(retryAfterSec: Int?, message: String)
     case serviceUnavailable(statusCode: Int, message: String)
     case circuitBreakerOpen(retryAfterSec: Int)
@@ -530,8 +592,12 @@ public enum GeminiDecisionsError: Error, Sendable, Equatable, LocalizedError {
             return "Gemini API key is not configured on this Mac."
         case .invalidAPIKey(let code, let message):
             return "Gemini API key rejected (HTTP \(code)): \(message)"
+        case .paymentRequired(let message):
+            return "Gemini API billing / prepay balance required: \(message)"
         case .dailyBudgetExceeded(let used, let limit):
             return "Daily Gemini Decisions limit reached (\(used) / \(limit) requests)."
+        case .dailyCostCapExceeded(let spentUSD, let limitUSD):
+            return "Daily Gemini Decisions spend cap reached (\(GeminiDecisionsPricing.formattedUSD(spentUSD)) / \(GeminiDecisionsPricing.formattedUSD(limitUSD, showSubCentPrecision: false)))."
         case .rateLimited(let retryAfter, let message):
             if let retryAfter {
                 return "Gemini Decisions rate limited (retry in \(retryAfter)s): \(message)"
@@ -590,6 +656,9 @@ public struct GeminiRoutingCacheEntry: Sendable, Codable, Equatable, Hashable {
     public var probability: Double
     public var confidence: Double
     public var qualityScore: Double?
+    /// Calibrated probability `[0, 1]` that the video is authentic human-made / real content
+    /// (low values indicate AI-generated slop, fake/fictional crime stories, or hypothetical scenarios).
+    public var authenticityProbability: Double?
     public var reason: String?
     public var evaluatedAt: Int
 
@@ -604,6 +673,7 @@ public struct GeminiRoutingCacheEntry: Sendable, Codable, Equatable, Hashable {
         probability: Double,
         confidence: Double,
         qualityScore: Double? = nil,
+        authenticityProbability: Double? = nil,
         reason: String? = nil,
         evaluatedAt: Int
     ) {
@@ -617,6 +687,7 @@ public struct GeminiRoutingCacheEntry: Sendable, Codable, Equatable, Hashable {
         self.probability = probability.isFinite ? min(1.0, max(0.0, probability)) : 0.0
         self.confidence = confidence.isFinite ? min(1.0, max(0.0, confidence)) : 0.0
         self.qualityScore = qualityScore.flatMap { $0.isFinite ? max(0.0, $0) : nil }
+        self.authenticityProbability = authenticityProbability.flatMap { $0.isFinite ? min(1.0, max(0.0, $0)) : nil }
         self.reason = reason
         self.evaluatedAt = evaluatedAt
     }
@@ -631,6 +702,7 @@ public struct GeminiDailyUsage: Sendable, Codable, Equatable, Hashable {
     public var cachedTokens: Int
     public var cacheHits: Int
     public var errorsCount: Int
+    public var estimatedCostUSD: Double
     public var updatedAt: Int
 
     public init(
@@ -641,6 +713,7 @@ public struct GeminiDailyUsage: Sendable, Codable, Equatable, Hashable {
         cachedTokens: Int = 0,
         cacheHits: Int = 0,
         errorsCount: Int = 0,
+        estimatedCostUSD: Double = 0.0,
         updatedAt: Int = 0
     ) {
         self.dateKey = dateKey
@@ -650,7 +723,16 @@ public struct GeminiDailyUsage: Sendable, Codable, Equatable, Hashable {
         self.cachedTokens = max(0, cachedTokens)
         self.cacheHits = max(0, cacheHits)
         self.errorsCount = max(0, errorsCount)
+        self.estimatedCostUSD = (estimatedCostUSD.isFinite && estimatedCostUSD > 0) ? estimatedCostUSD : 0.0
         self.updatedAt = max(0, updatedAt)
+    }
+
+    /// Returns persisted USD spend, falling back to token-based paid-tier estimation for pre-v8 ledger rows.
+    public var effectiveEstimatedCostUSD: Double {
+        if estimatedCostUSD > 0 {
+            return estimatedCostUSD
+        }
+        return GeminiDecisionsPricing.estimatedCostUSD(inputTokens: inputTokens)
     }
 }
 
@@ -665,6 +747,7 @@ public struct SmartRoutingRunSummary: Sendable, Equatable {
     public var videosEvaluatedByGemini: Int
     public var totalInputTokens: Int
     public var totalCachedTokens: Int
+    public var estimatedCostUSD: Double
     public var didFallbackToLocal: Bool
     public var lastError: String?
 
@@ -678,6 +761,7 @@ public struct SmartRoutingRunSummary: Sendable, Equatable {
         videosEvaluatedByGemini: Int = 0,
         totalInputTokens: Int = 0,
         totalCachedTokens: Int = 0,
+        estimatedCostUSD: Double = 0.0,
         didFallbackToLocal: Bool = false,
         lastError: String? = nil
     ) {
@@ -690,7 +774,76 @@ public struct SmartRoutingRunSummary: Sendable, Equatable {
         self.videosEvaluatedByGemini = max(0, videosEvaluatedByGemini)
         self.totalInputTokens = max(0, totalInputTokens)
         self.totalCachedTokens = max(0, totalCachedTokens)
+        self.estimatedCostUSD = (estimatedCostUSD.isFinite && estimatedCostUSD > 0) ? estimatedCostUSD : 0.0
         self.didFallbackToLocal = didFallbackToLocal
+        self.lastError = lastError
+    }
+}
+
+/// Persisted pairwise same-story verdict from Gemini Decisions API (`gemini_story_pairs`).
+/// Pairs are always stored in canonical lexicographic order (`videoIdA < videoIdB`).
+public struct GeminiStoryPairEntry: Sendable, Codable, Equatable, Hashable {
+    public var videoIdA: String
+    public var videoIdB: String
+    public var model: String
+    public var isSameStory: Bool
+    public var probability: Double
+    public var confidence: Double
+    public var evaluatedAt: Int
+
+    public init(
+        videoIdA: String,
+        videoIdB: String,
+        model: String,
+        isSameStory: Bool,
+        probability: Double,
+        confidence: Double,
+        evaluatedAt: Int
+    ) {
+        if videoIdA <= videoIdB {
+            self.videoIdA = videoIdA
+            self.videoIdB = videoIdB
+        } else {
+            self.videoIdA = videoIdB
+            self.videoIdB = videoIdA
+        }
+        self.model = model
+        self.isSameStory = isSameStory
+        self.probability = probability.isFinite ? min(1.0, max(0.0, probability)) : 0.0
+        self.confidence = confidence.isFinite ? min(1.0, max(0.0, confidence)) : 0.0
+        self.evaluatedAt = evaluatedAt
+    }
+
+    public var canonicalPairKey: String {
+        "\(videoIdA)|\(videoIdB)"
+    }
+}
+
+/// Summary returned from an optional Gemini same-day story deduplication pass.
+public struct StoryDedupRunSummary: Sendable, Equatable {
+    public var pairsEvaluated: Int
+    public var cacheHits: Int
+    public var duplicatePairsFound: Int
+    public var apiCalls: Int
+    public var totalInputTokens: Int
+    public var estimatedCostUSD: Double
+    public var lastError: String?
+
+    public init(
+        pairsEvaluated: Int = 0,
+        cacheHits: Int = 0,
+        duplicatePairsFound: Int = 0,
+        apiCalls: Int = 0,
+        totalInputTokens: Int = 0,
+        estimatedCostUSD: Double = 0.0,
+        lastError: String? = nil
+    ) {
+        self.pairsEvaluated = max(0, pairsEvaluated)
+        self.cacheHits = max(0, cacheHits)
+        self.duplicatePairsFound = max(0, duplicatePairsFound)
+        self.apiCalls = max(0, apiCalls)
+        self.totalInputTokens = max(0, totalInputTokens)
+        self.estimatedCostUSD = (estimatedCostUSD.isFinite && estimatedCostUSD > 0) ? estimatedCostUSD : 0.0
         self.lastError = lastError
     }
 }

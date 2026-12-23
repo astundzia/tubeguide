@@ -134,10 +134,12 @@ public struct Theme: Sendable, Codable, Equatable, Hashable, Identifiable {
         try container.encode(allowShorts, forKey: .allowShorts)
         try container.encode(discoveryQueries, forKey: .discoveryQueries)
         // Omit empty optional fields to preserve byte-identical CloudSync v1 payload hashes on untouched themes.
-        if !topicTags.isEmpty {
-            try container.encode(topicTags, forKey: .topicTags)
+        let normalizedTags = Self.normalizeTopicTags(topicTags)
+        if !normalizedTags.isEmpty {
+            try container.encode(normalizedTags, forKey: .topicTags)
         }
-        try container.encodeIfPresent(routingInstructions, forKey: .routingInstructions)
+        let normalizedInstructions = Self.normalizeRoutingInstructions(routingInstructions)
+        try container.encodeIfPresent(normalizedInstructions, forKey: .routingInstructions)
         try container.encode(sortOrder, forKey: .sortOrder)
     }
 
@@ -250,6 +252,7 @@ public struct Video: Sendable, Codable, Equatable, Hashable, Identifiable {
     public var isUnavailable: Bool
     public var isDismissed: Bool
     public var discoveryThemeId: String?
+    public var languageCode: String?
     public var fetchedAt: Int
 
     public init(
@@ -270,6 +273,7 @@ public struct Video: Sendable, Codable, Equatable, Hashable, Identifiable {
         isUnavailable: Bool = false,
         isDismissed: Bool = false,
         discoveryThemeId: String? = nil,
+        languageCode: String? = nil,
         fetchedAt: Int
     ) {
         self.videoId = videoId
@@ -289,7 +293,43 @@ public struct Video: Sendable, Codable, Equatable, Hashable, Identifiable {
         self.isUnavailable = isUnavailable
         self.isDismissed = isDismissed
         self.discoveryThemeId = discoveryThemeId
+        self.languageCode = Self.normalizedLanguageCode(languageCode)
         self.fetchedAt = fetchedAt
+    }
+
+    /// Common ISO-639-2 (3-letter) to ISO-639-1 (2-letter) mappings returned by some metadata feeds.
+    private static let iso639_2To1: [String: String] = [
+        "eng": "en", "spa": "es", "fra": "fr", "fre": "fr",
+        "deu": "de", "ger": "de", "por": "pt", "jpn": "ja",
+        "kor": "ko", "zho": "zh", "chi": "zh", "hin": "hi",
+        "ara": "ar", "ita": "it", "rus": "ru", "nld": "nl",
+        "dut": "nl", "pol": "pl", "tur": "tr", "vie": "vi",
+        "ind": "id", "ukr": "uk", "swe": "sv", "nor": "no",
+        "nob": "no", "nno": "no", "dan": "da", "fin": "fi",
+        "ces": "cs", "cze": "cs", "ell": "el", "gre": "el",
+        "heb": "he", "tha": "th", "ron": "ro", "rum": "ro",
+        "hun": "hu", "msa": "ms", "may": "ms", "fil": "tl",
+        "tgl": "tl", "cat": "ca", "hrv": "hr", "srp": "sr",
+        "slk": "sk", "slo": "sk", "bul": "bg", "ben": "bn",
+        "tam": "ta", "tel": "te", "urd": "ur", "fas": "fa",
+        "per": "fa"
+    ]
+
+    /// Normalizes a BCP-47 language tag (e.g. `"en-US"`, `"eng"`, `"es-419"`, `"zh-Hant"`) to its lowercase primary ISO-639 subtag.
+    public static func normalizedLanguageCode(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return nil }
+        let primary = trimmed.split(whereSeparator: { $0 == "-" || $0 == "_" }).first.map(String.init) ?? trimmed
+        guard primary.count >= 2, primary.count <= 3 else { return nil }
+        // YouTube uses "zxx" (no linguistic content) / "und" (undetermined) / "mul" (multiple).
+        if primary == "zxx" || primary == "und" || primary == "mul" {
+            return nil
+        }
+        if primary.count == 3, let mapped = iso639_2To1[primary] {
+            return mapped
+        }
+        return primary
     }
 }
 
@@ -843,6 +883,87 @@ public enum VideoQualityPreference: String, Sendable, Codable, CaseIterable, Has
     }
 }
 
+/// Preferred video language filter applied across EPG candidate selection, smart routing, and discovery feeds.
+public enum VideoLanguagePreference: String, Sendable, Codable, CaseIterable, Hashable, Identifiable {
+    case any = "any"
+    case english = "en"
+    case spanish = "es"
+    case french = "fr"
+    case german = "de"
+    case portuguese = "pt"
+    case italian = "it"
+    case japanese = "ja"
+    case korean = "ko"
+    case chinese = "zh"
+    case hindi = "hi"
+    case russian = "ru"
+    case arabic = "ar"
+    case dutch = "nl"
+    case polish = "pl"
+    case turkish = "tr"
+    case swedish = "sv"
+
+    public var id: String { rawValue }
+
+    /// Primary ISO-639-1 language code, or `nil` when `.any` (all languages allowed).
+    public var isoCode: String? {
+        self == .any ? nil : rawValue
+    }
+
+    public var displayName: String {
+        switch self {
+        case .any: return "All Languages"
+        case .english: return "English"
+        case .spanish: return "Spanish (Español)"
+        case .french: return "French (Français)"
+        case .german: return "German (Deutsch)"
+        case .portuguese: return "Portuguese (Português)"
+        case .italian: return "Italian (Italiano)"
+        case .japanese: return "Japanese (日本語)"
+        case .korean: return "Korean (한국어)"
+        case .chinese: return "Chinese (中文)"
+        case .hindi: return "Hindi (हिन्दी)"
+        case .russian: return "Russian (Русский)"
+        case .arabic: return "Arabic (العربية)"
+        case .dutch: return "Dutch (Nederlands)"
+        case .polish: return "Polish (Polski)"
+        case .turkish: return "Turkish (Türkçe)"
+        case .swedish: return "Swedish (Svenska)"
+        }
+    }
+
+    public var englishName: String {
+        switch self {
+        case .any: return "Any"
+        case .english: return "English"
+        case .spanish: return "Spanish"
+        case .french: return "French"
+        case .german: return "German"
+        case .portuguese: return "Portuguese"
+        case .italian: return "Italian"
+        case .japanese: return "Japanese"
+        case .korean: return "Korean"
+        case .chinese: return "Chinese"
+        case .hindi: return "Hindi"
+        case .russian: return "Russian"
+        case .arabic: return "Arabic"
+        case .dutch: return "Dutch"
+        case .polish: return "Polish"
+        case .turkish: return "Turkish"
+        case .swedish: return "Swedish"
+        }
+    }
+
+    public var usesLatinScript: Bool {
+        switch self {
+        case .english, .spanish, .french, .german, .portuguese, .italian, .dutch, .polish, .turkish, .swedish:
+            return true
+        case .any, .japanese, .korean, .chinese, .hindi, .russian, .arabic:
+            return false
+        }
+    }
+}
+
 public enum ChannelTuningMode: String, Sendable, Codable, CaseIterable, Hashable {
     case startFromBeginning = "start_from_zero"
     case syncToLiveClock = "sync_to_live_clock"
@@ -896,7 +1017,11 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
     public var geminiQualityFilterEnabled: Bool
     public var geminiIncludeThumbnails: Bool
     public var geminiDailyRequestBudget: Int
+    public var geminiDailyCostCapUSD: Double
     public var geminiMaxCandidatesPerRun: Int
+    public var preferredVideoLanguage: VideoLanguagePreference
+    public var avoidDuplicateStoriesSameDay: Bool
+    public var filterSyntheticAndFakeStories: Bool
 
     /// Default end-screen skip lead time in milliseconds (400 ms trims only the final fraction of a second).
     public static let defaultSkipEndScreenLeadMs: Int = 400
@@ -954,7 +1079,11 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
         geminiQualityFilterEnabled: Bool = true,
         geminiIncludeThumbnails: Bool = false,
         geminiDailyRequestBudget: Int = ConfigConstants.geminiDefaultDailyRequestBudget,
-        geminiMaxCandidatesPerRun: Int = ConfigConstants.geminiDefaultMaxCandidatesPerRun
+        geminiDailyCostCapUSD: Double = ConfigConstants.geminiDefaultDailyCostCapUSD,
+        geminiMaxCandidatesPerRun: Int = ConfigConstants.geminiDefaultMaxCandidatesPerRun,
+        preferredVideoLanguage: VideoLanguagePreference = .any,
+        avoidDuplicateStoriesSameDay: Bool = true,
+        filterSyntheticAndFakeStories: Bool = true
     ) {
         self.doNotReplayWatched = doNotReplayWatched
         self.recordWatchHistory = recordWatchHistory
@@ -1011,7 +1140,13 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
         self.geminiQualityFilterEnabled = geminiQualityFilterEnabled
         self.geminiIncludeThumbnails = geminiIncludeThumbnails
         self.geminiDailyRequestBudget = min(5_000, max(10, geminiDailyRequestBudget))
+        self.geminiDailyCostCapUSD = geminiDailyCostCapUSD.isFinite
+            ? min(50.0, max(0.0, geminiDailyCostCapUSD))
+            : ConfigConstants.geminiDefaultDailyCostCapUSD
         self.geminiMaxCandidatesPerRun = min(200, max(10, geminiMaxCandidatesPerRun))
+        self.preferredVideoLanguage = preferredVideoLanguage
+        self.avoidDuplicateStoriesSameDay = avoidDuplicateStoriesSameDay
+        self.filterSyntheticAndFakeStories = filterSyntheticAndFakeStories
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -1054,7 +1189,11 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
         case geminiQualityFilterEnabled
         case geminiIncludeThumbnails
         case geminiDailyRequestBudget
+        case geminiDailyCostCapUSD
         case geminiMaxCandidatesPerRun
+        case preferredVideoLanguage
+        case avoidDuplicateStoriesSameDay
+        case filterSyntheticAndFakeStories
     }
 
     private static func decodeLossyEnum<E: RawRepresentable>(
@@ -1217,8 +1356,18 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
         self.geminiIncludeThumbnails = try container.decodeIfPresent(Bool.self, forKey: .geminiIncludeThumbnails) ?? defaults.geminiIncludeThumbnails
         let rawGeminiBudget = try container.decodeIfPresent(Int.self, forKey: .geminiDailyRequestBudget) ?? defaults.geminiDailyRequestBudget
         self.geminiDailyRequestBudget = min(5_000, max(10, rawGeminiBudget))
+        let rawGeminiCostCap = try container.decodeIfPresent(Double.self, forKey: .geminiDailyCostCapUSD) ?? defaults.geminiDailyCostCapUSD
+        self.geminiDailyCostCapUSD = rawGeminiCostCap.isFinite ? min(50.0, max(0.0, rawGeminiCostCap)) : defaults.geminiDailyCostCapUSD
         let rawGeminiMaxCandidates = try container.decodeIfPresent(Int.self, forKey: .geminiMaxCandidatesPerRun) ?? defaults.geminiMaxCandidatesPerRun
         self.geminiMaxCandidatesPerRun = min(200, max(10, rawGeminiMaxCandidates))
+        self.preferredVideoLanguage = Self.decodeLossyEnum(
+            VideoLanguagePreference.self,
+            from: container,
+            forKey: .preferredVideoLanguage,
+            default: defaults.preferredVideoLanguage
+        )
+        self.avoidDuplicateStoriesSameDay = try container.decodeIfPresent(Bool.self, forKey: .avoidDuplicateStoriesSameDay) ?? defaults.avoidDuplicateStoriesSameDay
+        self.filterSyntheticAndFakeStories = try container.decodeIfPresent(Bool.self, forKey: .filterSyntheticAndFakeStories) ?? defaults.filterSyntheticAndFakeStories
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -1265,14 +1414,45 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
         try container.encode(autoRouteFeedVideosToThemes, forKey: .autoRouteFeedVideosToThemes)
         try container.encode(personalizationStrength, forKey: .personalizationStrength)
         try container.encode(pollImplicitFavoriteCreators, forKey: .pollImplicitFavoriteCreators)
-        try container.encode(geminiDecisionsEnabled, forKey: .geminiDecisionsEnabled)
-        try container.encode(geminiDecisionsModel, forKey: .geminiDecisionsModel)
-        try container.encode(geminiRoutingMode, forKey: .geminiRoutingMode)
-        try container.encode(geminiMinProbability, forKey: .geminiMinProbability)
-        try container.encode(geminiQualityFilterEnabled, forKey: .geminiQualityFilterEnabled)
-        try container.encode(geminiIncludeThumbnails, forKey: .geminiIncludeThumbnails)
-        try container.encode(geminiDailyRequestBudget, forKey: .geminiDailyRequestBudget)
-        try container.encode(geminiMaxCandidatesPerRun, forKey: .geminiMaxCandidatesPerRun)
+        // Omit v1.2+ optional curation & Gemini fields when at their default values to preserve
+        // byte-identical CloudSync v1 payload hashes across untouched settings.
+        let defaults = CurationSettings()
+        if geminiDecisionsEnabled != defaults.geminiDecisionsEnabled {
+            try container.encode(geminiDecisionsEnabled, forKey: .geminiDecisionsEnabled)
+        }
+        if geminiDecisionsModel != defaults.geminiDecisionsModel {
+            try container.encode(geminiDecisionsModel, forKey: .geminiDecisionsModel)
+        }
+        if geminiRoutingMode != defaults.geminiRoutingMode {
+            try container.encode(geminiRoutingMode, forKey: .geminiRoutingMode)
+        }
+        if geminiMinProbability != defaults.geminiMinProbability {
+            try container.encode(geminiMinProbability, forKey: .geminiMinProbability)
+        }
+        if geminiQualityFilterEnabled != defaults.geminiQualityFilterEnabled {
+            try container.encode(geminiQualityFilterEnabled, forKey: .geminiQualityFilterEnabled)
+        }
+        if geminiIncludeThumbnails != defaults.geminiIncludeThumbnails {
+            try container.encode(geminiIncludeThumbnails, forKey: .geminiIncludeThumbnails)
+        }
+        if geminiDailyRequestBudget != defaults.geminiDailyRequestBudget {
+            try container.encode(geminiDailyRequestBudget, forKey: .geminiDailyRequestBudget)
+        }
+        if geminiDailyCostCapUSD != defaults.geminiDailyCostCapUSD {
+            try container.encode(geminiDailyCostCapUSD, forKey: .geminiDailyCostCapUSD)
+        }
+        if geminiMaxCandidatesPerRun != defaults.geminiMaxCandidatesPerRun {
+            try container.encode(geminiMaxCandidatesPerRun, forKey: .geminiMaxCandidatesPerRun)
+        }
+        if preferredVideoLanguage != defaults.preferredVideoLanguage {
+            try container.encode(preferredVideoLanguage, forKey: .preferredVideoLanguage)
+        }
+        if avoidDuplicateStoriesSameDay != defaults.avoidDuplicateStoriesSameDay {
+            try container.encode(avoidDuplicateStoriesSameDay, forKey: .avoidDuplicateStoriesSameDay)
+        }
+        if filterSyntheticAndFakeStories != defaults.filterSyntheticAndFakeStories {
+            try container.encode(filterSyntheticAndFakeStories, forKey: .filterSyntheticAndFakeStories)
+        }
     }
 
     public func effectiveAudioMode(for themeId: String?) -> AudioNormalizationMode {

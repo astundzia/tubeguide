@@ -20,6 +20,8 @@ public struct CandidateFilterContext: Sendable {
     public var feedSignalsByVideoId: [String: [FeedSignal]]
     /// Video IDs automatically routed into this theme by `SmartThemeRouter`.
     public var smartAssignedVideoIds: Set<String>
+    /// Video IDs flagged by Gemini Decisions as AI-generated slop, fake crime, or hypothetical scenarios.
+    public var syntheticFlaggedVideoIds: Set<String>
 
     public init(
         theme: Theme,
@@ -34,7 +36,8 @@ public struct CandidateFilterContext: Sendable {
         now: Int,
         extraExcludedVideoIds: Set<String> = [],
         feedSignalsByVideoId: [String: [FeedSignal]] = [:],
-        smartAssignedVideoIds: Set<String> = []
+        smartAssignedVideoIds: Set<String> = [],
+        syntheticFlaggedVideoIds: Set<String> = []
     ) {
         self.theme = theme
         self.videos = videos
@@ -49,6 +52,7 @@ public struct CandidateFilterContext: Sendable {
         self.extraExcludedVideoIds = extraExcludedVideoIds
         self.feedSignalsByVideoId = feedSignalsByVideoId
         self.smartAssignedVideoIds = smartAssignedVideoIds
+        self.syntheticFlaggedVideoIds = syntheticFlaggedVideoIds
     }
 }
 
@@ -165,6 +169,30 @@ public struct CandidateFilter: Sendable {
                 continue
             }
 
+            // Rule 4b: Preferred Video Language Filter (uses YouTube API languageCode + on-device detection).
+            // Watch Later intentionally preserves user-saved videos regardless of language.
+            if !isWatchLaterChannel,
+               context.settings.preferredVideoLanguage != .any,
+               !VideoLanguageFilter.matches(video: video, preferredLanguage: context.settings.preferredVideoLanguage) {
+                continue
+            }
+
+            // Rule 4c: AI-Generated / Fake Crime / Hypothetical Story Filter (on-device + optional Gemini flags).
+            // Exempts Watch Later, explicitly subscribed creators, and creators explicitly assigned to this theme.
+            if context.settings.filterSyntheticAndFakeStories,
+               !isWatchLaterChannel,
+               !channel.isSubscribed,
+               !context.themeChannelIds.contains(video.channelId) {
+                if context.syntheticFlaggedVideoIds.contains(video.videoId)
+                    || SyntheticStoryFilter.isLikelySyntheticOrFakeStory(
+                        video: video,
+                        channelTitle: channel.title,
+                        theme: context.theme
+                    ) {
+                    continue
+                }
+            }
+
             hardPassed.append(video)
         }
 
@@ -214,8 +242,9 @@ public struct CandidateFilter: Sendable {
 
     /// Evaluates whether a single keyword rule pattern matches `title` or any entry in `tags`.
     ///
-    /// Plain patterns match case-insensitively as substrings; patterns wrapped in `/.../`
-    /// evaluate as case-insensitive regular expressions.
+    /// Plain patterns match case-insensitively on word/token boundaries (so short keywords like
+    /// `"ai"` never match `"explained"` or `"trailer"`); patterns wrapped in `/.../` evaluate
+    /// as case-insensitive regular expressions.
     public static func matchesKeywordPattern(
         _ pattern: String,
         in title: String,
@@ -231,18 +260,20 @@ public struct CandidateFilter: Sendable {
     }
 }
 
-private enum CompiledKeywordRule {
+/// Precompiled keyword/regex matcher shared by `CandidateFilter` and `SmartThemeRouter`.
+public enum CompiledKeywordRule: Sendable {
     static let maxRegexPatternLength = 256
     static let maxRegexProgressSteps = 10_000
     static let maxRegexMatchDuration: Duration = .milliseconds(15)
 
-    case substring(String)
+    case keyword(needle: String, requireLeftBoundary: Bool, requireRightBoundary: Bool, allowTrailingPluralS: Bool)
     case regex(NSRegularExpression)
 
-    init?(pattern: String) {
-        guard !pattern.isEmpty else { return nil }
-        if pattern.count >= 2 && pattern.hasPrefix("/") && pattern.hasSuffix("/") {
-            let inner = String(pattern.dropFirst().dropLast())
+    public init?(pattern: String) {
+        let trimmed = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.count >= 2 && trimmed.hasPrefix("/") && trimmed.hasSuffix("/") {
+            let inner = String(trimmed.dropFirst().dropLast())
             guard !inner.isEmpty,
                   inner.count <= Self.maxRegexPatternLength,
                   !Self.hasUnsafeRegexConstruct(inner),
@@ -251,14 +282,57 @@ private enum CompiledKeywordRule {
             }
             self = .regex(expression)
         } else {
-            self = .substring(pattern)
+            let firstIsWord = trimmed.unicodeScalars.first.map(Self.isWordScalar) ?? false
+            let lastIsWord = trimmed.unicodeScalars.last.map(Self.isWordScalar) ?? false
+            let allowPluralS = lastIsWord && trimmed.count >= 3 && !trimmed.lowercased().hasSuffix("s")
+            self = .keyword(
+                needle: trimmed,
+                requireLeftBoundary: firstIsWord,
+                requireRightBoundary: lastIsWord,
+                allowTrailingPluralS: allowPluralS
+            )
         }
     }
 
-    func matches(_ text: String) -> Bool {
+    public func matches(_ text: String) -> Bool {
+        guard !text.isEmpty else { return false }
         switch self {
-        case .substring(let needle):
-            return text.range(of: needle, options: [.caseInsensitive]) != nil
+        case .keyword(let needle, let requireLeft, let requireRight, let allowPluralS):
+            var searchRange = text.startIndex..<text.endIndex
+            while let found = text.range(of: needle, options: [.caseInsensitive], range: searchRange) {
+                let leftOK: Bool
+                if requireLeft && found.lowerBound > text.startIndex {
+                    let prevIdx = text.index(before: found.lowerBound)
+                    leftOK = !text[prevIdx].unicodeScalars.allSatisfy(Self.isWordScalar)
+                } else {
+                    leftOK = true
+                }
+
+                let rightOK: Bool
+                if requireRight && found.upperBound < text.endIndex {
+                    let nextChar = text[found.upperBound]
+                    if !nextChar.unicodeScalars.allSatisfy(Self.isWordScalar) {
+                        rightOK = true
+                    } else if allowPluralS && (nextChar == "s" || nextChar == "S") {
+                        let afterS = text.index(after: found.upperBound)
+                        rightOK = afterS == text.endIndex
+                            || !text[afterS].unicodeScalars.allSatisfy(Self.isWordScalar)
+                    } else {
+                        rightOK = false
+                    }
+                } else {
+                    rightOK = true
+                }
+
+                if leftOK && rightOK {
+                    return true
+                }
+                if found.upperBound >= text.endIndex {
+                    break
+                }
+                searchRange = text.index(after: found.lowerBound)..<text.endIndex
+            }
+            return false
         case .regex(let expression):
             let range = NSRange(text.startIndex..<text.endIndex, in: text)
             let deadline = ContinuousClock.now.advanced(by: Self.maxRegexMatchDuration)
@@ -287,7 +361,7 @@ private enum CompiledKeywordRule {
         }
     }
 
-    func matches(video: Video) -> Bool {
+    public func matches(video: Video) -> Bool {
         if matches(video.title) {
             return true
         }
@@ -295,6 +369,10 @@ private enum CompiledKeywordRule {
             return true
         }
         return false
+    }
+
+    private static func isWordScalar(_ scalar: Unicode.Scalar) -> Bool {
+        scalar.properties.isAlphabetic || scalar.properties.numericType != nil
     }
 
     /// Rejects common catastrophic-backtracking (ReDoS) regex constructs at compile time:

@@ -30,7 +30,8 @@ public struct KeychainCredentialStore: CredentialStoring, Sendable {
         if addStatus == errSecDuplicateItem {
             let matchQuery = baseQuery(forKey: key)
             let updateAttributes: [String: Any] = [
-                kSecValueData as String: data
+                kSecValueData as String: data,
+                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
             ]
             let updateStatus = SecItemUpdate(matchQuery as CFDictionary, updateAttributes as CFDictionary)
             guard updateStatus == errSecSuccess else {
@@ -90,7 +91,8 @@ public struct KeychainCredentialStore: CredentialStoring, Sendable {
         var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: key
+            kSecAttrAccount as String: key,
+            kSecAttrSynchronizable as String: kCFBooleanFalse!
         ]
         if let accessGroup {
             query[kSecAttrAccessGroup as String] = accessGroup

@@ -95,6 +95,9 @@ public actor EPGScheduler: EPGScheduling {
         let feedSignalsByVideoId: [String: [FeedSignal]]
         let smartAssignedVideoIdsByTheme: [String: Set<String>]
         let personalizationProfile: PersonalizationProfile
+        let watchedTodayVideos: [Video]
+        let geminiStoryVerdictsByPair: [String: Bool]
+        let syntheticFlaggedVideoIds: Set<String>
     }
 
     private struct ThemeRepairTarget: Sendable {
@@ -273,7 +276,10 @@ public actor EPGScheduler: EPGScheduling {
             // Evict any upcoming slots that have since become watched, dismissed, snoozed,
             // unavailable, or belong to a blocked/excluded channel—preserving any active slot
             // and all eligible slots preceding the first ineligible slot.
+            // Soft same-day duplicate story conflicts are checked separately so small channels
+            // that fell back to Tier 3 never enter an infinite evict-and-repack thrash loop.
             let excludedChannelIds = try await store.fetchExcludedChannelIds(forTheme: theme.themeId)
+            let themeChannelIds = try await store.fetchChannelIds(forTheme: theme.themeId)
             let upcomingSlots = existingSlots.filter { $0.endTime > now }
 
             let activePreservedVideoId: String? = (preservingActiveVideo?.themeId == theme.themeId)
@@ -285,18 +291,48 @@ public actor EPGScheduler: EPGScheduling {
                 return upcomingSlots.first { $0.videoId == videoId }
             }()
 
-            let firstIneligible = upcomingSlots.first { slot in
-                if let preservedActiveSlot,
-                   slot.videoId == preservedActiveSlot.videoId,
-                   slot.startTime == preservedActiveSlot.startTime {
-                    return false
+            var firstHardIneligible: EPGSlot?
+            var firstSoftStoryConflict: EPGSlot?
+            let checkSameDayStories = shared.settings.avoidDuplicateStoriesSameDay
+                && theme.themeId != SpecialThemeIDs.watchLater
+            var runningSameDayIndex = SameDayStoryMatcher.SameDayStoryIndex(
+                initialVideos: checkSameDayStories ? shared.watchedTodayVideos : [],
+                geminiVerdictsByPair: checkSameDayStories ? shared.geminiStoryVerdictsByPair : [:]
+            )
+
+            for slot in upcomingSlots {
+                let isPreservedActive = preservedActiveSlot.map {
+                    slot.videoId == $0.videoId && slot.startTime == $0.startTime
+                } ?? false
+                if isPreservedActive {
+                    if checkSameDayStories, slot.startTime < now + 86_400, let v = shared.videosById[slot.videoId] {
+                        runningSameDayIndex.insert(v)
+                    }
+                    continue
                 }
-                return isSlotIneligible(
+                if isSlotHardIneligible(
                     slot,
+                    theme: theme,
+                    themeChannelIds: themeChannelIds,
                     shared: shared,
                     excludedChannelIds: excludedChannelIds
-                )
+                ) {
+                    firstHardIneligible = slot
+                    break
+                }
+                if checkSameDayStories,
+                   slot.startTime < now + 86_400,
+                   let v = shared.videosById[slot.videoId] {
+                    if firstSoftStoryConflict == nil && runningSameDayIndex.hasConflict(with: v) {
+                        firstSoftStoryConflict = slot
+                    } else {
+                        runningSameDayIndex.insert(v)
+                    }
+                }
             }
+
+            let isSoftStoryEviction = (firstHardIneligible == nil && firstSoftStoryConflict != nil)
+            let firstIneligible = firstHardIneligible ?? firstSoftStoryConflict
 
             if let firstIneligible {
                 let deleteFrom = firstIneligible.startTime
@@ -312,22 +348,14 @@ public actor EPGScheduler: EPGScheduling {
                         keptPreservedActiveSlot = true
                         reinsertPreservedActiveSlot = false
                     } else if firstIneligible.startTime > preservedActiveSlot.startTime {
-                        // Overlapping ineligible tail starting during preservedActiveSlot:
-                        // delete from firstIneligible.startTime (leaving preservedActiveSlot intact)
-                        // and repack after preservedActiveSlot.endTime.
                         packStart = max(now, max(preservedActiveSlot.endTime, maxPreservedBeforeEnd))
                         keptPreservedActiveSlot = true
                         reinsertPreservedActiveSlot = false
                     } else if preservedActiveSlot.isAiring(at: now) {
-                        // Ineligible slot started before a genuinely airing preservedActiveSlot:
-                        // evict from firstIneligible.startTime, reinsert preservedActiveSlot,
-                        // and repack contiguously after preservedActiveSlot.endTime.
                         packStart = max(now, max(preservedActiveSlot.endTime, maxPreservedBeforeEnd))
                         keptPreservedActiveSlot = true
                         reinsertPreservedActiveSlot = true
                     } else {
-                        // Ineligible slot precedes a non-airing future preservedActiveSlot:
-                        // evict firstIneligible (and rebuild cleanly without overlapping preserved slots).
                         packStart = max(now, max(deleteFrom, maxPreservedBeforeEnd))
                         keptPreservedActiveSlot = false
                         reinsertPreservedActiveSlot = false
@@ -345,16 +373,17 @@ public actor EPGScheduler: EPGScheduling {
                     preservedForCooldown = preservedBeforeDelete
                 }
 
-                // When evicting an airing ineligible slot at `now`, record its channelId in the
-                // per-theme displaced buffer so consecutive evictions/skips never ping-pong.
-                if !keptPreservedActiveSlot,
-                   firstIneligible.isAiring(at: now),
-                   let evictedChannelId = shared.videosById[firstIneligible.videoId]?.channelId {
-                    recordDisplacedCreator(evictedChannelId, themeId: theme.themeId, now: now)
-                }
-                let extraRecent = packStart <= now + 60
+                // Snapshot displaced state before soft conflict check so we never mutate state if Tier 3 would re-pick a duplicate.
+                var extraRecent = packStart <= now + 60
                     ? recentDisplacedCreatorIds(forTheme: theme.themeId, now: now)
                     : []
+                if !isSoftStoryEviction,
+                   !keptPreservedActiveSlot,
+                   firstIneligible.isAiring(at: now),
+                   let evictedChannelId = shared.videosById[firstIneligible.videoId]?.channelId,
+                   !extraRecent.contains(evictedChannelId) {
+                    extraRecent.append(evictedChannelId)
+                }
                 let recentChannelEntries = recentChannelEntriesForPacking(
                     preservedSlots: preservedForCooldown,
                     extraRecentChannelIds: extraRecent,
@@ -363,36 +392,108 @@ public actor EPGScheduler: EPGScheduling {
                     now: now
                 )
 
-                // Reference-counted dedup: release only the exact slots being replaced on this theme.
+                // Compute temporary dedup set for packing without mutating global counts yet (in case soft eviction aborts).
+                var tempDedupCounts = dedupCountsByVideoId
                 for removedSlot in (dedupSlotsByTheme[theme.themeId] ?? []) where removedSlot.startTime >= deleteFrom {
-                    if let count = dedupCountsByVideoId[removedSlot.videoId] {
+                    if let count = tempDedupCounts[removedSlot.videoId] {
                         if count <= 1 {
-                            dedupCountsByVideoId.removeValue(forKey: removedSlot.videoId)
+                            tempDedupCounts.removeValue(forKey: removedSlot.videoId)
                         } else {
-                            dedupCountsByVideoId[removedSlot.videoId] = count - 1
+                            tempDedupCounts[removedSlot.videoId] = count - 1
                         }
                     }
                 }
                 if reinsertPreservedActiveSlot, let preservedActiveSlot {
-                    dedupCountsByVideoId[preservedActiveSlot.videoId, default: 0] += 1
+                    tempDedupCounts[preservedActiveSlot.videoId, default: 0] += 1
                 }
 
-                // Always exclude the actively playing video on this theme even when not retained on the timeline.
                 var extraExcluded: Set<String> = []
                 if let activePreservedVideoId {
                     extraExcluded.insert(activePreservedVideoId)
                 }
+                let preservedSameDayVideos = preservedForCooldown
+                    .filter { $0.endTime > now - 86_400 }
+                    .compactMap { shared.videosById[$0.videoId] }
                 let rebuiltSlots = try await packSlots(
                     for: theme,
                     shared: shared,
-                    scheduledVideoIds: Set(dedupCountsByVideoId.keys),
+                    scheduledVideoIds: Set(tempDedupCounts.keys),
                     extraExcludedVideoIds: extraExcluded,
                     recentChannelEntries: recentChannelEntries,
+                    preservedSameDayVideos: preservedSameDayVideos,
                     packStart: packStart,
                     horizonEnd: horizonEnd,
                     now: now,
                     startingSlotIndex: packStart > now ? preservedForCooldown.count : 0
                 )
+
+                // For soft same-day story conflicts, only commit eviction if packing actually resolved the conflict
+                // with a non-conflicting replacement (preventing infinite Tier 3 eviction loops on small channels!).
+                if isSoftStoryEviction {
+                    let conflictIndex = SameDayStoryMatcher.SameDayStoryIndex(
+                        initialVideos: shared.watchedTodayVideos + preservedSameDayVideos,
+                        geminiVerdictsByPair: shared.geminiStoryVerdictsByPair
+                    )
+                    let replacementVideo = rebuiltSlots.first.flatMap { shared.videosById[$0.videoId] }
+                    let resolvedConflict: Bool
+                    if let replacementVideo {
+                        resolvedConflict = replacementVideo.videoId != firstIneligible.videoId
+                            && !conflictIndex.hasConflict(with: replacementVideo)
+                    } else {
+                        resolvedConflict = false
+                    }
+                    if !resolvedConflict {
+                        // No non-conflicting alternative exists; leave existing schedule untouched and check horizon top-up below.
+                        let maxExistingEnd = existingSlots.map(\.endTime).max()
+                        if let lastEnd = maxExistingEnd, lastEnd >= horizonEnd {
+                            continue
+                        }
+                        let topUpStart = max(maxExistingEnd ?? now, now)
+                        let topUpRecent = recentChannelEntriesForPacking(
+                            preservedSlots: existingSlots,
+                            extraRecentChannelIds: topUpStart <= now + 60 ? recentDisplacedCreatorIds(forTheme: theme.themeId, now: now) : [],
+                            shared: shared,
+                            packStart: topUpStart,
+                            now: now
+                        )
+                        let topUpSameDay = existingSlots
+                            .filter { $0.endTime > now - 86_400 }
+                            .compactMap { shared.videosById[$0.videoId] }
+                        let newTopUpSlots = try await packSlots(
+                            for: theme,
+                            shared: shared,
+                            scheduledVideoIds: Set(dedupCountsByVideoId.keys),
+                            extraExcludedVideoIds: extraExcluded,
+                            recentChannelEntries: topUpRecent,
+                            preservedSameDayVideos: topUpSameDay,
+                            packStart: topUpStart,
+                            horizonEnd: horizonEnd,
+                            now: now,
+                            startingSlotIndex: existingSlots.count
+                        )
+                        if !newTopUpSlots.isEmpty {
+                            try await store.replaceSlots(
+                                forTheme: theme.themeId,
+                                fromStartTime: topUpStart,
+                                with: newTopUpSlots
+                            )
+                            for slot in newTopUpSlots {
+                                dedupCountsByVideoId[slot.videoId, default: 0] += 1
+                            }
+                        }
+                        continue
+                    }
+                }
+
+                // Commit eviction & update displaced/dedup tracking.
+                if !isSoftStoryEviction,
+                   !keptPreservedActiveSlot,
+                   firstIneligible.isAiring(at: now),
+                   let evictedChannelId = shared.videosById[firstIneligible.videoId]?.channelId {
+                    recordDisplacedCreator(evictedChannelId, themeId: theme.themeId, now: now)
+                }
+                dedupCountsByVideoId = tempDedupCounts
+
                 let slotsToPersist: [EPGSlot]
                 if reinsertPreservedActiveSlot, let preservedActiveSlot {
                     slotsToPersist = [preservedActiveSlot] + rebuiltSlots
@@ -432,12 +533,16 @@ public actor EPGScheduler: EPGScheduling {
             if let activePreservedVideoId, preservedActiveSlot == nil {
                 topUpExtraExcluded.insert(activePreservedVideoId)
             }
+            let preservedSameDayVideos = existingSlots
+                .filter { $0.endTime > now - 86_400 }
+                .compactMap { shared.videosById[$0.videoId] }
             let newSlots = try await packSlots(
                 for: theme,
                 shared: shared,
                 scheduledVideoIds: Set(dedupCountsByVideoId.keys),
                 extraExcludedVideoIds: topUpExtraExcluded,
                 recentChannelEntries: recentChannelEntries,
+                preservedSameDayVideos: preservedSameDayVideos,
                 packStart: packStart,
                 horizonEnd: horizonEnd,
                 now: now,
@@ -1075,9 +1180,18 @@ public actor EPGScheduler: EPGScheduling {
                 )
                 didMutateSlots = true
             } else if let affectedCurrentVideoId {
-                try await repairThemeImmediatelyFromNow(
+                // Reuse already-loaded `shared` snapshot instead of calling `loadSharedSnapshot` a second time.
+                let preserved = orderedSnapshot.filter { $0.startTime < now }
+                let target = ThemeRepairTarget(
                     theme: theme,
-                    existingSlots: orderedSnapshot,
+                    deleteFrom: now,
+                    packStart: now,
+                    preservedSlots: preserved,
+                    startingSlotIndex: 0
+                )
+                try await executeRepairTargets(
+                    [target],
+                    shared: shared,
                     extraExcludedVideoIds: [affectedCurrentVideoId],
                     extraExcludedChannelIds: [channelId],
                     now: now
@@ -1610,6 +1724,10 @@ public actor EPGScheduler: EPGScheduling {
                 now: now
             )
 
+            let preservedSameDayVideos = target.preservedSlots
+                .filter { $0.endTime > now - 86_400 }
+                .compactMap { shared.videosById[$0.videoId] }
+
             let newSlots = try await packSlots(
                 for: target.theme,
                 shared: shared,
@@ -1617,6 +1735,7 @@ public actor EPGScheduler: EPGScheduling {
                 extraExcludedVideoIds: extraExcludedVideoIds,
                 extraExcludedChannelIds: extraExcludedChannelIds,
                 recentChannelEntries: recentChannelEntries,
+                preservedSameDayVideos: preservedSameDayVideos,
                 packStart: target.packStart,
                 horizonEnd: horizonEnd,
                 now: now,
@@ -1630,14 +1749,52 @@ public actor EPGScheduler: EPGScheduling {
             }
         }
 
+        // Check cancellation once BEFORE committing planned multi-theme writes so partial writes cannot break 72h dedup.
+        try Task.checkCancellation()
         for write in plannedWrites {
-            try Task.checkCancellation()
             try await store.replaceSlots(
                 forTheme: write.themeId,
                 fromStartTime: write.deleteFrom,
                 with: write.slots
             )
         }
+    }
+
+    /// Persists user-initiated timeline adjustments (`GuideViewModel` tuning, swapping, or auto-advance)
+    /// under `EPGScheduler`'s serialized mutation gate so they never race with `ensureRollingSchedule` / `rebuildSchedule`.
+    @discardableResult
+    public func persistThemeSlotsPreservingPast(
+        themeId: String,
+        newSlots: [EPGSlot],
+        now: Int
+    ) async throws -> Bool {
+        try await acquireMutationGate()
+        defer { releaseMutationGate() }
+
+        let existing = try await store.fetchSlots(
+            forTheme: themeId,
+            from: Int.min,
+            to: Int.max
+        )
+        let sortedNew = newSlots.sorted { $0.startTime < $1.startTime }
+        let cutoffStart = sortedNew.first?.startTime ?? now
+        let pastRetentionCutoff = now - ConfigConstants.epgPastHorizonSec
+
+        var merged: [EPGSlot] = []
+        merged.reserveCapacity(existing.count + sortedNew.count)
+        for slot in existing where slot.startTime < cutoffStart && slot.endTime >= pastRetentionCutoff {
+            var clipped = slot
+            if clipped.endTime > cutoffStart {
+                clipped.endTime = cutoffStart
+            }
+            if clipped.endTime > clipped.startTime {
+                merged.append(clipped)
+            }
+        }
+        merged.append(contentsOf: sortedNew)
+        merged.sort { $0.startTime < $1.startTime }
+        try await store.replaceAllSlots(forTheme: themeId, with: merged)
+        return true
     }
 
     private func loadSharedSnapshot(now: Int) async throws -> SharedScheduleSnapshot {
@@ -1691,6 +1848,9 @@ public actor EPGScheduler: EPGScheduling {
 
         var smartAssignedVideoIdsByTheme: [String: Set<String>] = [:]
         if settings.autoRouteFeedVideosToThemes {
+            let hybridThreshold = GeminiRoutingThresholds(
+                primaryMinProbability: settings.geminiMinProbability
+            ).hybridMinBlendedConfidence
             for assignment in smartAssignments {
                 let passesThreshold: Bool
                 switch assignment.source {
@@ -1700,9 +1860,9 @@ public actor EPGScheduler: EPGScheduling {
                     passesThreshold = settings.geminiDecisionsEnabled
                         && assignment.confidence >= settings.geminiMinProbability
                 case .hybrid:
-                    passesThreshold = assignment.confidence >= ConfigConstants.smartThemeMinConfidence
-                        && (!settings.geminiDecisionsEnabled
-                            || assignment.confidence >= min(settings.geminiMinProbability, ConfigConstants.geminiHybridMinBlendedConfidence))
+                    // When Gemini is turned OFF, exclude all Gemini-backed assignments cleanly.
+                    passesThreshold = settings.geminiDecisionsEnabled
+                        && assignment.confidence >= hybridThreshold
                 }
                 if passesThreshold {
                     smartAssignedVideoIdsByTheme[assignment.themeId, default: []].insert(assignment.videoId)
@@ -1718,6 +1878,44 @@ public actor EPGScheduler: EPGScheduling {
             now: now
         )
 
+        var watchedTodayVideos: [Video] = []
+        var geminiStoryVerdictsByPair: [String: Bool] = [:]
+        if settings.avoidDuplicateStoriesSameDay {
+            let todayCutoff = now - 86_400
+            var seenTodayIds: Set<String> = []
+            for entry in sortedWatchForAffinity {
+                guard entry.watchedAt >= todayCutoff, entry.watchedAt <= now + 60 else { continue }
+                guard entry.isConsideredWatched(settings: settings) else { continue }
+                if seenTodayIds.insert(entry.videoId).inserted, let video = videosById[entry.videoId] {
+                    watchedTodayVideos.append(video)
+                    if watchedTodayVideos.count >= 40 { break }
+                }
+            }
+
+            if settings.geminiDecisionsEnabled {
+                // Single indexed range scan on `(model, evaluated_at)` instead of 50 chunked 800-param OR queries!
+                let pairCutoff = now - GeminiStoryDeduplicator.pairCacheRetentionSec
+                let cachedPairs = (try? await store.fetchRecentGeminiStoryPairs(
+                    model: settings.geminiDecisionsModel,
+                    since: pairCutoff
+                )) ?? []
+                for entry in cachedPairs {
+                    if let authoritative = SameDayStoryMatcher.authoritativeVerdict(for: entry) {
+                        geminiStoryVerdictsByPair[entry.canonicalPairKey] = authoritative
+                    }
+                }
+            }
+        }
+
+        var syntheticFlaggedVideoIds: Set<String> = []
+        if settings.filterSyntheticAndFakeStories && settings.geminiDecisionsEnabled {
+            syntheticFlaggedVideoIds = (try? await store.fetchGeminiSyntheticFlaggedVideoIds(
+                belowAuthenticityProb: ConfigConstants.geminiMinAuthenticityProbability,
+                model: settings.geminiDecisionsModel,
+                since: now - ConfigConstants.geminiCacheNegativeTTLSec
+            )) ?? []
+        }
+
         return SharedScheduleSnapshot(
             settings: settings,
             candidateVideos: candidateVideos,
@@ -1728,7 +1926,10 @@ public actor EPGScheduler: EPGScheduling {
             activeSnoozedVideoIds: activeSnoozed,
             feedSignalsByVideoId: personalizationProfile.feedSignalsByVideoId,
             smartAssignedVideoIdsByTheme: smartAssignedVideoIdsByTheme,
-            personalizationProfile: personalizationProfile
+            personalizationProfile: personalizationProfile,
+            watchedTodayVideos: watchedTodayVideos,
+            geminiStoryVerdictsByPair: geminiStoryVerdictsByPair,
+            syntheticFlaggedVideoIds: syntheticFlaggedVideoIds
         )
     }
 
@@ -1866,8 +2067,10 @@ public actor EPGScheduler: EPGScheduling {
         )
     }
 
-    private func isSlotIneligible(
+    private func isSlotHardIneligible(
         _ slot: EPGSlot,
+        theme: Theme,
+        themeChannelIds: Set<String>,
         shared: SharedScheduleSnapshot,
         excludedChannelIds: Set<String>
     ) -> Bool {
@@ -1880,7 +2083,8 @@ public actor EPGScheduler: EPGScheduling {
         if video.isUnavailable || video.isDismissed || video.isLiveOrUpcoming {
             return true
         }
-        if let channel = shared.channelsById[video.channelId], channel.isBlocked {
+        let channel = shared.channelsById[video.channelId]
+        if channel?.isBlocked == true {
             return true
         }
         if excludedChannelIds.contains(video.channelId) {
@@ -1890,6 +2094,25 @@ public actor EPGScheduler: EPGScheduling {
            let watch = shared.watchHistoryByVideoId[slot.videoId],
            watch.isConsideredWatched(settings: shared.settings) {
             return true
+        }
+        if slot.themeId != SpecialThemeIDs.watchLater,
+           shared.settings.preferredVideoLanguage != .any,
+           !VideoLanguageFilter.matches(video: video, preferredLanguage: shared.settings.preferredVideoLanguage) {
+            return true
+        }
+        // Mirror CandidateFilter Rule 4c identically: pass `theme:` and exempt Watch Later, subscribed, & assigned creators.
+        if shared.settings.filterSyntheticAndFakeStories,
+           slot.themeId != SpecialThemeIDs.watchLater,
+           channel?.isSubscribed != true,
+           !themeChannelIds.contains(video.channelId) {
+            if shared.syntheticFlaggedVideoIds.contains(video.videoId)
+                || SyntheticStoryFilter.isLikelySyntheticOrFakeStory(
+                    video: video,
+                    channelTitle: channel?.title,
+                    theme: theme
+                ) {
+                return true
+            }
         }
         return false
     }
@@ -1949,6 +2172,7 @@ public actor EPGScheduler: EPGScheduling {
         extraExcludedVideoIds: Set<String>,
         extraExcludedChannelIds: Set<String> = [],
         recentChannelEntries: [RecentChannelEntry],
+        preservedSameDayVideos: [Video] = [],
         packStart: Int,
         horizonEnd: Int,
         now: Int,
@@ -1965,6 +2189,7 @@ public actor EPGScheduler: EPGScheduling {
                 extraExcludedVideoIds: extraExcludedVideoIds,
                 extraExcludedChannelIds: extraExcludedChannelIds,
                 recentChannelEntries: recentChannelEntries,
+                preservedSameDayVideos: preservedSameDayVideos,
                 packStart: packStart,
                 horizonEnd: horizonEnd,
                 now: now,
@@ -1982,6 +2207,7 @@ public actor EPGScheduler: EPGScheduling {
             extraExcludedVideoIds: extraExcludedVideoIds.union(regen.preferredExcludedVideoIds),
             extraExcludedChannelIds: extraExcludedChannelIds,
             recentChannelEntries: recentChannelEntries,
+            preservedSameDayVideos: preservedSameDayVideos,
             packStart: packStart,
             horizonEnd: horizonEnd,
             now: now,
@@ -2000,6 +2226,7 @@ public actor EPGScheduler: EPGScheduling {
         let pass2RecentEntries: [RecentChannelEntry] = pass1.trailingChannelIds.isEmpty
             ? recentChannelEntries
             : pass1.trailingChannelIds.map { RecentChannelEntry(channelId: $0, isPositionalTimelineSlot: true) }
+        let pass1Videos = pass1.slots.compactMap { shared.videosById[$0.videoId] }
 
         let pass2 = try await packSlotsSinglePass(
             for: theme,
@@ -2008,6 +2235,7 @@ public actor EPGScheduler: EPGScheduling {
             extraExcludedVideoIds: extraExcludedVideoIds,
             extraExcludedChannelIds: extraExcludedChannelIds,
             recentChannelEntries: pass2RecentEntries,
+            preservedSameDayVideos: preservedSameDayVideos + pass1Videos,
             packStart: pass1.endCursor,
             horizonEnd: horizonEnd,
             now: now,
@@ -2025,6 +2253,7 @@ public actor EPGScheduler: EPGScheduling {
         extraExcludedVideoIds: Set<String>,
         extraExcludedChannelIds: Set<String> = [],
         recentChannelEntries: [RecentChannelEntry],
+        preservedSameDayVideos: [Video] = [],
         packStart: Int,
         horizonEnd: Int,
         now: Int,
@@ -2055,7 +2284,8 @@ public actor EPGScheduler: EPGScheduling {
                 now: now,
                 extraExcludedVideoIds: extraExcludedVideoIds.union(shared.activeSnoozedVideoIds),
                 feedSignalsByVideoId: shared.feedSignalsByVideoId,
-                smartAssignedVideoIds: shared.smartAssignedVideoIdsByTheme[theme.themeId] ?? []
+                smartAssignedVideoIds: shared.smartAssignedVideoIdsByTheme[theme.themeId] ?? [],
+                syntheticFlaggedVideoIds: shared.syntheticFlaggedVideoIds
             )
         )
 
@@ -2188,6 +2418,28 @@ public actor EPGScheduler: EPGScheduling {
         var slotIndex = startingSlotIndex
         var packedSlots: [EPGSlot] = []
 
+        // Track videos already watched or scheduled today on this channel via an O(tokens) inverted index
+        // so different creators' videos covering the exact same crime story / event are not repeated on the same day.
+        let avoidSameDayStories = shared.settings.avoidDuplicateStoriesSameDay
+            && theme.themeId != SpecialThemeIDs.watchLater
+        var sameDayStoryIndex: SameDayStoryMatcher.SameDayStoryIndex
+        if avoidSameDayStories {
+            var initialVideos: [Video] = []
+            var seenStoryVidIds: Set<String> = []
+            for v in shared.watchedTodayVideos + preservedSameDayVideos {
+                if seenStoryVidIds.insert(v.videoId).inserted {
+                    initialVideos.append(v)
+                }
+            }
+            sameDayStoryIndex = SameDayStoryMatcher.SameDayStoryIndex(
+                initialVideos: initialVideos,
+                geminiVerdictsByPair: shared.geminiStoryVerdictsByPair
+            )
+        } else {
+            sameDayStoryIndex = SameDayStoryMatcher.SameDayStoryIndex()
+        }
+        var pendingDurationUpdates: [(videoId: String, effectiveDurationSec: Int)] = []
+
         while cursorTime < horizonEnd && (remainingSubCount > 0 || remainingDiscCount > 0) {
             try Task.checkCancellation()
 
@@ -2226,6 +2478,8 @@ public actor EPGScheduler: EPGScheduling {
                     fallbackRemainingByChannel: remainingDiscByChannel,
                     recentChannelIds: recentChannelIds,
                     dynamicCreatorVariety: shared.settings.dynamicCreatorVariety,
+                    avoidStoryConflicts: avoidSameDayStories,
+                    sameDayStoryIndex: sameDayStoryIndex,
                     jitterPrefix: jitterPrefix,
                     jitterAmplitude: jitterAmplitude
                 )
@@ -2244,6 +2498,8 @@ public actor EPGScheduler: EPGScheduling {
                     fallbackRemainingByChannel: remainingSubByChannel,
                     recentChannelIds: recentChannelIds,
                     dynamicCreatorVariety: shared.settings.dynamicCreatorVariety,
+                    avoidStoryConflicts: avoidSameDayStories,
+                    sameDayStoryIndex: sameDayStoryIndex,
                     jitterPrefix: jitterPrefix,
                     jitterAmplitude: jitterAmplitude
                 )
@@ -2280,12 +2536,13 @@ public actor EPGScheduler: EPGScheduling {
                 }
             }
 
-            // Step 4b: SponsorBlock-adjusted effective slot duration (strictly local cache inside gate).
+            // Step 4b: SponsorBlock-adjusted effective slot duration (batched SQLite duration writes at end of pass).
             let effectiveDuration = try await resolveEffectiveDuration(
                 for: chosen.video,
                 settings: shared.settings,
                 cachedSegmentsByVideo: &cachedSegmentsByVideo,
-                fetchedSegmentVideoIds: &fetchedSegmentVideoIds
+                fetchedSegmentVideoIds: &fetchedSegmentVideoIds,
+                pendingDurationUpdates: &pendingDurationUpdates
             )
             let safeDuration = max(1, effectiveDuration)
             let slotEnd = cursorTime + safeDuration
@@ -2301,8 +2558,15 @@ public actor EPGScheduler: EPGScheduling {
             )
 
             recentChannelIds.append(chosen.video.channelId)
+            if avoidSameDayStories {
+                sameDayStoryIndex.insert(chosen.video)
+            }
             cursorTime = slotEnd
             slotIndex += 1
+        }
+
+        if !pendingDurationUpdates.isEmpty {
+            try await store.updateEffectiveDurationsBatch(pendingDurationUpdates)
         }
 
         return (
@@ -2327,10 +2591,13 @@ public actor EPGScheduler: EPGScheduling {
         fallbackRemainingByChannel: [String: Int],
         recentChannelIds: [String],
         dynamicCreatorVariety: Bool,
+        avoidStoryConflicts: Bool = false,
+        sameDayStoryIndex: SameDayStoryMatcher.SameDayStoryIndex = SameDayStoryMatcher.SameDayStoryIndex(),
         jitterPrefix: UInt64,
         jitterAmplitude: Double = DeterministicPRNG.defaultJitterAmplitude
     ) -> (isSub: Bool, index: Int, video: Video, score: Double)? {
         let amplitude = jitterAmplitude
+        let shouldCheckStories = avoidStoryConflicts && !sameDayStoryIndex.isEmpty
 
         func hasEligibleCandidate(
             remainingTotal: Int,
@@ -2353,7 +2620,8 @@ public actor EPGScheduler: EPGScheduling {
             remainingTotal: Int,
             remainingByChannel: [String: Int],
             isSub: Bool,
-            excludedUniqueChannels: [String]
+            excludedUniqueChannels: [String],
+            avoidSameStory: Bool
         ) -> (isSub: Bool, index: Int, video: Video, score: Double)? {
             guard startIndex < pool.count,
                   hasEligibleCandidate(
@@ -2380,6 +2648,8 @@ public actor EPGScheduler: EPGScheduling {
                     continue
                 }
 
+                // Score-first gating: compute jitter and check if candidate beats bestScore BEFORE
+                // running same-day story conflict checks (~200x reduction on large regeneration pools!).
                 let jitter = DeterministicPRNG.jitter(
                     fromJitterPrefix: jitterPrefix,
                     videoId: candidate.video.videoId,
@@ -2397,12 +2667,15 @@ public actor EPGScheduler: EPGScheduling {
                     isBetter = candidate.video.videoId < bestVideoId
                 }
 
-                if isBetter {
-                    bestIndex = idx
-                    bestScore = score
-                    bestPublishedAt = candidate.video.publishedAt
-                    bestVideoId = candidate.video.videoId
+                guard isBetter else { continue }
+                if avoidSameStory && sameDayStoryIndex.hasConflict(with: candidate.video) {
+                    continue
                 }
+
+                bestIndex = idx
+                bestScore = score
+                bestPublishedAt = candidate.video.publishedAt
+                bestVideoId = candidate.video.videoId
             }
 
             guard bestIndex >= 0 else { return nil }
@@ -2411,7 +2684,7 @@ public actor EPGScheduler: EPGScheduling {
 
         if dynamicCreatorVariety && !recentChannelIds.isEmpty {
             // Tier 1: Exclude creators present in the trailing `ConfigConstants.creatorCooldownSlots` (2)
-            // positional slots (primaryPool, then fallbackPool).
+            // positional slots AND avoid same-day duplicate stories across providers.
             let cooldownLimit = ConfigConstants.creatorCooldownSlots
             if cooldownLimit > 0 {
                 var tier1Excluded: [String] = []
@@ -2430,7 +2703,8 @@ public actor EPGScheduler: EPGScheduling {
                         remainingTotal: primaryRemainingTotal,
                         remainingByChannel: primaryRemainingByChannel,
                         isSub: primaryIsSub,
-                        excludedUniqueChannels: tier1Excluded
+                        excludedUniqueChannels: tier1Excluded,
+                        avoidSameStory: shouldCheckStories
                     ) {
                         return hit
                     }
@@ -2441,14 +2715,15 @@ public actor EPGScheduler: EPGScheduling {
                         remainingTotal: fallbackRemainingTotal,
                         remainingByChannel: fallbackRemainingByChannel,
                         isSub: !primaryIsSub,
-                        excludedUniqueChannels: tier1Excluded
+                        excludedUniqueChannels: tier1Excluded,
+                        avoidSameStory: shouldCheckStories
                     ) {
                         return hit
                     }
                 }
 
                 // Tier 2: Strict 1-slot non-adjacency guard — exclude immediately preceding channel
-                // `recentChannelIds.last` (primaryPool, then fallbackPool).
+                // `recentChannelIds.last` (primaryPool, then fallbackPool) while avoiding duplicate stories.
                 if tier1Excluded.count > 1, let lastChannel = recentChannelIds.last {
                     let tier2Excluded = [lastChannel]
                     if let hit = scanBest(
@@ -2458,7 +2733,8 @@ public actor EPGScheduler: EPGScheduling {
                         remainingTotal: primaryRemainingTotal,
                         remainingByChannel: primaryRemainingByChannel,
                         isSub: primaryIsSub,
-                        excludedUniqueChannels: tier2Excluded
+                        excludedUniqueChannels: tier2Excluded,
+                        avoidSameStory: shouldCheckStories
                     ) {
                         return hit
                     }
@@ -2469,7 +2745,8 @@ public actor EPGScheduler: EPGScheduling {
                         remainingTotal: fallbackRemainingTotal,
                         remainingByChannel: fallbackRemainingByChannel,
                         isSub: !primaryIsSub,
-                        excludedUniqueChannels: tier2Excluded
+                        excludedUniqueChannels: tier2Excluded,
+                        avoidSameStory: shouldCheckStories
                     ) {
                         return hit
                     }
@@ -2483,7 +2760,8 @@ public actor EPGScheduler: EPGScheduling {
                     remainingTotal: primaryRemainingTotal,
                     remainingByChannel: primaryRemainingByChannel,
                     isSub: primaryIsSub,
-                    excludedUniqueChannels: tier2Excluded
+                    excludedUniqueChannels: tier2Excluded,
+                    avoidSameStory: shouldCheckStories
                 ) {
                     return hit
                 }
@@ -2494,15 +2772,45 @@ public actor EPGScheduler: EPGScheduling {
                     remainingTotal: fallbackRemainingTotal,
                     remainingByChannel: fallbackRemainingByChannel,
                     isSub: !primaryIsSub,
-                    excludedUniqueChannels: tier2Excluded
+                    excludedUniqueChannels: tier2Excluded,
+                    avoidSameStory: shouldCheckStories
                 ) {
                     return hit
                 }
             }
         }
 
-        // Tier 3: Unconstrained fallback (ONLY when dynamicCreatorVariety is false,
-        // recentChannelIds is empty, or every remaining candidate belongs to recentChannelIds.last).
+        // Tier 2b: Same-day story deduplication pass without creator-cooldown exclusion (also runs when
+        // dynamicCreatorVariety is off or recentChannelIds is empty) so distinct stories always win
+        // before falling back to a duplicate story on tiny channels.
+        if shouldCheckStories {
+            if let hit = scanBest(
+                in: primaryPool,
+                consumed: primaryConsumed,
+                startIndex: primaryStartIndex,
+                remainingTotal: primaryRemainingTotal,
+                remainingByChannel: primaryRemainingByChannel,
+                isSub: primaryIsSub,
+                excludedUniqueChannels: [],
+                avoidSameStory: true
+            ) {
+                return hit
+            }
+            if let hit = scanBest(
+                in: fallbackPool,
+                consumed: fallbackConsumed,
+                startIndex: fallbackStartIndex,
+                remainingTotal: fallbackRemainingTotal,
+                remainingByChannel: fallbackRemainingByChannel,
+                isSub: !primaryIsSub,
+                excludedUniqueChannels: [],
+                avoidSameStory: true
+            ) {
+                return hit
+            }
+        }
+
+        // Tier 3: Unconstrained fallback (ONLY when no non-duplicate / non-cooldown candidate remains).
         if let hit = scanBest(
             in: primaryPool,
             consumed: primaryConsumed,
@@ -2510,7 +2818,8 @@ public actor EPGScheduler: EPGScheduling {
             remainingTotal: primaryRemainingTotal,
             remainingByChannel: primaryRemainingByChannel,
             isSub: primaryIsSub,
-            excludedUniqueChannels: []
+            excludedUniqueChannels: [],
+            avoidSameStory: false
         ) {
             return hit
         }
@@ -2521,7 +2830,8 @@ public actor EPGScheduler: EPGScheduling {
             remainingTotal: fallbackRemainingTotal,
             remainingByChannel: fallbackRemainingByChannel,
             isSub: !primaryIsSub,
-            excludedUniqueChannels: []
+            excludedUniqueChannels: [],
+            avoidSameStory: false
         )
     }
 
@@ -2578,7 +2888,8 @@ public actor EPGScheduler: EPGScheduling {
         for video: Video,
         settings: CurationSettings,
         cachedSegmentsByVideo: inout [String: [SponsorSegment]],
-        fetchedSegmentVideoIds: inout Set<String>
+        fetchedSegmentVideoIds: inout Set<String>,
+        pendingDurationUpdates: inout [(videoId: String, effectiveDurationSec: Int)]
     ) async throws -> Int {
         guard settings.sponsorBlockEnabled else {
             let duration = segmentProvider.effectiveDuration(
@@ -2587,10 +2898,7 @@ public actor EPGScheduler: EPGScheduling {
                 autoSkipCategories: []
             )
             if duration != video.effectiveDurationSec {
-                try await store.updateEffectiveDuration(
-                    videoId: video.videoId,
-                    effectiveDurationSec: duration
-                )
+                pendingDurationUpdates.append((videoId: video.videoId, effectiveDurationSec: duration))
             }
             return duration
         }
@@ -2611,10 +2919,7 @@ public actor EPGScheduler: EPGScheduling {
         )
 
         if effectiveDuration != video.effectiveDurationSec {
-            try await store.updateEffectiveDuration(
-                videoId: video.videoId,
-                effectiveDurationSec: effectiveDuration
-            )
+            pendingDurationUpdates.append((videoId: video.videoId, effectiveDurationSec: effectiveDuration))
         }
 
         return effectiveDuration

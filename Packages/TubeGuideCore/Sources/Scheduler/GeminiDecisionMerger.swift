@@ -15,6 +15,8 @@ public struct GeminiRoutingThresholds: Sendable, Equatable {
     public var localRejectMinConfidence: Double
     public var qualityFilterEnabled: Bool
     public var minQualityScore: Double
+    public var filterSyntheticAndFakeStories: Bool
+    public var minAuthenticityProbability: Double
 
     public init(
         primaryMinProbability: Double = ConfigConstants.geminiDefaultMinProbability,
@@ -22,27 +24,34 @@ public struct GeminiRoutingThresholds: Sendable, Equatable {
         secondaryMinProbability: Double? = nil,
         secondaryMinConfidence: Double = ConfigConstants.geminiSecondaryMinConfidence,
         secondaryMaxDelta: Double = ConfigConstants.geminiSecondaryMaxDelta,
-        hybridMinProbability: Double = ConfigConstants.geminiHybridMinProbability,
+        hybridMinProbability: Double? = nil,
         hybridMinLocalScore: Double = ConfigConstants.geminiHybridMinLocalScore,
-        hybridMinBlendedConfidence: Double = ConfigConstants.geminiHybridMinBlendedConfidence,
+        hybridMinBlendedConfidence: Double? = nil,
         localRejectMaxProbability: Double = ConfigConstants.geminiLocalRejectMaxProbability,
         localRejectMinConfidence: Double = ConfigConstants.geminiLocalRejectMinConfidence,
         qualityFilterEnabled: Bool = true,
-        minQualityScore: Double = ConfigConstants.geminiQualityMinScore
+        minQualityScore: Double = ConfigConstants.geminiQualityMinScore,
+        filterSyntheticAndFakeStories: Bool = true,
+        minAuthenticityProbability: Double = ConfigConstants.geminiMinAuthenticityProbability
     ) {
         let safePrimary = primaryMinProbability.isFinite ? min(0.95, max(0.50, primaryMinProbability)) : ConfigConstants.geminiDefaultMinProbability
         self.primaryMinProbability = safePrimary
-        self.primaryMinConfidence = primaryMinConfidence
+        // For `noul` questions, confidence = max(p, 1 - p), so primaryMinConfidence must never exceed safePrimary
+        // (otherwise setting the slider to 50% would silently reject probabilities in 0.50..<0.55).
+        self.primaryMinConfidence = min(primaryMinConfidence, safePrimary)
         self.secondaryMinProbability = secondaryMinProbability ?? min(0.96, max(ConfigConstants.geminiSecondaryMinProbability, safePrimary + 0.07))
-        self.secondaryMinConfidence = secondaryMinConfidence
+        self.secondaryMinConfidence = min(secondaryMinConfidence, self.secondaryMinProbability)
         self.secondaryMaxDelta = secondaryMaxDelta
-        self.hybridMinProbability = hybridMinProbability
+        // Scale hybrid corroboration relative to `safePrimary` so raising the slider to 85-95% isn't bypassed.
+        self.hybridMinProbability = hybridMinProbability ?? min(safePrimary, max(ConfigConstants.geminiHybridMinProbability, safePrimary - 0.07))
         self.hybridMinLocalScore = hybridMinLocalScore
-        self.hybridMinBlendedConfidence = hybridMinBlendedConfidence
+        self.hybridMinBlendedConfidence = hybridMinBlendedConfidence ?? min(safePrimary, max(ConfigConstants.geminiHybridMinBlendedConfidence, safePrimary - 0.05))
         self.localRejectMaxProbability = localRejectMaxProbability
         self.localRejectMinConfidence = localRejectMinConfidence
         self.qualityFilterEnabled = qualityFilterEnabled
         self.minQualityScore = minQualityScore
+        self.filterSyntheticAndFakeStories = filterSyntheticAndFakeStories
+        self.minAuthenticityProbability = minAuthenticityProbability
     }
 }
 
@@ -76,7 +85,8 @@ public struct GeminiDecisionMerger: Sendable {
         mode: GeminiRoutingMode,
         thresholds: GeminiRoutingThresholds,
         maxThemesPerVideo: Int,
-        now: Int
+        now: Int,
+        subscribedVideoIds: Set<String> = []
     ) -> MergeOutput {
         let themesById = Dictionary(uniqueKeysWithValues: analysis.eligibleThemes.map { ($0.themeId, $0) })
         let safeMaxThemes = max(1, maxThemesPerVideo)
@@ -104,6 +114,7 @@ public struct GeminiDecisionMerger: Sendable {
             let liveEligibleSet = Set(assessment.eligibleThemeIds)
             guard !liveEligibleSet.isEmpty else { continue }
 
+            let isSubscribed = subscribedVideoIds.contains(videoId)
             let localByTheme = Dictionary(uniqueKeysWithValues: assessment.allScoredMatches.map { ($0.themeId, $0) })
 
             var proposals: [CandidateProposal] = []
@@ -116,18 +127,33 @@ public struct GeminiDecisionMerger: Sendable {
                 let cacheKey = "\(videoId):\(themeId)"
                 let geminiEntry = cachedDecisionsByVideoAndTheme[cacheKey]
 
-                // Optional quality rubric gate on unsubscribed/tag videos evaluated by Gemini.
+                // Optional quality rubric gate on unsubscribed/tag videos (never vetoes explicit `.include` or subscribed creators).
                 if thresholds.qualityFilterEnabled,
                    !hasExplicitInclude,
+                   !isSubscribed,
                    let qScore = geminiEntry?.qualityScore,
                    qScore < thresholds.minQualityScore {
                     continue
                 }
 
+                // Authenticity gate: reject AI-generated slop, fake crime stories, and hypothetical scenarios
+                // on unsubscribed candidates (never vetoes explicit `.include` rules or subscribed creators).
+                if thresholds.filterSyntheticAndFakeStories,
+                   !hasExplicitInclude,
+                   !isSubscribed,
+                   let authProb = geminiEntry?.authenticityProbability,
+                   authProb < thresholds.minAuthenticityProbability {
+                    continue
+                }
+
                 // 1. Explicit `.include` keyword rule always wins priority (never vetoed by Gemini).
                 if hasExplicitInclude, let localMatch {
-                    if let geminiEntry, geminiEntry.probability >= thresholds.hybridMinProbability {
-                        let blended = min(1.0, max(localMatch.score, 0.70 * geminiEntry.probability + 0.30 * localMatch.score))
+                    if let geminiEntry,
+                       geminiEntry.reason != "prompt_blocked",
+                       geminiEntry.probability >= thresholds.hybridMinProbability {
+                        let rawBlended = max(localMatch.score, 0.70 * geminiEntry.probability + 0.30 * localMatch.score)
+                        // Floor explicit-include hybrid confidence so EPGScheduler's threshold check never drops it.
+                        let blended = min(1.0, max(thresholds.hybridMinBlendedConfidence, rawBlended))
                         let pct = Int((geminiEntry.probability * 100.0).rounded())
                         proposals.append(
                             CandidateProposal(
@@ -162,8 +188,8 @@ public struct GeminiDecisionMerger: Sendable {
                     continue
                 }
 
-                // 2. If we have a valid Gemini verdict for `(videoId, themeId)`, apply calibrated gates.
-                if let geminiEntry {
+                // 2. If we have a valid Gemini verdict for `(videoId, themeId)` (excluding safety-blocked sentinels), apply calibrated gates.
+                if let geminiEntry, geminiEntry.reason != "prompt_blocked" {
                     let prob = geminiEntry.probability
                     let conf = geminiEntry.confidence
                     let pct = Int((prob * 100.0).rounded())
@@ -198,10 +224,10 @@ public struct GeminiDecisionMerger: Sendable {
                         continue
                     }
 
-                    // Hybrid corroborated promotion (moderate Gemini + solid local signal).
-                    if prob >= thresholds.hybridMinProbability
-                        && conf >= 0.50
-                        && localScore >= thresholds.hybridMinLocalScore {
+                    // Hybrid corroborated promotion (moderate Gemini + solid local signal; disabled in `.geminiPrimary`).
+                    if mode != .geminiPrimary,
+                       prob >= thresholds.hybridMinProbability,
+                       localScore >= thresholds.hybridMinLocalScore {
                         let blended = 0.70 * prob + 0.30 * localScore
                         if blended >= thresholds.hybridMinBlendedConfidence {
                             let localReason = localMatch?.primaryReason ?? "local signal"
@@ -223,18 +249,20 @@ public struct GeminiDecisionMerger: Sendable {
                         }
                     }
 
-                    // High-confidence Gemini rejection overrides weak local matches.
+                    // High-confidence Gemini rejection overrides local matches.
                     if prob < thresholds.localRejectMaxProbability && conf >= thresholds.localRejectMinConfidence {
                         continue
                     }
 
-                    // In `.geminiPrimary` or `.verifyAndAugment`, do not fall back to weak local match when Gemini returned a verdict below gate.
-                    if mode == .geminiPrimary || mode == .verifyAndAugment {
+                    // In `.geminiPrimary`, strictly require Gemini acceptance above threshold.
+                    if mode == .geminiPrimary {
                         continue
                     }
 
-                    // In `.hybrid`, keep a strong fast-accept local match if Gemini was merely uncertain (`0.35..<0.58`).
-                    if let localMatch, localMatch.score >= ConfigConstants.geminiLocalFastAcceptConfidence {
+                    // When text-only Gemini is genuinely uncertain on a cryptic title (`0.35..<hybridMinProbability`),
+                    // preserve strong local matches (`>= 0.65` in `.hybrid` / `.verifyAndAugment`) rather than silently dropping them.
+                    let uncertainFallbackFloor = mode == .hybrid ? 0.65 : ConfigConstants.geminiLocalFastAcceptConfidence
+                    if let localMatch, localMatch.score >= uncertainFallbackFloor {
                         proposals.append(
                             CandidateProposal(
                                 themeId: themeId,
@@ -253,7 +281,7 @@ public struct GeminiDecisionMerger: Sendable {
                     continue
                 }
 
-                // 3. No Gemini verdict (fast-accepted locally, offline, or over budget): graceful fallback to Stage 1 accepted matches.
+                // 3. No Gemini verdict (fast-accepted locally, prompt-blocked sentinel, offline, or over budget): graceful fallback to Stage 1 accepted matches.
                 if let localMatch, localMatch.score >= ConfigConstants.smartThemeMinConfidence {
                     proposals.append(
                         CandidateProposal(
@@ -304,7 +332,6 @@ public struct GeminiDecisionMerger: Sendable {
                     if let candProb = candidate.rawGeminiProbability {
                         let primaryProb = primaryProposal.rawGeminiProbability ?? primaryProposal.effectiveConfidence
                         let passesSecondary = candProb >= thresholds.secondaryMinProbability
-                            && (candidate.modelConfidence ?? 0.0) >= thresholds.secondaryMinConfidence
                             && candProb >= (primaryProb - thresholds.secondaryMaxDelta)
                         if passesSecondary {
                             acceptedForVideo.append(candidate)
