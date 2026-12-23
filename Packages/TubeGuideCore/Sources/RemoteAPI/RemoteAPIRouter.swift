@@ -435,6 +435,10 @@ public enum RemoteAPIRouter {
                 let result = try await handler.skip(scope: .forever, themeId: nil, videoId: nil)
                 return .json(statusCode: 200, payload: result)
 
+            case ("POST", "/api/v1/player/skip/show-less"):
+                let result = try await handler.skip(scope: .showLessFromChannel, themeId: nil, videoId: nil)
+                return .json(statusCode: 200, payload: result)
+
             case ("POST", "/api/v1/player/block"):
                 let body: RemoteAPIBlockRequest = try decodeOptionalJSON(request.body) ?? RemoteAPIBlockRequest()
                 let scope = try parseBlockScope(body.scope)
@@ -619,6 +623,7 @@ public enum RemoteAPIRouter {
              "/api/v1/player/skip/once",
              "/api/v1/player/skip/30d",
              "/api/v1/player/skip/forever",
+             "/api/v1/player/skip/show-less",
              "/api/v1/player/block",
              "/api/v1/player/channel",
              "/api/v1/player/channel/next",
@@ -695,8 +700,10 @@ public enum RemoteAPIRouter {
             return .thirtyDays
         case "forever", "always", "dismiss":
             return .forever
+        case "showless", "show_less", "show-less", "less", "showlessfromchannel":
+            return .showLessFromChannel
         default:
-            throw RemoteAPIActionError.badRequest("Invalid skip scope '\(raw)'. Use 'once', 'thirtyDays', or 'forever'.")
+            throw RemoteAPIActionError.badRequest("Invalid skip scope '\(raw)'. Use 'once', 'thirtyDays', 'forever', or 'showLess'.")
         }
     }
 

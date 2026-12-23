@@ -244,4 +244,45 @@ struct SettingsViewModelTests {
         #expect(afterTheme.colorHex == beforeTheme.colorHex)
         #expect(afterTheme.discoveryQueries == ["swift 6 concurrency", "apple silicon"])
     }
+
+    @Test("SettingsViewModel hydrates showLessChannels, preserves channelShowLessLevels across saveSettings, resets frequency, and persists avoidLivestreamsAndReplays")
+    func showLessChannelsAndAvoidLivestreamsSettings() async throws {
+        let env = try await SeededGuideEnvironment.make()
+
+        var initial = try await env.store.fetchCurationSettings()
+        #expect(initial.avoidLivestreamsAndReplays == true)
+        initial.channelShowLessLevels["UC_TECH_2"] = 2
+        try await env.store.saveCurationSettings(initial, updatedAt: env.clock.nowUnix)
+
+        let vm = SettingsViewModel(store: env.store, scheduler: env.scheduler, clock: env.clock)
+        await vm.load()
+
+        #expect(vm.settings.avoidLivestreamsAndReplays == true)
+        #expect(vm.showLessChannels.count == 1)
+        #expect(vm.showLessChannels.first?.channelId == "UC_TECH_2")
+        #expect(vm.showLessChannels.first?.channelTitle == "Kernel Craft")
+        #expect(vm.showLessChannels.first?.level == 2)
+
+        // Simulate an external Show Less mutation while Settings is open, then save an unrelated setting -> must preserve it!
+        var concurrent = try await env.store.fetchCurationSettings()
+        concurrent.channelShowLessLevels["UC_TECH_3"] = 1
+        try await env.store.saveCurationSettings(concurrent, updatedAt: env.clock.nowUnix + 1)
+
+        vm.settings.avoidLivestreamsAndReplays = false
+        await vm.saveSettings()
+
+        let persisted = try await env.store.fetchCurationSettings()
+        #expect(persisted.avoidLivestreamsAndReplays == false)
+        #expect(persisted.channelShowLessLevels["UC_TECH_2"] == 2)
+        #expect(persisted.channelShowLessLevels["UC_TECH_3"] == 1)
+        #expect(vm.showLessChannels.count == 2)
+
+        // Resetting one channel removes only that entry and flags rebuild
+        await vm.resetShowLessChannel("UC_TECH_2")
+        let afterReset = try await env.store.fetchCurationSettings()
+        #expect(afterReset.channelShowLessLevels["UC_TECH_2"] == nil)
+        #expect(afterReset.channelShowLessLevels["UC_TECH_3"] == 1)
+        #expect(vm.showLessChannels.map(\.channelId) == ["UC_TECH_3"])
+        #expect(vm.hasPendingRebuildChanges == true)
+    }
 }

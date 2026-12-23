@@ -356,6 +356,7 @@ curl -X POST "$TG_URL/api/v1/player/volume" \
 `POST /api/v1/player/skip/once` (skip once now)
 `POST /api/v1/player/skip/30d` (hide for 30 days in TubeGuide)
 `POST /api/v1/player/skip/forever` (never show again in TubeGuide)
+`POST /api/v1/player/skip/show-less` (hide for 30 days and progressively show less from this channel)
 
 **Request Body:** None
 
@@ -372,6 +373,10 @@ curl -X POST "$TG_URL/api/v1/player/skip/30d" \
 # Skip forever in TubeGuide
 curl -X POST "$TG_URL/api/v1/player/skip/forever" \
   -H "Authorization: Bearer $TG_TOKEN"
+
+# Hide for 30 days and show less from this channel
+curl -X POST "$TG_URL/api/v1/player/skip/show-less" \
+  -H "Authorization: Bearer $TG_TOKEN"
 ```
 
 ---
@@ -379,7 +384,7 @@ curl -X POST "$TG_URL/api/v1/player/skip/forever" \
 ### 15. Skip Video (JSON Parameterized)
 `POST /api/v1/player/skip`
 
-`scope` accepts `"once"`, `"thirtyDays"` (or `"30d"`), or `"forever"`. Omit `themeId` and `videoId` to skip whatever is currently playing, or include them to skip an upcoming slot in the guide.
+`scope` accepts `"once"`, `"thirtyDays"` (or `"30d"`), `"forever"`, or `"showLess"` (aliases `"show_less"`, `"show-less"`). Omit `themeId` and `videoId` to skip whatever is currently playing, or include them to skip an upcoming slot in the guide.
 
 **Example Body (current video, 30 days):**
 ```json

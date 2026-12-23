@@ -420,4 +420,140 @@ struct CandidateFilterTests {
         let elapsed = ContinuousClock.now - start
         #expect(elapsed < .milliseconds(100))
     }
+
+    @Test("avoidLivestreamsAndReplays defaults ON, filters recorded streams & replay markers, preserves concerts/normal videos/Watch Later, and can be toggled OFF")
+    func avoidLivestreamsAndReplaysFiltering() {
+        #expect(CurationSettings().avoidLivestreamsAndReplays == true)
+
+        let theme = TestFixtures.theme(id: "t_tech")
+        let watchLaterTheme = TestFixtures.theme(id: SpecialThemeIDs.watchLater, channelNumber: 3, name: "Watch Later")
+        let ch = TestFixtures.channel(id: "c1")
+
+        let normal = TestFixtures.video(
+            id: "v_normal",
+            channelId: "c1",
+            title: "Living on Mars — Delivery Logistics Explained",
+            publishedAt: now - 3600
+        )
+        let activeLive = TestFixtures.video(
+            id: "v_live_now",
+            channelId: "c1",
+            title: "Breaking News Coverage",
+            publishedAt: now - 1800,
+            isLiveOrUpcoming: true
+        )
+        let recordedVod = TestFixtures.video(
+            id: "v_recorded_vod",
+            channelId: "c1",
+            title: "Friday Night Engineering Chat",
+            publishedAt: now - 7200,
+            isRecordedLivestream: true
+        )
+        let metadataReplayTitle = TestFixtures.video(
+            id: "v_replay_title",
+            channelId: "c1",
+            title: "Full Livestream Replay: Building a Compiler",
+            publishedAt: now - 7200
+        )
+        let metadataTwitchVod = TestFixtures.video(
+            id: "v_twitch_vod",
+            channelId: "c1",
+            title: "Twitch VOD Archive Episode 14",
+            publishedAt: now - 7200
+        )
+        let metadataLiveQA = TestFixtures.video(
+            id: "v_live_qa",
+            channelId: "c1",
+            title: "Monthly Live Q&A with Subscribers",
+            publishedAt: now - 7200
+        )
+        let metadataTag = TestFixtures.video(
+            id: "v_tag_stream",
+            channelId: "c1",
+            title: "Weekend Hangout",
+            publishedAt: now - 7200,
+            tags: ["tech", "livestream"]
+        )
+        let musicConcert = Video(
+            videoId: "v_music_concert",
+            channelId: "c1",
+            title: "Acoustic Band: Tiny Desk Concert (Live Session)",
+            description: "Recorded live in studio",
+            publishedAt: now - 7200,
+            rawDurationSec: 1200,
+            effectiveDurationSec: 1200,
+            viewCount: 500_000,
+            likeCount: 25_000,
+            thumbnailURL: "",
+            tags: ["live performance", "concert"],
+            categoryId: "10",
+            isShort: false,
+            isLiveOrUpcoming: false,
+            isRecordedLivestream: false,
+            isUnavailable: false,
+            isDismissed: false,
+            fetchedAt: now
+        )
+
+        let allVideos = [
+            normal,
+            activeLive,
+            recordedVod,
+            metadataReplayTitle,
+            metadataTwitchVod,
+            metadataLiveQA,
+            metadataTag,
+            musicConcert
+        ]
+
+        // Default ON: filters activeLive, recordedVod, and metadata replay videos; preserves normal & music concert.
+        let defaultResult = filter.filter(
+            CandidateFilterContext(
+                theme: theme,
+                videos: allVideos,
+                channelsById: [ch.channelId: ch],
+                themeChannelIds: ["c1"],
+                settings: CurationSettings(),
+                now: now
+            )
+        )
+        #expect(Set(defaultResult.candidates.map(\.videoId)) == ["v_normal", "v_music_concert"])
+
+        // Watch Later explicitly exempts recorded livestream replays the user manually saved.
+        let watchLaterResult = filter.filter(
+            CandidateFilterContext(
+                theme: watchLaterTheme,
+                videos: [normal, recordedVod, metadataReplayTitle, activeLive],
+                channelsById: [ch.channelId: ch],
+                themeChannelIds: ["c1"],
+                settings: CurationSettings(avoidLivestreamsAndReplays: true),
+                now: now,
+                feedSignalsByVideoId: [
+                    "v_normal": [FeedSignal(videoId: "v_normal", source: .watchLater, seenAt: now)],
+                    "v_recorded_vod": [FeedSignal(videoId: "v_recorded_vod", source: .watchLater, seenAt: now)],
+                    "v_replay_title": [FeedSignal(videoId: "v_replay_title", source: .watchLater, seenAt: now)],
+                    "v_live_now": [FeedSignal(videoId: "v_live_now", source: .watchLater, seenAt: now)]
+                ]
+            )
+        )
+        #expect(Set(watchLaterResult.candidates.map(\.videoId)) == ["v_normal", "v_recorded_vod", "v_replay_title"])
+
+        // Toggled OFF: admits recorded livestream VODs & replay titles, still excluding actively live broadcasts.
+        var allowReplaysSettings = CurationSettings()
+        allowReplaysSettings.avoidLivestreamsAndReplays = false
+        let allowReplaysResult = filter.filter(
+            CandidateFilterContext(
+                theme: theme,
+                videos: allVideos,
+                channelsById: [ch.channelId: ch],
+                themeChannelIds: ["c1"],
+                settings: allowReplaysSettings,
+                now: now
+            )
+        )
+        #expect(!allowReplaysResult.candidates.contains { $0.videoId == "v_live_now" })
+        #expect(allowReplaysResult.candidates.contains { $0.videoId == "v_recorded_vod" })
+        #expect(allowReplaysResult.candidates.contains { $0.videoId == "v_replay_title" })
+        #expect(allowReplaysResult.candidates.contains { $0.videoId == "v_twitch_vod" })
+    }
 }

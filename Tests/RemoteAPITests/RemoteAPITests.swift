@@ -750,4 +750,34 @@ struct RemoteAPITests {
         #expect(secondReq.themeId == "t-science")
         #expect(secondReq.fetchFresh == false)
     }
+
+    @Test("POST /api/v1/player/skip/show-less and JSON scope 'showLess' route to .showLessFromChannel")
+    func skipShowLessEndpoints() async throws {
+        let token = "show-less-tok"
+        let handler = MockControlHandler()
+        let headers = ["Authorization": "Bearer \(token)"]
+
+        // 1. KISS zero-body endpoint
+        let kissResp = await RemoteAPIRouter.handle(
+            RemoteHTTPRequest(method: "POST", path: "/api/v1/player/skip/show-less", headers: headers),
+            expectedToken: token,
+            handler: handler
+        )
+        #expect(kissResp.statusCode == 200)
+        #expect(await handler.lastSkipScope == .showLessFromChannel)
+
+        // 2. JSON parameterized endpoint
+        let jsonResp = await RemoteAPIRouter.handle(
+            RemoteHTTPRequest(
+                method: "POST",
+                path: "/api/v1/player/skip",
+                headers: headers,
+                body: Data("{\"scope\":\"showLess\"}".utf8)
+            ),
+            expectedToken: token,
+            handler: handler
+        )
+        #expect(jsonResp.statusCode == 200)
+        #expect(await handler.lastSkipScope == .showLessFromChannel)
+    }
 }

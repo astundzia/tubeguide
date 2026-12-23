@@ -34,7 +34,7 @@ struct SQLiteSchemaAndCascadeTests {
         #expect(FileManager.default.fileExists(atPath: dbURL.path))
         #expect(try await store.journalMode().lowercased() == "wal")
         #expect(try await store.foreignKeysEnabled() == true)
-        #expect(DatabaseMigrator.latestVersion == 9)
+        #expect(DatabaseMigrator.latestVersion == 10)
         #expect(try await store.schemaVersion() == DatabaseMigrator.latestVersion)
 
         // Verify all 21 tables exist
@@ -608,7 +608,7 @@ struct SQLiteSchemaAndCascadeTests {
         }
 
         let store = try SQLiteDatabaseStore(url: dbURL)
-        #expect(try await store.schemaVersion() == 9)
+        #expect(try await store.schemaVersion() == DatabaseMigrator.latestVersion)
 
         let legacyTheme = try #require(try await store.fetchTheme(id: "theme-v6"))
         #expect(legacyTheme.topicTags.isEmpty)
@@ -775,7 +775,7 @@ struct SQLiteSchemaAndCascadeTests {
 
         // Open with latest migrator -> v8 + v9 run and backfill estimated_cost_usd ($0.05 for 500k tokens).
         let store = try SQLiteDatabaseStore(url: dbURL)
-        #expect(try await store.schemaVersion() == 9)
+        #expect(try await store.schemaVersion() == DatabaseMigrator.latestVersion)
         let backfilled = try await store.fetchGeminiDailyUsage(dateKey: "2026-12-20")
         #expect(backfilled.inputTokens == 500_000)
         #expect(abs(backfilled.estimatedCostUSD - 0.05) < 0.000001)
@@ -822,5 +822,79 @@ struct SQLiteSchemaAndCascadeTests {
             since: now - (30 * 86_400)
         )
         #expect(flagged == ["v_fake"])
+    }
+
+    @Test("v9 -> v10 migration adds is_recorded_livestream, preserves flag across RSS upserts, and deletes targeted video interactions")
+    func v9ToV10RecordedLivestreamAndDeleteInteraction() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let dbURL = tempDir.appendingPathComponent("upgrade-v9-to-v10.sqlite", isDirectory: false)
+        let now = 1_765_000_000
+
+        // Seed a v9 database with a pre-existing video row.
+        do {
+            let conn = try SQLiteConnection(path: dbURL.path)
+            try conn.execute("PRAGMA journal_mode = WAL;")
+            try conn.execute("PRAGMA foreign_keys = ON;")
+            for migration in DatabaseMigrator.migrations where migration.version <= 9 {
+                try conn.inTransaction {
+                    for sql in migration.statements {
+                        try conn.execute(sql)
+                    }
+                    try conn.execute("PRAGMA user_version = \(migration.version);")
+                }
+            }
+            try conn.inTransaction {
+                try conn.execute("""
+                    INSERT INTO channels (channel_id, title, is_subscribed, is_blocked, median_views)
+                    VALUES ('UC_V9_CH', 'Legacy Channel', 1, 0, 10000);
+                    """)
+                try conn.execute("""
+                    INSERT INTO videos (
+                        video_id, channel_id, title, description, published_at,
+                        raw_duration_sec, effective_duration_sec, view_count, like_count,
+                        thumbnail_url, tags_json, category_id, is_short, is_live_or_upcoming,
+                        is_unavailable, is_dismissed, fetched_at
+                    ) VALUES (
+                        'vid_legacy_v9', 'UC_V9_CH', 'Legacy Upload', '', \(now - 3600),
+                        900, 900, 12000, 500, '', '[]', '28', 0, 0, 0, 0, \(now)
+                    );
+                    """)
+            }
+        }
+
+        let store = try SQLiteDatabaseStore(url: dbURL)
+        #expect(try await store.schemaVersion() == 10)
+
+        let legacy = try #require(try await store.fetchVideo(id: "vid_legacy_v9"))
+        #expect(legacy.isRecordedLivestream == false)
+
+        // Persist a recorded livestream flag and verify a later upsert with false (e.g. RSS) preserves true.
+        var vod = TestFixtures.video(
+            id: "vid_vod_v10",
+            channelId: "UC_V9_CH",
+            title: "Long Broadcast",
+            publishedAt: now - 1800,
+            isRecordedLivestream: true
+        )
+        try await store.upsertVideo(vod)
+        #expect((try await store.fetchVideo(id: "vid_vod_v10"))?.isRecordedLivestream == true)
+
+        vod.isRecordedLivestream = false
+        try await store.upsertVideo(vod)
+        #expect((try await store.fetchVideo(id: "vid_vod_v10"))?.isRecordedLivestream == true)
+
+        // Record .like and .showLess interactions for the same video, then delete only .showLess.
+        try await store.recordVideoInteraction(
+            VideoInteractionSignal(videoId: "vid_legacy_v9", channelId: "UC_V9_CH", kind: .like, recordedAt: now - 10)
+        )
+        try await store.recordVideoInteraction(
+            VideoInteractionSignal(videoId: "vid_legacy_v9", channelId: "UC_V9_CH", kind: .showLess, recordedAt: now)
+        )
+        try await store.deleteVideoInteraction(videoId: "vid_legacy_v9", kind: .showLess)
+
+        let remaining = try await store.fetchVideoInteractions(since: nil)
+        #expect(remaining.count == 1)
+        #expect(remaining.first?.kind == .like)
     }
 }

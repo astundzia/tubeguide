@@ -202,7 +202,8 @@ public struct CompositeScorer: Sendable {
         channelsById: [String: Channel],
         viewPriority: ViewPriorityLevel,
         activeRecencyWindow: RecencyWindow,
-        now: Int
+        now: Int,
+        channelShowLessLevels: [String: Int] = [:]
     ) -> [String: VideoScoreComponents] {
         guard !candidates.isEmpty else { return [:] }
 
@@ -257,12 +258,16 @@ public struct CompositeScorer: Sendable {
                 halfLifeDays: halfLifeDays
             )
             let engagement = Self.percentileRank(of: engMetric, inSorted: sortedThemeEngagements)
-            let base = Self.baseScore(
+            let rawBase = Self.baseScore(
                 vNorm: vNorm,
                 freshness: freshness,
                 engagement: engagement,
                 viewPriority: viewPriority
             )
+            let showLessPenalty = ConfigConstants.showLessScorePenalty(
+                forLevel: channelShowLessLevels[video.channelId] ?? 0
+            )
+            let base = max(0.0, rawBase - showLessPenalty)
 
             componentsById[video.videoId] = VideoScoreComponents(
                 videoId: video.videoId,
@@ -291,7 +296,8 @@ public struct CompositeScorer: Sendable {
         activeRecencyWindow: RecencyWindow,
         now: Int,
         personalization: PersonalizationProfile?,
-        personalizationStrength: Double
+        personalizationStrength: Double,
+        channelShowLessLevels: [String: Int] = [:]
     ) -> [String: VideoScoreComponents] {
         guard !candidates.isEmpty else { return [:] }
         let strength = personalizationStrength.isFinite
@@ -303,7 +309,8 @@ public struct CompositeScorer: Sendable {
                 channelsById: channelsById,
                 viewPriority: viewPriority,
                 activeRecencyWindow: activeRecencyWindow,
-                now: now
+                now: now,
+                channelShowLessLevels: channelShowLessLevels
             )
         }
 
@@ -377,11 +384,15 @@ public struct CompositeScorer: Sendable {
             let feedScore = profile.feedScore(for: video.videoId, now: now)
             let durationMatch = profile.durationMatchScore(for: video.rawDurationSec)
             let wDuration = durationMatch != nil ? (0.20 * strength) : 0.0
-            let freshUploadBonus = profile.freshUploadBonus(
-                for: video,
-                channel: channelsById[video.channelId],
-                now: now
-            ) * strength
+            let showLessLevel = channelShowLessLevels[video.channelId] ?? 0
+            let showLessPenalty = ConfigConstants.showLessScorePenalty(forLevel: showLessLevel)
+            let freshUploadBonus = showLessLevel > 0
+                ? 0.0
+                : profile.freshUploadBonus(
+                    for: video,
+                    channel: channelsById[video.channelId],
+                    now: now
+                ) * strength
 
             let numerator = (wViews * vNorm)
                 + (Self.freshnessWeight * freshness)
@@ -390,7 +401,7 @@ public struct CompositeScorer: Sendable {
                 + (wFeed * feedScore)
                 + (wDuration * (durationMatch ?? 0.5))
             let denominator = wViews + Self.freshnessWeight + Self.engagementWeight + wAffinity + wFeed + wDuration
-            let base = min(1.0, max(0.0, (numerator / denominator) + freshUploadBonus))
+            let base = min(1.0, max(0.0, (numerator / denominator) + freshUploadBonus - showLessPenalty))
 
             let personalizationWeightSum = wAffinity + wFeed + wDuration
             let personalizationCombined: Double? = personalizationWeightSum > 0
@@ -455,7 +466,8 @@ public struct CompositeScorer: Sendable {
             activeRecencyWindow: activeRecencyWindow,
             now: now,
             personalization: personalization,
-            personalizationStrength: settings.personalizationStrength
+            personalizationStrength: settings.personalizationStrength,
+            channelShowLessLevels: settings.channelShowLessLevels
         )
         let utcDate = DeterministicPRNG.utcDateString(from: now)
         return applySlotJitter(

@@ -982,7 +982,7 @@ public struct SettingsRootView: View {
 
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
-                        Text("Endpoints: GET /api/v1/status, /channels • POST /api/v1/player/{channel/next, channel/previous, channel/<#>, untune, skip, skip/30d, skip/forever, mark-watched, record-history, pause, play, toggle-play, mute, volume/up, volume/down, captions, audio-norm, voice-enhance, subscribe, block}")
+                        Text("Endpoints: GET /api/v1/status, /channels • POST /api/v1/player/{channel/next, channel/previous, channel/<#>, untune, skip, skip/30d, skip/forever, skip/show-less, mark-watched, record-history, pause, play, toggle-play, mute, volume/up, volume/down, captions, audio-norm, voice-enhance, subscribe, block}")
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(BroadcastTheme.textSecondary)
                             .lineLimit(2)
@@ -1034,6 +1034,7 @@ public struct SettingsRootView: View {
         let varietyBinding = settingBinding(\.dynamicCreatorVariety)
         let avoidDuplicateStoriesBinding = settingBinding(\.avoidDuplicateStoriesSameDay)
         let filterSyntheticBinding = settingBinding(\.filterSyntheticAndFakeStories)
+        let avoidLivestreamsBinding = settingBinding(\.avoidLivestreamsAndReplays)
         let recencyBinding = settingBinding(\.recencyWindow)
         let preferredLanguageBinding = settingBinding(\.preferredVideoLanguage)
         let syncHomeFeedBinding = settingBinding(\.syncYouTubeHomeFeed)
@@ -1195,6 +1196,18 @@ public struct SettingsRootView: View {
                                 .font(.system(size: 13, weight: .medium))
                                 .foregroundStyle(BroadcastTheme.textPrimary)
                             Text("Hides AI-generated \"real\" stories, fictional/simulated bodycams and interrogations, and hypothetical crime scenarios (without filtering legitimate tech/AI explainers). Uses on-device detection plus Gemini Decisions authenticity checks when enabled.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(BroadcastTheme.textSecondary)
+                        }
+                    }
+                    .toggleStyle(.switch)
+
+                    Toggle(isOn: avoidLivestreamsBinding) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Avoid live streams & recorded livestreams")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(BroadcastTheme.textPrimary)
+                            Text("Excludes active/upcoming streams and archived livestream replays (VODs) from channel lineups (Watch Later is exempt; normal edited YouTube Premieres are preserved).")
                                 .font(.system(size: 11))
                                 .foregroundStyle(BroadcastTheme.textSecondary)
                         }
@@ -1984,19 +1997,22 @@ public struct SettingsRootView: View {
         let filtered = BlockedChannelsFilter.filter(
             blockedChannels: viewModel.blockedChannels,
             themeExclusions: viewModel.themeExclusions,
+            showLessChannels: viewModel.showLessChannels,
             query: uiState.blockedSearchQuery
         )
-        let totalRawCount = viewModel.blockedChannels.count + viewModel.themeExclusions.count
+        let totalRawCount = viewModel.blockedChannels.count
+            + viewModel.themeExclusions.count
+            + viewModel.showLessChannels.count
 
         return settingsCard(
-            title: "Blocked & Theme-Muted Channels (\(totalRawCount))",
+            title: "Blocked, Muted & Reduced Channels (\(totalRawCount))",
             systemImage: "hand.raised.slash"
         ) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")
                         .foregroundStyle(BroadcastTheme.textMuted)
-                    TextField("Search blocked channels or theme names...", text: $uiState.blockedSearchQuery)
+                    TextField("Search blocked, muted, or reduced channels...", text: $uiState.blockedSearchQuery)
                         .textFieldStyle(.plain)
                         .foregroundStyle(BroadcastTheme.textPrimary)
                     if !uiState.blockedSearchQuery.isEmpty {
@@ -2018,11 +2034,11 @@ public struct SettingsRootView: View {
                 )
 
                 if totalRawCount == 0 {
-                    Text("No globally blocked or theme-muted channels. Channels hidden via the player's Don't Show Channel overlay appear here.")
+                    Text("No globally blocked, theme-muted, or reduced-frequency channels. Creators hidden or marked \"Show Less\" via the player appear here.")
                         .font(.system(size: 12))
                         .foregroundStyle(BroadcastTheme.textMuted)
                 } else if filtered.isEmpty {
-                    Text("No blocked or theme-muted entries match \"\(uiState.blockedSearchQuery)\".")
+                    Text("No blocked, muted, or reduced entries match \"\(uiState.blockedSearchQuery)\".")
                         .font(.system(size: 12))
                         .foregroundStyle(BroadcastTheme.textMuted)
                 } else {
@@ -2093,6 +2109,50 @@ public struct SettingsRootView: View {
                                                 row.exclusion.channelId,
                                                 fromTheme: row.exclusion.themeId
                                             )
+                                        }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .disabled(viewModel.isBusy)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 8)
+                                .background(BroadcastTheme.surfaceBackground, in: RoundedRectangle(cornerRadius: 7))
+                            }
+                        }
+                    }
+
+                    if !filtered.showLessChannels.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Showing Less From (\(filtered.showLessChannels.count))")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(Color(hex: "#F97316"))
+
+                            ForEach(filtered.showLessChannels) { row in
+                                HStack(spacing: 10) {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(row.channelTitle)
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .foregroundStyle(BroadcastTheme.textPrimary)
+                                        HStack(spacing: 6) {
+                                            Text(row.levelBadgeLabel)
+                                                .font(.system(size: 10, weight: .medium))
+                                                .foregroundStyle(Color(hex: "#F97316"))
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(Color(hex: "#F97316").opacity(0.14), in: Capsule())
+
+                                            Text(row.handle ?? row.channelId)
+                                                .font(.system(size: 10, design: .monospaced))
+                                                .foregroundStyle(BroadcastTheme.textMuted)
+                                        }
+                                    }
+
+                                    Spacer()
+
+                                    Button("Reset Frequency") {
+                                        Task {
+                                            await viewModel.resetShowLessChannel(row.channelId)
                                         }
                                     }
                                     .buttonStyle(.bordered)

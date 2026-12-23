@@ -14,6 +14,7 @@ public final class SettingsViewModel {
     public var selectedTab: SettingsTab = .general
     public var blockedChannels: [Channel] = []
     public var themeExclusions: [(exclusion: ThemeExcludedChannel, channelTitle: String, themeName: String)] = []
+    public var showLessChannels: [(channelId: String, channelTitle: String, handle: String?, level: Int)] = []
     public var quotaStatus: DailyQuotaStatus
     public var cachedVideoCount: Int = 0
     public var cachedChannelCount: Int = 0
@@ -80,6 +81,10 @@ public final class SettingsViewModel {
             let allChannels = try await store.fetchAllChannels()
             self.blockedChannels = try await store.fetchBlockedChannels()
             self.themeExclusions = try await loadFormattedThemeExclusions(allChannels: allChannels)
+            self.showLessChannels = Self.formatShowLessChannels(
+                levelsByChannelId: loadedSettings.channelShowLessLevels,
+                allChannels: allChannels
+            )
             self.cachedChannelCount = allChannels.count
             self.cachedVideoCount = try await store.countVideos()
             self.quotaStatus = try await store.fetchQuotaStatus(
@@ -134,10 +139,18 @@ public final class SettingsViewModel {
                 let merged = try await self.store.updateCurationSettings(now: timestamp) { persisted in
                     var next = snapshot
                     next.perThemeAudioOverrides = persisted.perThemeAudioOverrides
+                    next.channelShowLessLevels = persisted.channelShowLessLevels
                     return next
                 }
                 if self.localSettingsEditGeneration == editGeneration {
                     self.settings = merged
+                }
+                if merged.channelShowLessLevels != snapshot.channelShowLessLevels {
+                    let allChannels = (try? await self.store.fetchAllChannels()) ?? []
+                    self.showLessChannels = Self.formatShowLessChannels(
+                        levelsByChannelId: merged.channelShowLessLevels,
+                        allChannels: allChannels
+                    )
                 }
                 self.recomputePendingRebuildChanges()
                 self.statusMessage = "Settings saved."
@@ -178,12 +191,20 @@ public final class SettingsViewModel {
                 let merged = try await self.store.updateCurationSettings(now: now) { persisted in
                     var next = snapshot
                     next.perThemeAudioOverrides = persisted.perThemeAudioOverrides
+                    next.channelShowLessLevels = persisted.channelShowLessLevels
                     return next
                 }
                 await self.onBeforeScheduleRebuild?(now)
                 try await self.scheduler.rebuildSchedule(now: now)
                 if self.localSettingsEditGeneration == editGeneration {
                     self.settings = merged
+                }
+                if merged.channelShowLessLevels != snapshot.channelShowLessLevels {
+                    let allChannels = (try? await self.store.fetchAllChannels()) ?? []
+                    self.showLessChannels = Self.formatShowLessChannels(
+                        levelsByChannelId: merged.channelShowLessLevels,
+                        allChannels: allChannels
+                    )
                 }
                 self.appliedCurationBaseline = merged
                 self.hasNonSettingsPendingRebuildChanges = false
@@ -234,6 +255,58 @@ public final class SettingsViewModel {
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    public func resetShowLessChannel(_ channelId: String) async {
+        beginBusy()
+        errorMessage = nil
+        defer { endBusy() }
+
+        do {
+            let now = clock.nowUnix
+            let updated = try await store.updateCurationSettings(now: now) { current in
+                var next = current
+                next.channelShowLessLevels.removeValue(forKey: channelId)
+                return next
+            }
+            settings.channelShowLessLevels = updated.channelShowLessLevels
+            let allChannels = try await store.fetchAllChannels()
+            showLessChannels = Self.formatShowLessChannels(
+                levelsByChannelId: updated.channelShowLessLevels,
+                allChannels: allChannels
+            )
+            hasNonSettingsPendingRebuildChanges = true
+            hasPendingRebuildChanges = true
+            statusMessage = "Channel frequency reset to normal."
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private static func formatShowLessChannels(
+        levelsByChannelId: [String: Int],
+        allChannels: [Channel]
+    ) -> [(channelId: String, channelTitle: String, handle: String?, level: Int)] {
+        guard !levelsByChannelId.isEmpty else { return [] }
+        let channelsById = Dictionary(uniqueKeysWithValues: allChannels.map { ($0.channelId, $0) })
+        return levelsByChannelId
+            .compactMap { channelId, rawLevel -> (channelId: String, channelTitle: String, handle: String?, level: Int)? in
+                let level = min(ConfigConstants.showLessMaxLevel, max(0, rawLevel))
+                guard level > 0 else { return nil }
+                let ch = channelsById[channelId]
+                return (
+                    channelId: channelId,
+                    channelTitle: ch?.title ?? channelId,
+                    handle: ch?.handle,
+                    level: level
+                )
+            }
+            .sorted { lhs, rhs in
+                if lhs.level != rhs.level { return lhs.level > rhs.level }
+                let cmp = lhs.channelTitle.localizedCaseInsensitiveCompare(rhs.channelTitle)
+                if cmp != .orderedSame { return cmp == .orderedAscending }
+                return lhs.channelId < rhs.channelId
+            }
     }
 
     // MARK: - Cloud Sync, Takeout Import & Database Backup

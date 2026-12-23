@@ -49,6 +49,9 @@ public actor EPGScheduler: EPGScheduling {
         let previousSessionSkipUntil: Int?
         let didAddThemeExclusion: Bool
         let wasChannelPreviouslyBlocked: Bool
+        let didUpdateShowLessLevel: Bool
+        let previousShowLessLevel: Int
+        let didWriteShowLessInteraction: Bool
         let previousDisplacedCreatorsByTheme: [String: [DisplacedCreatorEntry]]
 
         init(
@@ -65,6 +68,9 @@ public actor EPGScheduler: EPGScheduling {
             previousSessionSkipUntil: Int? = nil,
             didAddThemeExclusion: Bool = false,
             wasChannelPreviouslyBlocked: Bool = false,
+            didUpdateShowLessLevel: Bool = false,
+            previousShowLessLevel: Int = 0,
+            didWriteShowLessInteraction: Bool = false,
             previousDisplacedCreatorsByTheme: [String: [DisplacedCreatorEntry]] = [:]
         ) {
             self.expiresAt = expiresAt
@@ -80,6 +86,9 @@ public actor EPGScheduler: EPGScheduling {
             self.previousSessionSkipUntil = previousSessionSkipUntil
             self.didAddThemeExclusion = didAddThemeExclusion
             self.wasChannelPreviouslyBlocked = wasChannelPreviouslyBlocked
+            self.didUpdateShowLessLevel = didUpdateShowLessLevel
+            self.previousShowLessLevel = previousShowLessLevel
+            self.didWriteShowLessInteraction = didWriteShowLessInteraction
             self.previousDisplacedCreatorsByTheme = previousDisplacedCreatorsByTheme
         }
     }
@@ -965,6 +974,54 @@ public actor EPGScheduler: EPGScheduling {
                 previousDisplacedCreatorsByTheme: previousDisplaced
             )
             message = "Skipped \(titleSuffix) forever in TubeGuide"
+
+        case .showLessFromChannel:
+            var snoozes = try await loadSnoozedVideosMap()
+            let previousExpiry = snoozes[videoId]
+            snoozes[videoId] = now + Self.thirtyDaysSec
+            try await saveSnoozedVideosMap(snoozes, now: now)
+
+            var didUpdateShowLess = false
+            var previousShowLessLevel = 0
+            var newShowLessLevel = 1
+            var creatorName = "this channel"
+            if let channelId = priorVideo?.channelId {
+                if let ch = try? await store.fetchChannel(id: channelId) {
+                    creatorName = ch.title
+                }
+                let currentSettings = try await store.fetchCurationSettings()
+                previousShowLessLevel = currentSettings.showLessLevel(for: channelId)
+                let targetShowLessLevel = min(ConfigConstants.showLessMaxLevel, previousShowLessLevel + 1)
+                newShowLessLevel = targetShowLessLevel
+                _ = try await store.updateCurationSettings(now: now) { current in
+                    var updated = current
+                    updated.channelShowLessLevels[channelId] = targetShowLessLevel
+                    return updated
+                }
+                didUpdateShowLess = true
+                try? await store.recordVideoInteraction(
+                    VideoInteractionSignal(
+                        videoId: videoId,
+                        channelId: channelId,
+                        kind: .showLess,
+                        recordedAt: now
+                    )
+                )
+            }
+            undoRecord = UndoRecord(
+                expiresAt: expiresAt,
+                didMutateSlots: true,
+                mutatedThemeIds: [themeId],
+                previousDismissedState: priorVideo?.isDismissed ?? false,
+                didWriteSnooze: true,
+                previousSnoozeUntil: previousExpiry,
+                didUpdateShowLessLevel: didUpdateShowLess,
+                previousShowLessLevel: previousShowLessLevel,
+                didWriteShowLessInteraction: didUpdateShowLess,
+                previousDisplacedCreatorsByTheme: previousDisplaced
+            )
+            let levelTag = newShowLessLevel > 1 ? " (\(newShowLessLevel)×)" : ""
+            message = "Skipped \(titleSuffix) — showing less from \(creatorName)\(levelTag)"
         }
 
         do {
@@ -996,15 +1053,30 @@ public actor EPGScheduler: EPGScheduling {
             if undoRecord.didDismissVideo {
                 try? await store.setVideoDismissed(videoId: videoId, isDismissed: undoRecord.previousDismissedState)
             }
+            if undoRecord.didUpdateShowLessLevel, let channelId = priorVideo?.channelId {
+                _ = try? await store.updateCurationSettings(now: now) { current in
+                    var updated = current
+                    if undoRecord.previousShowLessLevel > 0 {
+                        updated.channelShowLessLevels[channelId] = undoRecord.previousShowLessLevel
+                    } else {
+                        updated.channelShowLessLevels.removeValue(forKey: channelId)
+                    }
+                    return updated
+                }
+            }
+            if undoRecord.didWriteShowLessInteraction {
+                try? await store.deleteVideoInteraction(videoId: videoId, kind: .showLess)
+            }
             throw error
         }
 
-        if let channelId = priorVideo?.channelId {
+        if let channelId = priorVideo?.channelId, scope != .showLessFromChannel {
             let interactionKind: VideoInteractionKind
             switch scope {
             case .once: interactionKind = .quickSkip
             case .thirtyDays: interactionKind = .snooze
             case .forever: interactionKind = .dismiss
+            case .showLessFromChannel: interactionKind = .showLess
             }
             try? await store.recordVideoInteraction(
                 VideoInteractionSignal(
@@ -1440,6 +1512,20 @@ public actor EPGScheduler: EPGScheduling {
                         } else {
                             sessionSkippedUntilByVideoId.removeValue(forKey: videoId)
                         }
+                    }
+                    if record.didWriteShowLessInteraction {
+                        try? await store.deleteVideoInteraction(videoId: videoId, kind: .showLess)
+                    }
+                }
+                if record.didUpdateShowLessLevel, let channelId = action.channelId {
+                    _ = try await store.updateCurationSettings(now: now) { current in
+                        var updated = current
+                        if record.previousShowLessLevel > 0 {
+                            updated.channelShowLessLevels[channelId] = record.previousShowLessLevel
+                        } else {
+                            updated.channelShowLessLevels.removeValue(forKey: channelId)
+                        }
+                        return updated
                     }
                 }
             } else if let videoId = action.videoId {
@@ -2083,6 +2169,11 @@ public actor EPGScheduler: EPGScheduling {
         if video.isUnavailable || video.isDismissed || video.isLiveOrUpcoming {
             return true
         }
+        if shared.settings.avoidLivestreamsAndReplays,
+           slot.themeId != SpecialThemeIDs.watchLater,
+           LivestreamFilter.isLivestreamOrReplay(video: video) {
+            return true
+        }
         let channel = shared.channelsById[video.channelId]
         if channel?.isBlocked == true {
             return true
@@ -2334,7 +2425,8 @@ public actor EPGScheduler: EPGScheduling {
             activeRecencyWindow: filterResult.effectiveRecencyWindow,
             now: now,
             personalization: shared.personalizationProfile,
-            personalizationStrength: shared.settings.personalizationStrength
+            personalizationStrength: shared.settings.personalizationStrength,
+            channelShowLessLevels: shared.settings.channelShowLessLevels
         )
 
         func makePreSortedPool(_ videos: [Video]) -> [PreSortedCandidate] {
@@ -2478,6 +2570,7 @@ public actor EPGScheduler: EPGScheduling {
                     fallbackRemainingByChannel: remainingDiscByChannel,
                     recentChannelIds: recentChannelIds,
                     dynamicCreatorVariety: shared.settings.dynamicCreatorVariety,
+                    channelShowLessLevels: shared.settings.channelShowLessLevels,
                     avoidStoryConflicts: avoidSameDayStories,
                     sameDayStoryIndex: sameDayStoryIndex,
                     jitterPrefix: jitterPrefix,
@@ -2498,6 +2591,7 @@ public actor EPGScheduler: EPGScheduling {
                     fallbackRemainingByChannel: remainingSubByChannel,
                     recentChannelIds: recentChannelIds,
                     dynamicCreatorVariety: shared.settings.dynamicCreatorVariety,
+                    channelShowLessLevels: shared.settings.channelShowLessLevels,
                     avoidStoryConflicts: avoidSameDayStories,
                     sameDayStoryIndex: sameDayStoryIndex,
                     jitterPrefix: jitterPrefix,
@@ -2573,7 +2667,7 @@ public actor EPGScheduler: EPGScheduling {
             slots: packedSlots,
             endCursor: cursorTime,
             nextSlotIndex: slotIndex,
-            trailingChannelIds: Array(recentChannelIds.suffix(max(1, ConfigConstants.creatorCooldownSlots)))
+            trailingChannelIds: Array(recentChannelIds.suffix(max(1, max(ConfigConstants.creatorCooldownSlots, ConfigConstants.showLessMaxCooldownSlots))))
         )
     }
 
@@ -2591,6 +2685,7 @@ public actor EPGScheduler: EPGScheduling {
         fallbackRemainingByChannel: [String: Int],
         recentChannelIds: [String],
         dynamicCreatorVariety: Bool,
+        channelShowLessLevels: [String: Int] = [:],
         avoidStoryConflicts: Bool = false,
         sameDayStoryIndex: SameDayStoryMatcher.SameDayStoryIndex = SameDayStoryMatcher.SameDayStoryIndex(),
         jitterPrefix: UInt64,
@@ -2682,76 +2777,93 @@ public actor EPGScheduler: EPGScheduling {
             return (isSub: isSub, index: bestIndex, video: pool[bestIndex].video, score: bestScore)
         }
 
-        if dynamicCreatorVariety && !recentChannelIds.isEmpty {
+        if (dynamicCreatorVariety || !channelShowLessLevels.isEmpty) && !recentChannelIds.isEmpty {
             // Tier 1: Exclude creators present in the trailing `ConfigConstants.creatorCooldownSlots` (2)
-            // positional slots AND avoid same-day duplicate stories across providers.
-            let cooldownLimit = ConfigConstants.creatorCooldownSlots
-            if cooldownLimit > 0 {
-                var tier1Excluded: [String] = []
-                tier1Excluded.reserveCapacity(cooldownLimit)
-                for channelId in recentChannelIds.suffix(cooldownLimit) {
-                    if !tier1Excluded.contains(channelId) {
-                        tier1Excluded.append(channelId)
+            // positional slots AND any "Show Less" creators within their extended cooldown window (6 / 10 / 14 slots).
+            var tier1Excluded: [String] = []
+            if dynamicCreatorVariety {
+                let cooldownLimit = ConfigConstants.creatorCooldownSlots
+                if cooldownLimit > 0 {
+                    tier1Excluded.reserveCapacity(cooldownLimit)
+                    for channelId in recentChannelIds.suffix(cooldownLimit) {
+                        if !tier1Excluded.contains(channelId) {
+                            tier1Excluded.append(channelId)
+                        }
                     }
                 }
+            }
+            if !channelShowLessLevels.isEmpty {
+                let totalRecent = recentChannelIds.count
+                let maxWindow = min(totalRecent, ConfigConstants.showLessMaxCooldownSlots)
+                if maxWindow > 0 {
+                    for distanceBack in 1...maxWindow {
+                        let chId = recentChannelIds[totalRecent - distanceBack]
+                        let level = channelShowLessLevels[chId] ?? 0
+                        if level > 0,
+                           distanceBack <= ConfigConstants.showLessCooldownSlots(forLevel: level),
+                           !tier1Excluded.contains(chId) {
+                            tier1Excluded.append(chId)
+                        }
+                    }
+                }
+            }
 
-                if !tier1Excluded.isEmpty {
-                    if let hit = scanBest(
-                        in: primaryPool,
-                        consumed: primaryConsumed,
-                        startIndex: primaryStartIndex,
-                        remainingTotal: primaryRemainingTotal,
-                        remainingByChannel: primaryRemainingByChannel,
-                        isSub: primaryIsSub,
-                        excludedUniqueChannels: tier1Excluded,
-                        avoidSameStory: shouldCheckStories
-                    ) {
-                        return hit
-                    }
-                    if let hit = scanBest(
-                        in: fallbackPool,
-                        consumed: fallbackConsumed,
-                        startIndex: fallbackStartIndex,
-                        remainingTotal: fallbackRemainingTotal,
-                        remainingByChannel: fallbackRemainingByChannel,
-                        isSub: !primaryIsSub,
-                        excludedUniqueChannels: tier1Excluded,
-                        avoidSameStory: shouldCheckStories
-                    ) {
-                        return hit
-                    }
+            if !tier1Excluded.isEmpty {
+                if let hit = scanBest(
+                    in: primaryPool,
+                    consumed: primaryConsumed,
+                    startIndex: primaryStartIndex,
+                    remainingTotal: primaryRemainingTotal,
+                    remainingByChannel: primaryRemainingByChannel,
+                    isSub: primaryIsSub,
+                    excludedUniqueChannels: tier1Excluded,
+                    avoidSameStory: shouldCheckStories
+                ) {
+                    return hit
                 }
+                if let hit = scanBest(
+                    in: fallbackPool,
+                    consumed: fallbackConsumed,
+                    startIndex: fallbackStartIndex,
+                    remainingTotal: fallbackRemainingTotal,
+                    remainingByChannel: fallbackRemainingByChannel,
+                    isSub: !primaryIsSub,
+                    excludedUniqueChannels: tier1Excluded,
+                    avoidSameStory: shouldCheckStories
+                ) {
+                    return hit
+                }
+            }
 
-                // Tier 2: Strict 1-slot non-adjacency guard — exclude immediately preceding channel
-                // `recentChannelIds.last` (primaryPool, then fallbackPool) while avoiding duplicate stories.
-                if tier1Excluded.count > 1, let lastChannel = recentChannelIds.last {
-                    let tier2Excluded = [lastChannel]
-                    if let hit = scanBest(
-                        in: primaryPool,
-                        consumed: primaryConsumed,
-                        startIndex: primaryStartIndex,
-                        remainingTotal: primaryRemainingTotal,
-                        remainingByChannel: primaryRemainingByChannel,
-                        isSub: primaryIsSub,
-                        excludedUniqueChannels: tier2Excluded,
-                        avoidSameStory: shouldCheckStories
-                    ) {
-                        return hit
-                    }
-                    if let hit = scanBest(
-                        in: fallbackPool,
-                        consumed: fallbackConsumed,
-                        startIndex: fallbackStartIndex,
-                        remainingTotal: fallbackRemainingTotal,
-                        remainingByChannel: fallbackRemainingByChannel,
-                        isSub: !primaryIsSub,
-                        excludedUniqueChannels: tier2Excluded,
-                        avoidSameStory: shouldCheckStories
-                    ) {
-                        return hit
-                    }
+            // Tier 2: Strict 1-slot non-adjacency guard — exclude immediately preceding channel
+            // `recentChannelIds.last` (primaryPool, then fallbackPool) while avoiding duplicate stories.
+            if dynamicCreatorVariety, tier1Excluded.count > 1, let lastChannel = recentChannelIds.last {
+                let tier2Excluded = [lastChannel]
+                if let hit = scanBest(
+                    in: primaryPool,
+                    consumed: primaryConsumed,
+                    startIndex: primaryStartIndex,
+                    remainingTotal: primaryRemainingTotal,
+                    remainingByChannel: primaryRemainingByChannel,
+                    isSub: primaryIsSub,
+                    excludedUniqueChannels: tier2Excluded,
+                    avoidSameStory: shouldCheckStories
+                ) {
+                    return hit
                 }
-            } else if let lastChannel = recentChannelIds.last {
+                if let hit = scanBest(
+                    in: fallbackPool,
+                    consumed: fallbackConsumed,
+                    startIndex: fallbackStartIndex,
+                    remainingTotal: fallbackRemainingTotal,
+                    remainingByChannel: fallbackRemainingByChannel,
+                    isSub: !primaryIsSub,
+                    excludedUniqueChannels: tier2Excluded,
+                    avoidSameStory: shouldCheckStories
+                ) {
+                    return hit
+                }
+            } else if dynamicCreatorVariety, tier1Excluded.isEmpty, let lastChannel = recentChannelIds.last {
                 let tier2Excluded = [lastChannel]
                 if let hit = scanBest(
                     in: primaryPool,

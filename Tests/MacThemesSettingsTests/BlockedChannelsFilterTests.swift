@@ -105,4 +105,37 @@ struct BlockedChannelsFilterTests {
         #expect(empty.isEmpty == true)
         #expect(empty.totalCount == 0)
     }
+
+    @Test("filters Show Less reduced-frequency channels by title, handle, and channelId")
+    func filtersShowLessChannels() {
+        let showLess: [(channelId: String, channelTitle: String, handle: String?, level: Int)] = [
+            (channelId: "UC_CHATTER", channelTitle: "Chatterbox Podcast", handle: "@chatterpod", level: 2),
+            (channelId: "UC_DAILY", channelTitle: "Daily Tech Clips", handle: "@dailyclips", level: 1)
+        ]
+
+        let all = BlockedChannelsFilter.filter(
+            blockedChannels: [],
+            themeExclusions: [],
+            showLessChannels: showLess,
+            query: ""
+        )
+        #expect(all.showLessChannels.count == 2)
+        #expect(all.totalCount == 2)
+
+        let byHandle = BlockedChannelsFilter.filter(
+            blockedChannels: [],
+            themeExclusions: [],
+            showLessChannels: showLess,
+            query: "@chatterpod"
+        )
+        #expect(byHandle.showLessChannels.map(\.channelId) == ["UC_CHATTER"])
+
+        let byId = BlockedChannelsFilter.filter(
+            blockedChannels: [],
+            themeExclusions: [],
+            showLessChannels: showLess,
+            query: "UC_DAILY"
+        )
+        #expect(byId.showLessChannels.map(\.channelId) == ["UC_DAILY"])
+    }
 }

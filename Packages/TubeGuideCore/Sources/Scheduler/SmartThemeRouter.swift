@@ -17,6 +17,7 @@ public struct SmartThemeRoutingContext: Sendable {
     public var watchHistoryByVideoId: [String: WatchHistoryEntry]
     public var preferredVideoLanguage: VideoLanguagePreference
     public var filterSyntheticAndFakeStories: Bool
+    public var avoidLivestreamsAndReplays: Bool
     public var now: Int
 
     public init(
@@ -30,6 +31,7 @@ public struct SmartThemeRoutingContext: Sendable {
         watchHistoryByVideoId: [String: WatchHistoryEntry] = [:],
         preferredVideoLanguage: VideoLanguagePreference = .any,
         filterSyntheticAndFakeStories: Bool = true,
+        avoidLivestreamsAndReplays: Bool = true,
         now: Int
     ) {
         self.themes = themes
@@ -42,6 +44,7 @@ public struct SmartThemeRoutingContext: Sendable {
         self.watchHistoryByVideoId = watchHistoryByVideoId
         self.preferredVideoLanguage = preferredVideoLanguage
         self.filterSyntheticAndFakeStories = filterSyntheticAndFakeStories
+        self.avoidLivestreamsAndReplays = avoidLivestreamsAndReplays
         self.now = now
     }
 }
@@ -369,6 +372,10 @@ public struct SmartThemeRouter: Sendable {
             guard !video.isUnavailable, !video.isLiveOrUpcoming, !video.isDismissed else {
                 continue
             }
+            if context.avoidLivestreamsAndReplays,
+               LivestreamFilter.isLivestreamOrReplay(video: video) {
+                continue
+            }
             guard video.rawDurationSec > 0 else { continue }
             guard let channel = context.channelsById[video.channelId], !channel.isBlocked else {
                 continue
@@ -675,6 +682,11 @@ public struct SmartThemeRouter: Sendable {
                 }
             }
 
+            if settings.avoidLivestreamsAndReplays,
+               LivestreamFilter.isLivestreamOrReplay(video: video) {
+                continue
+            }
+
             if settings.preferredVideoLanguage != .any,
                !VideoLanguageFilter.matches(video: video, preferredLanguage: settings.preferredVideoLanguage) {
                 continue
@@ -744,6 +756,7 @@ public struct SmartThemeRouter: Sendable {
             watchHistoryByVideoId: watchByVideo,
             preferredVideoLanguage: settings.preferredVideoLanguage,
             filterSyntheticAndFakeStories: settings.filterSyntheticAndFakeStories,
+            avoidLivestreamsAndReplays: settings.avoidLivestreamsAndReplays,
             now: now
         )
 

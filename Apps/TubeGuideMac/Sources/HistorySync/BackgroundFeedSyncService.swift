@@ -597,6 +597,19 @@ public actor BackgroundFeedSyncService {
                 : ((try? await store.fetchVideos(ids: enrichOrderIds)) ?? [])
             var persistedVideoIds = Set(existingVideos.map(\.videoId))
 
+            // Upgrade pre-existing cached videos if YouTube web feed explicitly labels them "Streamed X ago".
+            var livestreamFlagUpgrades: [Video] = []
+            for existing in existingVideos where !existing.isRecordedLivestream {
+                if let parsed = allParsedByVideoId[existing.videoId], parsed.isRecordedLivestream {
+                    var upgraded = existing
+                    upgraded.isRecordedLivestream = true
+                    livestreamFlagUpgrades.append(upgraded)
+                }
+            }
+            if !livestreamFlagUpgrades.isEmpty {
+                try? await store.upsertVideos(livestreamFlagUpgrades)
+            }
+
             var fallbackChannels: [Channel] = []
             var queuedChannelIds: Set<String> = []
             var fallbackVideos: [Video] = []
@@ -652,6 +665,7 @@ public actor BackgroundFeedSyncService {
                         thumbnailURL: parsed.thumbnailURL,
                         isShort: parsed.isShort,
                         isLiveOrUpcoming: parsed.isLiveOrUpcoming,
+                        isRecordedLivestream: parsed.isRecordedLivestream,
                         fetchedAt: now
                     )
                 )

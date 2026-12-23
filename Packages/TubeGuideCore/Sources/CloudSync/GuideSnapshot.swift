@@ -610,6 +610,7 @@ public actor GuideSnapshotCoordinator {
             categoryId: (existing.categoryId?.isEmpty == false) ? existing.categoryId : remote.categoryId,
             isShort: existing.isShort || remote.isShort,
             isLiveOrUpcoming: existingHasRich ? existing.isLiveOrUpcoming : remote.isLiveOrUpcoming,
+            isRecordedLivestream: existing.isRecordedLivestream || remote.isRecordedLivestream,
             isUnavailable: existing.isUnavailable || remote.isUnavailable,
             isDismissed: existing.isDismissed || remote.isDismissed,
             discoveryThemeId: existingDiscovery ?? remoteDiscovery,
@@ -846,6 +847,7 @@ public actor GuideSnapshotCoordinator {
             let categoryId: String?
             let isShort: Bool
             let isLiveOrUpcoming: Bool
+            let isRecordedLivestream: Bool
             let isUnavailable: Bool
             let isDismissed: Bool
             let discoveryThemeId: String?
@@ -909,6 +911,7 @@ public actor GuideSnapshotCoordinator {
                     categoryId: $0.categoryId,
                     isShort: $0.isShort,
                     isLiveOrUpcoming: $0.isLiveOrUpcoming,
+                    isRecordedLivestream: $0.isRecordedLivestream,
                     isUnavailable: $0.isUnavailable,
                     isDismissed: $0.isDismissed,
                     discoveryThemeId: $0.discoveryThemeId,
@@ -1206,6 +1209,11 @@ public actor GuideSnapshotCoordinator {
                 continue
             }
             if slot.themeId != SpecialThemeIDs.watchLater {
+                if settings.avoidLivestreamsAndReplays,
+                   LivestreamFilter.isLivestreamOrReplay(video: video)
+                {
+                    continue
+                }
                 if settings.preferredVideoLanguage != .any,
                    !VideoLanguageFilter.matches(video: video, preferredLanguage: settings.preferredVideoLanguage)
                 {

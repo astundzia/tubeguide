@@ -202,6 +202,7 @@ public enum VideoInteractionKind: String, Sendable, Codable, CaseIterable, Hasha
     case snooze
     case dismiss
     case finish
+    case showLess = "show_less"
 }
 
 public struct VideoInteractionSignal: Sendable, Codable, Equatable, Hashable, Identifiable {

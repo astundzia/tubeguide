@@ -36,6 +36,7 @@ public struct FullScreenPlayerView<PlayerSurface: View>: View {
     public let onToggleFullScreen: (() -> Void)?
     public let onConfirmSponsorSkip: ((SponsorSegment) -> Void)?
     public let onSelectTheme: ((Theme) -> Void)?
+    public let onUndoCurationAction: (() -> Void)?
 
     private let playerSurface: () -> PlayerSurface
 
@@ -66,6 +67,7 @@ public struct FullScreenPlayerView<PlayerSurface: View>: View {
         onToggleFullScreen: (() -> Void)? = nil,
         onConfirmSponsorSkip: ((SponsorSegment) -> Void)? = nil,
         onSelectTheme: ((Theme) -> Void)? = nil,
+        onUndoCurationAction: (() -> Void)? = nil,
         @ViewBuilder playerSurface: @escaping () -> PlayerSurface
     ) {
         self.guideViewModel = guideViewModel
@@ -94,6 +96,7 @@ public struct FullScreenPlayerView<PlayerSurface: View>: View {
         self.onToggleFullScreen = onToggleFullScreen
         self.onConfirmSponsorSkip = onConfirmSponsorSkip
         self.onSelectTheme = onSelectTheme
+        self.onUndoCurationAction = onUndoCurationAction
         self.playerSurface = playerSurface
     }
 
@@ -290,7 +293,11 @@ public struct FullScreenPlayerView<PlayerSurface: View>: View {
                 UndoToastBanner(
                     action: undoAction,
                     onUndo: {
-                        Task { await guideViewModel.undoLastCurationAction() }
+                        if let onUndoCurationAction {
+                            onUndoCurationAction()
+                        } else {
+                            Task { await guideViewModel.undoLastCurationAction() }
+                        }
                     },
                     onDismiss: {
                         guideViewModel.activeUndoAction = nil

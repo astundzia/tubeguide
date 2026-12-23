@@ -1961,4 +1961,201 @@ struct EPGSchedulerTests {
         #expect(Set(t1After.map(\.videoId)).intersection(Set(t1Before.map(\.videoId))).isEmpty)
         #expect(t2After.map(\.videoId) == t2Before.map(\.videoId))
     }
+
+    @Test("skipCurrentVideo(.showLessFromChannel) snoozes video, steps channelShowLessLevels 1->2->3, dampens score & cooldown, and Undo restores exact state")
+    func showLessFromChannelSkipProgressionCooldownAndUndo() async throws {
+        let store = try SQLiteDatabaseStore(inMemory: true)
+        let theme = TestFixtures.theme(id: "t_show_less", channelNumber: 4, name: "Tech", maxDurationSec: 7200)
+        try await store.upsertTheme(theme)
+
+        let creators = ["UC_NOISY", "UC_GOOD_A", "UC_GOOD_B", "UC_GOOD_C", "UC_GOOD_D"]
+        for chId in creators {
+            try await store.upsertChannel(TestFixtures.channel(id: chId, title: "Creator \(chId)", isSubscribed: true))
+            try await store.assignChannel(chId, toTheme: theme.themeId)
+        }
+
+        // Give UC_NOISY slightly higher views so it naturally dominates before "Show Less",
+        // and give 4 other creators plenty of videos (60 × 30m = 30h > 24h) so extended cooldown
+        // never has to fall back to UC_NOISY due to exhausting other creators.
+        var allVideos: [Video] = []
+        for i in 0..<12 {
+            allVideos.append(TestFixtures.video(
+                id: "noisy_\(i)",
+                channelId: "UC_NOISY",
+                title: "Noisy Upload \(i)",
+                publishedAt: now - (i + 1) * 1800,
+                rawDurationSec: 1800,
+                viewCount: 600_000,
+                likeCount: 30_000
+            ))
+        }
+        for creator in ["UC_GOOD_A", "UC_GOOD_B", "UC_GOOD_C", "UC_GOOD_D"] {
+            for i in 0..<15 {
+                allVideos.append(TestFixtures.video(
+                    id: "\(creator)_\(i)",
+                    channelId: creator,
+                    title: "Good Upload \(creator) \(i)",
+                    publishedAt: now - (i + 2) * 3600,
+                    rawDurationSec: 1800,
+                    viewCount: 250_000,
+                    likeCount: 15_000
+                ))
+            }
+        }
+        try await store.upsertVideos(allVideos)
+
+        // Even with personalizationStrength == 0, direct Show Less score damping + cooldown must work!
+        let baseSettings = CurationSettings(
+            preferSubscribedRatio: 1.0,
+            dynamicCreatorVariety: true,
+            personalizationStrength: 0.0
+        )
+        try await store.saveCurationSettings(baseSettings, updatedAt: now)
+
+        let scheduler = EPGScheduler(store: store, segmentProvider: MockSegmentProvider(), prefetchSponsorBlockOnSchedule: false)
+        try await scheduler.rebuildSchedule(now: now)
+        let beforeSlots = try await store.fetchSlots(forTheme: theme.themeId, from: now, to: now + 86_400)
+        let firstNoisySlot = try #require(beforeSlots.first { $0.videoId.hasPrefix("noisy_") })
+        let noisyCountBefore = beforeSlots.filter { $0.videoId.hasPrefix("noisy_") }.count
+        #expect(noisyCountBefore > 0)
+
+        // 1. Trigger Show Less from This Channel on UC_NOISY
+        let undo1 = try await scheduler.skipCurrentVideo(
+            themeId: theme.themeId,
+            videoId: firstNoisySlot.videoId,
+            scope: .showLessFromChannel,
+            now: now
+        )
+        #expect(undo1.message.contains("showing less from Creator UC_NOISY"))
+
+        let settingsAfter1 = try await store.fetchCurationSettings()
+        #expect(settingsAfter1.showLessLevel(for: "UC_NOISY") == 1)
+
+        let interactionsAfter1 = try await store.fetchVideoInteractions(since: nil)
+        #expect(interactionsAfter1.contains { $0.videoId == firstNoisySlot.videoId && $0.kind == .showLess })
+
+        let slotsAfter1 = try await store.fetchSlots(forTheme: theme.themeId, from: now, to: now + 86_400)
+        #expect(!slotsAfter1.contains { $0.videoId == firstNoisySlot.videoId })
+
+        // Verify direct score damping at level 1 even with 0% personalization
+        let scorer = CompositeScorer()
+        let sampleVideo = try #require(allVideos.first { $0.videoId == "noisy_1" })
+        let chMap = Dictionary(uniqueKeysWithValues: creators.map { ($0, TestFixtures.channel(id: $0)) })
+        let normalMap = scorer.computeBaseComponents(
+            for: [sampleVideo],
+            channelsById: chMap,
+            viewPriority: .medium,
+            activeRecencyWindow: .pastMonth,
+            now: now
+        )
+        let dampedMap = scorer.computeBaseComponents(
+            for: [sampleVideo],
+            channelsById: chMap,
+            viewPriority: .medium,
+            activeRecencyWindow: .pastMonth,
+            now: now,
+            channelShowLessLevels: ["UC_NOISY": 1]
+        )
+        let normalComp = try #require(normalMap[sampleVideo.videoId])
+        let dampedComp = try #require(dampedMap[sampleVideo.videoId])
+        #expect(dampedComp.baseScore < normalComp.baseScore - 0.20)
+
+        // 2. Undo restores exact previous state (level removed, interaction removed, slot restored)
+        try await scheduler.undoCurationAction(undo1, now: now + 2)
+        let settingsAfterUndo = try await store.fetchCurationSettings()
+        #expect(settingsAfterUndo.showLessLevel(for: "UC_NOISY") == 0)
+        #expect(settingsAfterUndo.channelShowLessLevels["UC_NOISY"] == nil)
+        let interactionsAfterUndo = try await store.fetchVideoInteractions(since: nil)
+        #expect(!interactionsAfterUndo.contains { $0.videoId == firstNoisySlot.videoId && $0.kind == .showLess })
+        let slotsAfterUndo = try await store.fetchSlots(forTheme: theme.themeId, from: now, to: now + 86_400)
+        #expect(slotsAfterUndo.map(\.videoId) == beforeSlots.map(\.videoId))
+
+        // 3. Repeated Show Less escalates level 1 -> 2 -> 3 and caps at 3, dramatically thinning UC_NOISY
+        _ = try await scheduler.skipCurrentVideo(themeId: theme.themeId, videoId: "noisy_0", scope: .showLessFromChannel, now: now + 10)
+        #expect((try await store.fetchCurationSettings()).showLessLevel(for: "UC_NOISY") == 1)
+
+        _ = try await scheduler.skipCurrentVideo(themeId: theme.themeId, videoId: "noisy_1", scope: .showLessFromChannel, now: now + 20)
+        #expect((try await store.fetchCurationSettings()).showLessLevel(for: "UC_NOISY") == 2)
+
+        _ = try await scheduler.skipCurrentVideo(themeId: theme.themeId, videoId: "noisy_2", scope: .showLessFromChannel, now: now + 30)
+        #expect((try await store.fetchCurationSettings()).showLessLevel(for: "UC_NOISY") == 3)
+
+        let undo4 = try await scheduler.skipCurrentVideo(themeId: theme.themeId, videoId: "noisy_3", scope: .showLessFromChannel, now: now + 40)
+        #expect((try await store.fetchCurationSettings()).showLessLevel(for: "UC_NOISY") == 3)
+
+        try await scheduler.rebuildSchedule(now: now + 50)
+        let thinnedSlots = try await store.fetchSlots(forTheme: theme.themeId, from: now + 50, to: now + 50 + 86_400)
+        let noisyIndices = thinnedSlots.enumerated().compactMap { $0.element.videoId.hasPrefix("noisy_") ? $0.offset : nil }
+        #expect(noisyIndices.count < noisyCountBefore)
+        // If UC_NOISY appears multiple times, consecutive appearances must respect the level-3 14-slot gap when pool allows.
+        if noisyIndices.count >= 2 {
+            for idx in 1..<noisyIndices.count {
+                #expect(noisyIndices[idx] - noisyIndices[idx - 1] >= ConfigConstants.showLessCooldownSlots(forLevel: 3))
+            }
+        }
+
+        // Undo at cap keeps level at 3 (since previous level was 3)
+        try await scheduler.undoCurationAction(undo4, now: now + 52)
+        #expect((try await store.fetchCurationSettings()).showLessLevel(for: "UC_NOISY") == 3)
+
+        // 4. Verify extended cooldown specifically on a high-view reduced creator (still appears, spaced >= 14 slots apart)
+        // and graceful fallback on a single-creator channel (never empties the channel).
+        let soloTheme = TestFixtures.theme(id: "t_solo_show_less", channelNumber: 8, name: "Solo", maxDurationSec: 7200)
+        try await store.upsertTheme(soloTheme)
+        try await store.assignChannel("UC_NOISY", toTheme: soloTheme.themeId)
+        try await scheduler.rebuildSchedule(now: now + 60)
+        let soloSlots = try await store.fetchSlots(forTheme: soloTheme.themeId, from: now + 60, to: now + 60 + 86_400)
+        #expect(!soloSlots.isEmpty)
+    }
+
+    @Test("EPGScheduler excludes recorded livestreams by default and schedules them when avoidLivestreamsAndReplays is disabled")
+    func schedulerHonorsAvoidLivestreamsAndReplaysSetting() async throws {
+        let store = try SQLiteDatabaseStore(inMemory: true)
+        let theme = TestFixtures.theme(id: "t_streams", channelNumber: 6, name: "Streams Test", maxDurationSec: 14_400)
+        try await store.upsertTheme(theme)
+        let ch = TestFixtures.channel(id: "UC_STREAMER", title: "Dev Streamer", isSubscribed: true)
+        try await store.upsertChannel(ch)
+        try await store.assignChannel(ch.channelId, toTheme: theme.themeId)
+
+        try await store.upsertVideos([
+            TestFixtures.video(
+                id: "v_edited_1",
+                channelId: ch.channelId,
+                title: "Clean Edited Architecture Talk",
+                publishedAt: now - 3600,
+                rawDurationSec: 1800
+            ),
+            TestFixtures.video(
+                id: "v_recorded_stream",
+                channelId: ch.channelId,
+                title: "Friday Coding Session",
+                publishedAt: now - 1800,
+                rawDurationSec: 7200,
+                isRecordedLivestream: true
+            ),
+            TestFixtures.video(
+                id: "v_replay_title",
+                channelId: ch.channelId,
+                title: "Full Livestream Replay #12",
+                publishedAt: now - 2400,
+                rawDurationSec: 5400
+            )
+        ])
+
+        let scheduler = EPGScheduler(store: store, segmentProvider: MockSegmentProvider(), prefetchSponsorBlockOnSchedule: false)
+
+        // Default ON -> only edited video scheduled
+        try await store.saveCurationSettings(CurationSettings(preferSubscribedRatio: 1.0), updatedAt: now)
+        try await scheduler.rebuildSchedule(now: now)
+        let filteredSlots = try await store.fetchSlots(forTheme: theme.themeId, from: now, to: now + 86_400)
+        #expect(Set(filteredSlots.map(\.videoId)) == ["v_edited_1"])
+
+        // Toggle OFF -> recorded streams & replays are admitted
+        var allowSettings = CurationSettings(preferSubscribedRatio: 1.0)
+        allowSettings.avoidLivestreamsAndReplays = false
+        try await store.saveCurationSettings(allowSettings, updatedAt: now + 10)
+        try await scheduler.rebuildSchedule(now: now + 10)
+        let unfilteredSlots = try await store.fetchSlots(forTheme: theme.themeId, from: now + 10, to: now + 10 + 86_400)
+        #expect(Set(unfilteredSlots.map(\.videoId)) == ["v_edited_1", "v_recorded_stream", "v_replay_title"])
+    }
 }

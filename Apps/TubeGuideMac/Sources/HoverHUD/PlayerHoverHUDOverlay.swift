@@ -647,7 +647,7 @@ public struct PlayerHoverHUDOverlay: View {
         .buttonStyle(.plain)
         .disabled(guideViewModel.activeSlot == nil)
         .opacity(guideViewModel.activeSlot == nil ? 0.45 : 1.0)
-        .help("Skip video in TubeGuide (Now, 30 Days, or Forever)")
+        .help("Skip video in TubeGuide (Now, 30 Days, Forever, or Show Less from Channel)")
         .popover(isPresented: skipMenuBinding, arrowEdge: .bottom) {
             skipOptionsPopoverContent
         }
@@ -686,6 +686,12 @@ public struct PlayerHoverHUDOverlay: View {
                 scope: .forever,
                 icon: "eye.slash.fill",
                 tint: BroadcastTheme.liveRed
+            )
+
+            skipScopeRow(
+                scope: .showLessFromChannel,
+                icon: "arrow.down.circle.fill",
+                tint: Color(hex: "#F97316")
             )
 
             Divider()
@@ -762,8 +768,16 @@ public struct PlayerHoverHUDOverlay: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(scope.displayName)
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(scope == .forever ? BroadcastTheme.liveRed : BroadcastTheme.textPrimary)
-                    Text(scope.subtitle)
+                        .foregroundStyle(
+                            scope == .forever
+                                ? BroadcastTheme.liveRed
+                                : (scope == .showLessFromChannel ? Color(hex: "#F97316") : BroadcastTheme.textPrimary)
+                        )
+                    Text(
+                        scope == .showLessFromChannel
+                            ? "Skip this video and schedule \(activeCreatorName) much less often."
+                            : scope.subtitle
+                    )
                         .font(.system(size: 11))
                         .foregroundStyle(BroadcastTheme.textSecondary)
                         .multilineTextAlignment(.leading)
@@ -774,7 +788,11 @@ public struct PlayerHoverHUDOverlay: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(scope == .forever ? BroadcastTheme.liveRed.opacity(0.10) : BroadcastTheme.elevatedPanel.opacity(0.75))
+                    .fill(
+                        scope == .forever
+                            ? BroadcastTheme.liveRed.opacity(0.10)
+                            : (scope == .showLessFromChannel ? Color(hex: "#F97316").opacity(0.10) : BroadcastTheme.elevatedPanel.opacity(0.75))
+                    )
             )
             .contentShape(Rectangle())
         }

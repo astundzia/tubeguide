@@ -314,7 +314,14 @@ public protocol FeedSignalRepository: Sendable {
 
     func recordVideoInteraction(_ interaction: VideoInteractionSignal) async throws
     func recordVideoInteractions(_ interactions: [VideoInteractionSignal]) async throws
+    func deleteVideoInteraction(videoId: String, kind: VideoInteractionKind) async throws
     func fetchVideoInteractions(since cutoffUnix: Int?) async throws -> [VideoInteractionSignal]
+}
+
+public extension FeedSignalRepository {
+    func deleteVideoInteraction(videoId: String, kind: VideoInteractionKind) async throws {
+        _ = (videoId, kind)
+    }
 }
 
 public protocol GeminiDecisionRepository: Sendable {
@@ -779,7 +786,7 @@ public extension EPGScheduling {
         switch scope {
         case .forever:
             return try await dismissVideo(themeId: themeId, videoId: videoId, now: now)
-        case .once, .thirtyDays:
+        case .once, .thirtyDays, .showLessFromChannel:
             return try await skipCurrentVideo(themeId: themeId, videoId: videoId, watchedSec: 0, now: now)
         }
     }

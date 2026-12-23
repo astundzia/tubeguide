@@ -621,6 +621,7 @@ struct YouTubeDataAPIClientTests {
         #expect(normal.effectiveDurationSec == 61)
         #expect(normal.isShort == false)
         #expect(normal.isLiveOrUpcoming == false)
+        #expect(normal.isRecordedLivestream == false)
         #expect(normal.thumbnailURL == "https://img/normal-default.jpg")
 
         let live = try #require(byId["vid_live"])
@@ -633,8 +634,99 @@ struct YouTubeDataAPIClientTests {
 
         let vod = try #require(byId["vid_vod"])
         #expect(vod.isLiveOrUpcoming == false)
+        #expect(vod.isRecordedLivestream == true)
         #expect(vod.isShort == false)
         #expect(vod.rawDurationSec == 7_500)
+    }
+
+    @Test("enrichVideos flags recorded livestream archives while preserving shorter edited YouTube Premieres")
+    func enrichVideosDistinguishesRecordedLivestreamsFromEditedPremieres() async throws {
+        let store = try SQLiteDatabaseStore(inMemory: true)
+        let clock = FixedClock(nowUnix: Self.fixedTimestamp)
+        let auth = StubAuthProvider()
+        try await store.upsertChannel(TestFixtures.channel(id: "UC_PREMIERE", title: "Creator"))
+
+        let (session, sessionId) = MockURLProtocol.makeSession { request in
+            let url = try #require(request.url)
+            let items: [[String: Any]] = [
+                // 1. Ad-hoc unscheduled livestream archive (no scheduledStartTime) -> recorded livestream even at 18 min
+                makeVideoItemJSON(
+                    id: "vid_adhoc_vod",
+                    channelId: "UC_PREMIERE",
+                    title: "Quick Breaking Update",
+                    duration: "PT18M",
+                    viewCount: "12000",
+                    liveBroadcastContent: "none",
+                    liveStreamingDetails: [
+                        "actualStartTime": "2025-12-10T18:00:00Z",
+                        "actualEndTime": "2025-12-10T18:18:00Z"
+                    ]
+                ),
+                // 2. Scheduled 16-minute edited YouTube Premiere -> NOT a recorded livestream
+                makeVideoItemJSON(
+                    id: "vid_short_premiere",
+                    channelId: "UC_PREMIERE",
+                    title: "How Rocket Turbopumps Work",
+                    duration: "PT16M",
+                    viewCount: "90000",
+                    liveBroadcastContent: "none",
+                    liveStreamingDetails: [
+                        "scheduledStartTime": "2025-12-10T17:00:00Z",
+                        "actualStartTime": "2025-12-10T17:00:00Z",
+                        "actualEndTime": "2025-12-10T17:16:00Z"
+                    ]
+                ),
+                // 3. Scheduled 90-minute livestream archive -> recorded livestream
+                makeVideoItemJSON(
+                    id: "vid_long_sched_vod",
+                    channelId: "UC_PREMIERE",
+                    title: "Friday Engineering Office Hours",
+                    duration: "PT1H30M",
+                    viewCount: "40000",
+                    liveBroadcastContent: "none",
+                    liveStreamingDetails: [
+                        "scheduledStartTime": "2025-12-10T19:00:00Z",
+                        "actualStartTime": "2025-12-10T19:01:00Z",
+                        "actualEndTime": "2025-12-10T20:31:00Z"
+                    ]
+                ),
+                // 4. Scheduled 20-minute broadcast explicitly titled Live Q&A -> recorded livestream
+                makeVideoItemJSON(
+                    id: "vid_short_live_qa",
+                    channelId: "UC_PREMIERE",
+                    title: "Subscriber Live Q&A",
+                    duration: "PT20M",
+                    viewCount: "15000",
+                    liveBroadcastContent: "none",
+                    liveStreamingDetails: [
+                        "scheduledStartTime": "2025-12-10T21:00:00Z",
+                        "actualStartTime": "2025-12-10T21:00:00Z",
+                        "actualEndTime": "2025-12-10T21:20:00Z"
+                    ]
+                )
+            ]
+            return try makeJSONResponse(url: url, jsonObject: ["items": items])
+        }
+        defer { MockURLProtocol.unregister(sessionId: sessionId) }
+
+        let client = YouTubeDataAPIClient(
+            auth: auth,
+            store: store,
+            session: session,
+            clock: clock,
+            baseURL: Self.testBaseURL
+        )
+        let videos = try await client.enrichVideos(videoIds: [
+            "vid_adhoc_vod",
+            "vid_short_premiere",
+            "vid_long_sched_vod",
+            "vid_short_live_qa"
+        ])
+        let byId = Dictionary(uniqueKeysWithValues: videos.map { ($0.videoId, $0) })
+        #expect(byId["vid_adhoc_vod"]?.isRecordedLivestream == true)
+        #expect(byId["vid_short_premiere"]?.isRecordedLivestream == false)
+        #expect(byId["vid_long_sched_vod"]?.isRecordedLivestream == true)
+        #expect(byId["vid_short_live_qa"]?.isRecordedLivestream == true)
     }
 
     @Test("enrichVideos with empty input performs zero network requests and uses zero quota")

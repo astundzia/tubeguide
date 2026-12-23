@@ -13,6 +13,7 @@ public enum EPGSlotContextAction: Sendable, Equatable, Hashable {
     case skipVideo
     case skipVideo30Days
     case skipVideoForever
+    case showLessFromChannel
     case markAsWatched
     case allowReplay
     case hideCreatorFromTheme
@@ -847,6 +848,12 @@ public struct LiveGuideSplitDeckView<PlayerSurface: View>: View {
                 Label("Skip Forever", systemImage: "eye.slash.fill")
             }
 
+            Button {
+                dispatchSlotAction(.showLessFromChannel, slot: enriched)
+            } label: {
+                Label("Show Less from This Channel", systemImage: "arrow.down.circle")
+            }
+
             Divider()
 
             Button {
@@ -1114,6 +1121,9 @@ public struct LiveGuideSplitDeckView<PlayerSurface: View>: View {
 
             case .skipVideoForever:
                 await guideViewModel.skipSlot(slot, scope: .forever)
+
+            case .showLessFromChannel:
+                await guideViewModel.skipSlot(slot, scope: .showLessFromChannel)
 
             case .markAsWatched:
                 await guideViewModel.markSlotAsWatched(slot)

@@ -19,7 +19,7 @@ A macOS app that turns your YouTube subscriptions into an old-school cable TV gu
 - **Quick curation from the player or timeline:**
   - Click any video in the grid to swap it into the player right away.
   - Hover a video in the timeline to get a quick title/description preview right next to it.
-  - Right-click a slot (or press `N` / click **Skip Video**) to skip it once, hide it for 30 days, skip it forever, or **Mark as Watched (100%)** inside TubeGuide (it never touches your YouTube history or likes).
+  - Right-click a slot (or press `N` / click **Skip Video**) to skip it once, hide it for 30 days, skip it forever, choose **Show Less from This Channel** (progressively dials back a creator's frequency across your guide without fully blocking them, with 6-second Undo and reset controls in **Settings → Curation**), or **Mark as Watched (100%)** inside TubeGuide (it never touches your YouTube history or likes).
   - Mark a video as **Watched (100%)** right from the **Now Airing** panel, the **Skip Video** popup, the player's `•••` menu, timeline right-click, or the **Watch History** tab.
   - Hide a creator from a single theme or block a channel globally (with a confirmation dialog and a 6-second Undo banner). Blocking a channel immediately clears every upcoming video from that channel off your timelines.
 
@@ -37,7 +37,7 @@ A macOS app that turns your YouTube subscriptions into an old-school cable TV gu
 - Tracks what you finish locally, pulls your recent YouTube watch history in the background from `/feed/history` so videos you already watched on your phone don't show up again, and supports one-time Google Takeout `watch-history.json` imports.
 - **Record Watch History / Don't Record Watch History toggle:** Click **Record History** in the top bar (or in the player `•••` menu, Watch History tab, Settings, or REST API) to switch to **History Paused** whenever you leave TubeGuide running in the background and walk away. Videos played while paused won't get marked watched locally and won't be pulled back in as watched by YouTube's `/feed/history` sync later.
 - **Intelligent YouTube multi-feed & per-channel topic tag feeds (0 API quota):** Uses your signed-in YouTube web session in the background (with zero YouTube Data API v3 quota cost) to sync your personalized **Home feed** (plus up to 6 matched topic chips), **Subscriptions feed**, **Watch Later (`WL`)**, **Liked videos (`LL`)**, anonymous per-channel **Topic Tag** searches (never polluting your YouTube search history), and passively harvests YouTube's **"Up Next" related sidebar** while you watch. Guide slots show subtle provenance badges (`Home Feed`, `Watch Later`, `Up Next`, `Sub Feed`, `Topic`, `Tag Feed`, or cyan `Gemini • XX%`) so you can see why each video was picked.
-- **Smart theme routing, AI-story/fake-crime filtering, optional Google Gemini Decisions AI & on-device personalization:** Routes relevant videos from your YouTube Home, Topic Chip, Tag, and Up Next feeds into matching themed channels using a fast off-main-thread on-device semantic matcher, automatically polls zero-quota RSS feeds for all theme-assigned creators (including unsubscribed creators) and implicit favorites, filters channel lineups by **Preferred Video Language** (YouTube language metadata + on-device detection), prevents different creators from repeating the **same story or crime case on the same day** (via on-device entity matching + optional Gemini Decisions pairwise verification), and filters **AI-generated "real" stories, fake/simulated crime & bodycam videos, and hypothetical crime scenarios** (without blocking legitimate tech/AI explainers or creative storytelling). Optionally opt into the **Google Gemini Decisions API** (`gemini-decision-2` / `gemini-decision-1`, **off by default**, strictly local API key never synced to iCloud) in **Settings → Smart Feeds & Personalization** with live daily USD spend tracking, a configurable Daily Spend Cap, 30-day spend totals, clickbait & synthetic-story authenticity filtering, and per-channel AI routing instructions.
+- **Smart theme routing, livestream filtering, AI-story/fake-crime filtering, optional Google Gemini Decisions AI & on-device personalization:** Routes relevant videos from your YouTube Home, Topic Chip, Tag, and Up Next feeds into matching themed channels using a fast off-main-thread on-device semantic matcher, automatically polls zero-quota RSS feeds for all theme-assigned creators (including unsubscribed creators) and implicit favorites, filters out **live streams and recorded livestream replays** by default (while preserving normal edited YouTube Premieres, music concerts, and `Watch Later`, toggleable in **Settings → Curation**), filters channel lineups by **Preferred Video Language** (YouTube language metadata + on-device detection), prevents different creators from repeating the **same story or crime case on the same day** (via on-device entity matching + optional Gemini Decisions pairwise verification), and filters **AI-generated "real" stories, fake/simulated crime & bodycam videos, and hypothetical crime scenarios** (without blocking legitimate tech/AI explainers or creative storytelling). Optionally opt into the **Google Gemini Decisions API** (`gemini-decision-2` / `gemini-decision-1`, **off by default**, strictly local API key never synced to iCloud) in **Settings → Smart Feeds & Personalization** with live daily USD spend tracking, a configurable Daily Spend Cap, 30-day spend totals, clickbait & synthetic-story authenticity filtering, and per-channel AI routing instructions.
 - Can scan your watch history to suggest starter themes and channel groupings automatically, and schedules channels so the same YouTube creator never plays two videos back-to-back.
 - Local SQLite cache + zero-quota Atom RSS polling keep YouTube API usage very low (more detail below).
 
@@ -130,6 +130,7 @@ Every request must include `Authorization: Bearer <token>`. Missing or wrong tok
 | `POST` | `/api/v1/player/skip` (or `/skip/once`) | Skip current video once |
 | `POST` | `/api/v1/player/skip/30d` | Hide current video for 30 days in TubeGuide |
 | `POST` | `/api/v1/player/skip/forever` | Never show current video again in TubeGuide |
+| `POST` | `/api/v1/player/skip/show-less` | Hide current video for 30 days and show less from this channel |
 | `POST` | `/api/v1/player/mark-watched` | Mark current video as 100% watched and advance to next |
 | `POST` | `/api/v1/player/record-history` | Toggle Record Watch History / History Paused |
 | `POST` | `/api/v1/player/record-history/on` | Resume recording watch history |
@@ -152,7 +153,7 @@ Every request must include `Authorization: Bearer <token>`. Missing or wrong tok
 | --- | --- | --- | --- |
 | `GET` | `/api/v1/status` | (none) | Playback state, mute, volume, captions, `recordWatchHistory`, audio norm, voice AI, active channel, Now Airing, Next Up |
 | `GET` | `/api/v1/channels` | (none) | List active themed channels and what's currently airing on each |
-| `POST` | `/api/v1/player/skip` | `{"scope": "once" \| "thirtyDays" \| "forever"}` (optional `themeId`, `videoId`) | Skip current video or a specific timeline slot inside TubeGuide |
+| `POST` | `/api/v1/player/skip` | `{"scope": "once" \| "thirtyDays" \| "forever" \| "showLess"}` (optional `themeId`, `videoId`) | Skip current video or a specific timeline slot inside TubeGuide |
 | `POST` | `/api/v1/player/block` | `{"scope": "theme" \| "global"}` (optional `channelId`, `themeId`) | Hide creator from current theme or block channel across all themes |
 | `POST` | `/api/v1/player/channel` | `{"channelNumber": 6}` or `{"themeId": "..."}` or `{"delta": 1}` or `{"untune": true}` | Tune by channel number/ID, surf up (`+1`) / down (`-1`), or untune |
 | `POST` | `/api/v1/player/mute` | `{"muted": true \| false}` | Explicitly set mute state |
@@ -219,7 +220,7 @@ Please read [`DISCLAIMER.md`](DISCLAIMER.md) before enabling iCloud auth sync or
 | `Mouse Wheel` | Volume Up / Down (Full Screen) |
 | `C` | Toggle Closed Captions |
 | `F` / `Double-Click Video` | Toggle native macOS Full Screen |
-| `N` / `W` | Open Skip menu (Once / 30 Days / Forever) |
+| `N` / `W` | Open Skip menu (Once / 30 Days / Forever / Show Less from This Channel) |
 | `S` | Confirm prompted SponsorBlock skip (or Undo last skip) |
 | `Shift+A` | Cycle Audio Normalization mode |
 | `Shift+V` | Cycle AI Voice Isolation / Dialogue Clarity mode |

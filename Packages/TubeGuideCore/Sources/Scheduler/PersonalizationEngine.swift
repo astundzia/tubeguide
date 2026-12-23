@@ -216,6 +216,8 @@ public struct PersonalizationEngine: Sendable {
                 weight = -0.6
             case .snooze:
                 weight = -0.4
+            case .showLess:
+                weight = -2.0
             }
 
             numeratorByChannel[interaction.channelId, default: 0] += weight * decay

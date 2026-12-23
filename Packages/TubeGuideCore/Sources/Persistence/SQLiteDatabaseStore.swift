@@ -1092,7 +1092,7 @@ extension SQLiteDatabaseStore {
     private static let videoSelectColumns = """
         video_id, channel_id, title, description, published_at, raw_duration_sec,
         effective_duration_sec, view_count, like_count, thumbnail_url, tags_json,
-        category_id, is_short, is_live_or_upcoming, is_unavailable, is_dismissed,
+        category_id, is_short, is_live_or_upcoming, is_recorded_livestream, is_unavailable, is_dismissed,
         discovery_theme_id, language_code, fetched_at
         """
 
@@ -1100,9 +1100,9 @@ extension SQLiteDatabaseStore {
         INSERT INTO videos (
             video_id, channel_id, title, description, published_at, raw_duration_sec,
             effective_duration_sec, view_count, like_count, thumbnail_url, tags_json,
-            category_id, is_short, is_live_or_upcoming, is_unavailable, is_dismissed,
+            category_id, is_short, is_live_or_upcoming, is_recorded_livestream, is_unavailable, is_dismissed,
             discovery_theme_id, language_code, fetched_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(video_id) DO UPDATE SET
             channel_id = excluded.channel_id,
             title = excluded.title,
@@ -1117,6 +1117,7 @@ extension SQLiteDatabaseStore {
             category_id = excluded.category_id,
             is_short = excluded.is_short,
             is_live_or_upcoming = excluded.is_live_or_upcoming,
+            is_recorded_livestream = MAX(videos.is_recorded_livestream, excluded.is_recorded_livestream),
             is_unavailable = excluded.is_unavailable,
             is_dismissed = excluded.is_dismissed,
             discovery_theme_id = excluded.discovery_theme_id,
@@ -1146,9 +1147,9 @@ extension SQLiteDatabaseStore {
         INSERT INTO videos (
             video_id, channel_id, title, description, published_at, raw_duration_sec,
             effective_duration_sec, view_count, like_count, thumbnail_url, tags_json,
-            category_id, is_short, is_live_or_upcoming, is_unavailable, is_dismissed,
+            category_id, is_short, is_live_or_upcoming, is_recorded_livestream, is_unavailable, is_dismissed,
             discovery_theme_id, language_code, fetched_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(video_id) DO NOTHING;
         """
 
@@ -1300,11 +1301,12 @@ extension SQLiteDatabaseStore {
         try stmt.bindText(video.categoryId, at: 12)
         try stmt.bindBool(video.isShort, at: 13)
         try stmt.bindBool(video.isLiveOrUpcoming, at: 14)
-        try stmt.bindBool(video.isUnavailable, at: 15)
-        try stmt.bindBool(video.isDismissed, at: 16)
-        try stmt.bindText(video.discoveryThemeId, at: 17)
-        try stmt.bindText(Video.normalizedLanguageCode(video.languageCode), at: 18)
-        try stmt.bindInt(video.fetchedAt, at: 19)
+        try stmt.bindBool(video.isRecordedLivestream, at: 15)
+        try stmt.bindBool(video.isUnavailable, at: 16)
+        try stmt.bindBool(video.isDismissed, at: 17)
+        try stmt.bindText(video.discoveryThemeId, at: 18)
+        try stmt.bindText(Video.normalizedLanguageCode(video.languageCode), at: 19)
+        try stmt.bindInt(video.fetchedAt, at: 20)
     }
 
     private func readVideo(from stmt: SQLiteStatement) throws -> Video {
@@ -1324,11 +1326,12 @@ extension SQLiteDatabaseStore {
             categoryId: stmt.columnOptionalString(11),
             isShort: stmt.columnBool(12),
             isLiveOrUpcoming: stmt.columnBool(13),
-            isUnavailable: stmt.columnBool(14),
-            isDismissed: stmt.columnBool(15),
-            discoveryThemeId: stmt.columnOptionalString(16),
-            languageCode: stmt.columnOptionalString(17),
-            fetchedAt: stmt.columnInt(18)
+            isRecordedLivestream: stmt.columnBool(14),
+            isUnavailable: stmt.columnBool(15),
+            isDismissed: stmt.columnBool(16),
+            discoveryThemeId: stmt.columnOptionalString(17),
+            languageCode: stmt.columnOptionalString(18),
+            fetchedAt: stmt.columnInt(19)
         )
     }
 }
@@ -2537,6 +2540,13 @@ extension SQLiteDatabaseStore {
                 try stmt.reset()
             }
         }
+    }
+
+    public func deleteVideoInteraction(videoId: String, kind: VideoInteractionKind) async throws {
+        let stmt = try connection.prepare("DELETE FROM video_interactions WHERE video_id = ? AND kind = ?;")
+        try stmt.bindText(videoId, at: 1)
+        try stmt.bindText(kind.rawValue, at: 2)
+        try stmt.stepDone()
     }
 
     public func fetchVideoInteractions(since cutoffUnix: Int?) async throws -> [VideoInteractionSignal] {

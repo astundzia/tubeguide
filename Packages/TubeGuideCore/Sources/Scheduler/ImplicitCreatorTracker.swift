@@ -76,6 +76,8 @@ public struct ImplicitCreatorTracker: Sendable {
                 )
             case .dislike, .dismiss:
                 negativeCountByChannel[interaction.channelId, default: 0] += 1
+            case .showLess:
+                negativeCountByChannel[interaction.channelId, default: 0] += 2
             case .quickSkip, .snooze:
                 break
             }

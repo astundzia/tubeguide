@@ -30,6 +30,30 @@ public enum ConfigConstants {
     public static let minCandidatePoolSize: Int = 15
     /// Minimum intervening slots before the same creator repeats.
     public static let creatorCooldownSlots: Int = 2
+    /// Maximum escalation level for per-channel "Show Less" frequency reduction (`1...3`).
+    public static let showLessMaxLevel: Int = 3
+    /// Maximum positional cooldown window retained during slot packing for reduced-frequency creators.
+    public static let showLessMaxCooldownSlots: Int = 14
+
+    /// Composite score penalty subtracted unconditionally for creators marked "Show Less" (`1...3`).
+    public static func showLessScorePenalty(forLevel level: Int) -> Double {
+        switch min(showLessMaxLevel, max(0, level)) {
+        case 1: return 0.22
+        case 2: return 0.38
+        case 3: return 0.52
+        default: return 0.0
+        }
+    }
+
+    /// Extended positional cooldown (intervening slots) before a "Show Less" creator can reappear.
+    public static func showLessCooldownSlots(forLevel level: Int) -> Int {
+        switch min(showLessMaxLevel, max(0, level)) {
+        case 1: return 6
+        case 2: return 10
+        case 3: return 14
+        default: return creatorCooldownSlots
+        }
+    }
     /// Hard daily ceiling on `search.list` discovery API units.
     public static let maxDailySearchQuotaUnits: Int = 3000
     /// Default personal Google Cloud YouTube Data API v3 daily quota budget.

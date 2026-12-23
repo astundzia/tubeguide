@@ -90,6 +90,7 @@ public struct HybridSmartThemeRouter: Sendable {
             watchHistoryByVideoId: watchByVideo,
             preferredVideoLanguage: settings.preferredVideoLanguage,
             filterSyntheticAndFakeStories: settings.filterSyntheticAndFakeStories,
+            avoidLivestreamsAndReplays: settings.avoidLivestreamsAndReplays,
             now: now
         )
 

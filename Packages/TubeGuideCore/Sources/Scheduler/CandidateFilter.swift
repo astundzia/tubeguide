@@ -89,8 +89,13 @@ public struct CandidateFilter: Sendable {
         var hardPassed: [Video] = []
 
         for video in context.videos {
-            // Rule 1: Availability & Dismissal
+            // Rule 1: Availability, Dismissal & Livestreams / Recorded Livestream Replays (Watch Later exempt from replay filter)
             guard !video.isUnavailable, !video.isLiveOrUpcoming, !video.isDismissed else {
+                continue
+            }
+            if context.settings.avoidLivestreamsAndReplays,
+               !isWatchLaterChannel,
+               LivestreamFilter.isLivestreamOrReplay(video: video) {
                 continue
             }
 

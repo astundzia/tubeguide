@@ -338,6 +338,13 @@ internal enum DatabaseMigrator {
                 "CREATE INDEX IF NOT EXISTS idx_smart_theme_assignments_assigned_at ON smart_theme_assignments(assigned_at);",
                 "CREATE INDEX IF NOT EXISTS idx_theme_channels_channel_id ON theme_channels(channel_id, theme_id);"
             ]
+        ),
+        DatabaseMigration(
+            version: 10,
+            name: "video_recorded_livestream_v10",
+            statements: [
+                "ALTER TABLE videos ADD COLUMN is_recorded_livestream INTEGER NOT NULL DEFAULT 0;"
+            ]
         )
     ]
 

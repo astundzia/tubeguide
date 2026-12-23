@@ -3650,6 +3650,12 @@ final class AppContainer {
                 if guideViewModel.errorMessage == nil {
                     markLocalScheduleMutationAndPublishSnapshot()
                 }
+            case .showLessFromChannel:
+                await guideViewModel.skipSlot(slot, scope: .showLessFromChannel)
+                if guideViewModel.errorMessage == nil {
+                    await settingsViewModel.load(preserveFeedback: true)
+                    markLocalScheduleMutationAndPublishSnapshot()
+                }
             case .markAsWatched:
                 await guideViewModel.markSlotAsWatched(slot)
                 if guideViewModel.errorMessage == nil {
@@ -4368,6 +4374,9 @@ private final class AppContainerRemoteAPIHandler: RemoteAPIControlHandler {
             await gm.skipSlot(targetSlot, scope: scope)
         }
         if gm.errorMessage == nil {
+            if scope == .showLessFromChannel {
+                await container.settingsViewModel.load(preserveFeedback: true)
+            }
             container.markLocalScheduleMutationAndPublishSnapshot()
         }
         return RemoteAPICommandResult(
@@ -4426,6 +4435,7 @@ private final class AppContainerRemoteAPIHandler: RemoteAPIControlHandler {
         }
 
         if gm.errorMessage == nil {
+            await container.settingsViewModel.load(preserveFeedback: true)
             container.markLocalScheduleMutationAndPublishSnapshot()
         }
         let scopeDesc = scope == .global ? "globally" : "from theme"

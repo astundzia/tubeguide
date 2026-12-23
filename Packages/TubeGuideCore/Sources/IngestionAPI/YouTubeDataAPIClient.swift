@@ -880,6 +880,14 @@ public actor YouTubeDataAPIClient: YouTubeDataAPIClienting {
                         liveBroadcastContent: snippet.liveBroadcastContent,
                         liveStreamingDetails: item.liveStreamingDetails
                     )
+                    let isRecordedLivestream = Self.detectIsRecordedLivestream(
+                        isLiveOrUpcoming: isLiveOrUpcoming,
+                        rawDurationSec: rawDurationSec,
+                        liveStreamingDetails: item.liveStreamingDetails,
+                        title: title,
+                        tags: tags,
+                        categoryId: categoryId
+                    ) || (existing?.isRecordedLivestream ?? false)
                     let isShort = Self.detectIsShort(
                         rawDurationSec: rawDurationSec,
                         isLiveOrUpcoming: isLiveOrUpcoming,
@@ -916,6 +924,7 @@ public actor YouTubeDataAPIClient: YouTubeDataAPIClienting {
                         categoryId: categoryId,
                         isShort: isShort,
                         isLiveOrUpcoming: isLiveOrUpcoming,
+                        isRecordedLivestream: isRecordedLivestream,
                         isUnavailable: isUnavailable,
                         isDismissed: existing?.isDismissed ?? false,
                         discoveryThemeId: discoveryThemeId,
@@ -1424,6 +1433,38 @@ public actor YouTubeDataAPIClient: YouTubeDataAPIClienting {
             return live.actualEndTime == nil && hasStartOrViewers
         }
         return false
+    }
+
+    /// Detects archived livestream replays (VODs) from `videos.list` `liveStreamingDetails`
+    /// while protecting shorter edited YouTube Premieres (`scheduledStartTime != nil` without livestream markers).
+    internal static func detectIsRecordedLivestream(
+        isLiveOrUpcoming: Bool,
+        rawDurationSec: Int,
+        liveStreamingDetails: YouTubeVideoItem.LiveStreamingDetails?,
+        title: String,
+        tags: [String],
+        categoryId: String?
+    ) -> Bool {
+        guard !isLiveOrUpcoming, let live = liveStreamingDetails else {
+            return false
+        }
+        guard live.actualStartTime != nil, live.actualEndTime != nil else {
+            return false
+        }
+        // Ad-hoc (unscheduled) live broadcasts always omit `scheduledStartTime` — unambiguously a livestream VOD.
+        if live.scheduledStartTime == nil {
+            return true
+        }
+        // Scheduled broadcasts lasting >= 45 minutes or carrying explicit livestream markers are livestream VODs;
+        // shorter scheduled broadcasts without livestream markers are treated as normal edited YouTube Premieres.
+        if rawDurationSec >= 45 * 60 {
+            return true
+        }
+        return LivestreamFilter.isLikelyRecordedLivestreamMetadata(
+            title: title,
+            tags: tags,
+            categoryId: categoryId
+        )
     }
 
     internal static func detectIsShort(

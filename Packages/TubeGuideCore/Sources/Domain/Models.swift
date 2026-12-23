@@ -249,6 +249,7 @@ public struct Video: Sendable, Codable, Equatable, Hashable, Identifiable {
     public var categoryId: String?
     public var isShort: Bool
     public var isLiveOrUpcoming: Bool
+    public var isRecordedLivestream: Bool
     public var isUnavailable: Bool
     public var isDismissed: Bool
     public var discoveryThemeId: String?
@@ -270,6 +271,7 @@ public struct Video: Sendable, Codable, Equatable, Hashable, Identifiable {
         categoryId: String? = nil,
         isShort: Bool = false,
         isLiveOrUpcoming: Bool = false,
+        isRecordedLivestream: Bool = false,
         isUnavailable: Bool = false,
         isDismissed: Bool = false,
         discoveryThemeId: String? = nil,
@@ -290,11 +292,85 @@ public struct Video: Sendable, Codable, Equatable, Hashable, Identifiable {
         self.categoryId = categoryId
         self.isShort = isShort
         self.isLiveOrUpcoming = isLiveOrUpcoming
+        self.isRecordedLivestream = isRecordedLivestream
         self.isUnavailable = isUnavailable
         self.isDismissed = isDismissed
         self.discoveryThemeId = discoveryThemeId
         self.languageCode = Self.normalizedLanguageCode(languageCode)
         self.fetchedAt = fetchedAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case videoId
+        case channelId
+        case title
+        case description
+        case publishedAt
+        case rawDurationSec
+        case effectiveDurationSec
+        case viewCount
+        case likeCount
+        case thumbnailURL
+        case tags
+        case categoryId
+        case isShort
+        case isLiveOrUpcoming
+        case isRecordedLivestream
+        case isUnavailable
+        case isDismissed
+        case discoveryThemeId
+        case languageCode
+        case fetchedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.videoId = try container.decode(String.self, forKey: .videoId)
+        self.channelId = try container.decode(String.self, forKey: .channelId)
+        self.title = try container.decode(String.self, forKey: .title)
+        self.description = try container.decodeIfPresent(String.self, forKey: .description)
+        self.publishedAt = try container.decode(Int.self, forKey: .publishedAt)
+        self.rawDurationSec = try container.decode(Int.self, forKey: .rawDurationSec)
+        self.effectiveDurationSec = try container.decode(Int.self, forKey: .effectiveDurationSec)
+        self.viewCount = try container.decode(Int.self, forKey: .viewCount)
+        self.likeCount = try container.decode(Int.self, forKey: .likeCount)
+        self.thumbnailURL = try container.decodeIfPresent(String.self, forKey: .thumbnailURL)
+        self.tags = try container.decodeIfPresent([String].self, forKey: .tags) ?? []
+        self.categoryId = try container.decodeIfPresent(String.self, forKey: .categoryId)
+        self.isShort = try container.decodeIfPresent(Bool.self, forKey: .isShort) ?? false
+        self.isLiveOrUpcoming = try container.decodeIfPresent(Bool.self, forKey: .isLiveOrUpcoming) ?? false
+        self.isRecordedLivestream = try container.decodeIfPresent(Bool.self, forKey: .isRecordedLivestream) ?? false
+        self.isUnavailable = try container.decodeIfPresent(Bool.self, forKey: .isUnavailable) ?? false
+        self.isDismissed = try container.decodeIfPresent(Bool.self, forKey: .isDismissed) ?? false
+        self.discoveryThemeId = try container.decodeIfPresent(String.self, forKey: .discoveryThemeId)
+        self.languageCode = Self.normalizedLanguageCode(try container.decodeIfPresent(String.self, forKey: .languageCode))
+        self.fetchedAt = try container.decode(Int.self, forKey: .fetchedAt)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(videoId, forKey: .videoId)
+        try container.encode(channelId, forKey: .channelId)
+        try container.encode(title, forKey: .title)
+        try container.encodeIfPresent(description, forKey: .description)
+        try container.encode(publishedAt, forKey: .publishedAt)
+        try container.encode(rawDurationSec, forKey: .rawDurationSec)
+        try container.encode(effectiveDurationSec, forKey: .effectiveDurationSec)
+        try container.encode(viewCount, forKey: .viewCount)
+        try container.encode(likeCount, forKey: .likeCount)
+        try container.encodeIfPresent(thumbnailURL, forKey: .thumbnailURL)
+        try container.encode(tags, forKey: .tags)
+        try container.encodeIfPresent(categoryId, forKey: .categoryId)
+        try container.encode(isShort, forKey: .isShort)
+        try container.encode(isLiveOrUpcoming, forKey: .isLiveOrUpcoming)
+        if isRecordedLivestream {
+            try container.encode(isRecordedLivestream, forKey: .isRecordedLivestream)
+        }
+        try container.encode(isUnavailable, forKey: .isUnavailable)
+        try container.encode(isDismissed, forKey: .isDismissed)
+        try container.encodeIfPresent(discoveryThemeId, forKey: .discoveryThemeId)
+        try container.encodeIfPresent(languageCode, forKey: .languageCode)
+        try container.encode(fetchedAt, forKey: .fetchedAt)
     }
 
     /// Common ISO-639-2 (3-letter) to ISO-639-1 (2-letter) mappings returned by some metadata feeds.
@@ -1022,6 +1098,9 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
     public var preferredVideoLanguage: VideoLanguagePreference
     public var avoidDuplicateStoriesSameDay: Bool
     public var filterSyntheticAndFakeStories: Bool
+    public var avoidLivestreamsAndReplays: Bool
+    /// Explicit per-channel frequency-reduction levels (`1...3`) triggered via "Show Less from This Channel".
+    public var channelShowLessLevels: [String: Int]
 
     /// Default end-screen skip lead time in milliseconds (400 ms trims only the final fraction of a second).
     public static let defaultSkipEndScreenLeadMs: Int = 400
@@ -1083,7 +1162,9 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
         geminiMaxCandidatesPerRun: Int = ConfigConstants.geminiDefaultMaxCandidatesPerRun,
         preferredVideoLanguage: VideoLanguagePreference = .any,
         avoidDuplicateStoriesSameDay: Bool = true,
-        filterSyntheticAndFakeStories: Bool = true
+        filterSyntheticAndFakeStories: Bool = true,
+        avoidLivestreamsAndReplays: Bool = true,
+        channelShowLessLevels: [String: Int] = [:]
     ) {
         self.doNotReplayWatched = doNotReplayWatched
         self.recordWatchHistory = recordWatchHistory
@@ -1147,6 +1228,23 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
         self.preferredVideoLanguage = preferredVideoLanguage
         self.avoidDuplicateStoriesSameDay = avoidDuplicateStoriesSameDay
         self.filterSyntheticAndFakeStories = filterSyntheticAndFakeStories
+        self.avoidLivestreamsAndReplays = avoidLivestreamsAndReplays
+        self.channelShowLessLevels = Self.normalizedShowLessLevels(channelShowLessLevels)
+    }
+
+    public static func normalizedShowLessLevels(_ raw: [String: Int]) -> [String: Int] {
+        var result: [String: Int] = [:]
+        result.reserveCapacity(raw.count)
+        for (channelId, level) in raw {
+            let trimmed = channelId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, level > 0 else { continue }
+            result[trimmed] = min(ConfigConstants.showLessMaxLevel, level)
+        }
+        return result
+    }
+
+    public func showLessLevel(for channelId: String) -> Int {
+        min(ConfigConstants.showLessMaxLevel, max(0, channelShowLessLevels[channelId] ?? 0))
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -1194,6 +1292,8 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
         case preferredVideoLanguage
         case avoidDuplicateStoriesSameDay
         case filterSyntheticAndFakeStories
+        case avoidLivestreamsAndReplays
+        case channelShowLessLevels
     }
 
     private static func decodeLossyEnum<E: RawRepresentable>(
@@ -1368,6 +1468,9 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
         )
         self.avoidDuplicateStoriesSameDay = try container.decodeIfPresent(Bool.self, forKey: .avoidDuplicateStoriesSameDay) ?? defaults.avoidDuplicateStoriesSameDay
         self.filterSyntheticAndFakeStories = try container.decodeIfPresent(Bool.self, forKey: .filterSyntheticAndFakeStories) ?? defaults.filterSyntheticAndFakeStories
+        self.avoidLivestreamsAndReplays = try container.decodeIfPresent(Bool.self, forKey: .avoidLivestreamsAndReplays) ?? defaults.avoidLivestreamsAndReplays
+        let rawShowLess = (try? container.decodeIfPresent([String: Int].self, forKey: .channelShowLessLevels)) ?? defaults.channelShowLessLevels
+        self.channelShowLessLevels = Self.normalizedShowLessLevels(rawShowLess)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -1452,6 +1555,12 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
         }
         if filterSyntheticAndFakeStories != defaults.filterSyntheticAndFakeStories {
             try container.encode(filterSyntheticAndFakeStories, forKey: .filterSyntheticAndFakeStories)
+        }
+        if avoidLivestreamsAndReplays != defaults.avoidLivestreamsAndReplays {
+            try container.encode(avoidLivestreamsAndReplays, forKey: .avoidLivestreamsAndReplays)
+        }
+        if !channelShowLessLevels.isEmpty {
+            try container.encode(Self.normalizedShowLessLevels(channelShowLessLevels), forKey: .channelShowLessLevels)
         }
     }
 
@@ -2070,6 +2179,7 @@ public enum VideoSkipScope: String, Sendable, Codable, Equatable, CaseIterable, 
     case once
     case thirtyDays
     case forever
+    case showLessFromChannel
 
     public var id: String { rawValue }
 
@@ -2078,6 +2188,7 @@ public enum VideoSkipScope: String, Sendable, Codable, Equatable, CaseIterable, 
         case .once: return "Skip Video"
         case .thirtyDays: return "Skip for 30 Days"
         case .forever: return "Skip Forever"
+        case .showLessFromChannel: return "Show Less from This Channel"
         }
     }
 
@@ -2086,6 +2197,7 @@ public enum VideoSkipScope: String, Sendable, Codable, Equatable, CaseIterable, 
         case .once: return "Skip this airing now and play the next video."
         case .thirtyDays: return "Hide this video in TubeGuide for 30 days."
         case .forever: return "Never schedule this video again in TubeGuide."
+        case .showLessFromChannel: return "Skip this video and schedule this creator much less often."
         }
     }
 }

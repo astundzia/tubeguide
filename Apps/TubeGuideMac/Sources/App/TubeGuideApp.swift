@@ -133,6 +133,9 @@ struct TubeGuideRootView: View {
                             Task {
                                 await container.guideViewModel.skipCurrentVideo(scope: scope)
                                 if container.guideViewModel.errorMessage == nil {
+                                    if scope == .showLessFromChannel {
+                                        await container.settingsViewModel.load(preserveFeedback: true)
+                                    }
                                     container.markLocalScheduleMutationAndPublishSnapshot()
                                 }
                             }
@@ -208,6 +211,15 @@ struct TubeGuideRootView: View {
                             Task {
                                 await container.guideViewModel.selectTheme(theme.themeId)
                                 container.hoverHUDController.showChannelSurfBanner(for: theme)
+                            }
+                        },
+                        onUndoCurationAction: {
+                            Task {
+                                await container.guideViewModel.undoLastCurationAction()
+                                if container.guideViewModel.errorMessage == nil {
+                                    await container.settingsViewModel.load(preserveFeedback: true)
+                                    container.markLocalScheduleMutationAndPublishSnapshot()
+                                }
                             }
                         },
                         playerSurface: {
@@ -476,6 +488,9 @@ struct TubeGuideRootView: View {
                         Task {
                             await container.guideViewModel.skipCurrentVideo(scope: scope)
                             if container.guideViewModel.errorMessage == nil {
+                                if scope == .showLessFromChannel {
+                                    await container.settingsViewModel.load(preserveFeedback: true)
+                                }
                                 container.markLocalScheduleMutationAndPublishSnapshot()
                             }
                         }
@@ -578,6 +593,7 @@ struct TubeGuideRootView: View {
                         Task {
                             await container.guideViewModel.undoLastCurationAction()
                             if container.guideViewModel.errorMessage == nil {
+                                await container.settingsViewModel.load(preserveFeedback: true)
                                 container.markLocalScheduleMutationAndPublishSnapshot()
                             }
                         }

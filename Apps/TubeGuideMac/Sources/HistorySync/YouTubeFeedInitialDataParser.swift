@@ -16,6 +16,7 @@ public struct ParsedFeedVideo: Sendable, Equatable, Hashable {
     public var thumbnailURL: String?
     public var isShort: Bool
     public var isLiveOrUpcoming: Bool
+    public var isRecordedLivestream: Bool
     public var publishedTimeText: String?
     public var estimatedPublishedAt: Int?
     public var rank: Int
@@ -32,6 +33,7 @@ public struct ParsedFeedVideo: Sendable, Equatable, Hashable {
         thumbnailURL: String? = nil,
         isShort: Bool = false,
         isLiveOrUpcoming: Bool = false,
+        isRecordedLivestream: Bool = false,
         publishedTimeText: String? = nil,
         estimatedPublishedAt: Int? = nil,
         rank: Int = 0,
@@ -47,6 +49,7 @@ public struct ParsedFeedVideo: Sendable, Equatable, Hashable {
         self.thumbnailURL = thumbnailURL
         self.isShort = isShort
         self.isLiveOrUpcoming = isLiveOrUpcoming
+        self.isRecordedLivestream = isRecordedLivestream
         self.publishedTimeText = publishedTimeText
         self.estimatedPublishedAt = estimatedPublishedAt
         self.rank = max(0, rank)
@@ -408,6 +411,7 @@ public struct YouTubeFeedInitialDataParser: Sendable {
             ?? extractDisplayText(from: renderer["shortViewCountText"])
         let viewCount = viewText.flatMap(parseViewCount)
         let publishedText = extractDisplayText(from: renderer["publishedTimeText"])
+        let isRecordedLivestream = Self.isStreamedPublishedTimeText(publishedText)
         let estimatedPublishedAt = publishedText.flatMap { parseEstimatedPublishedAt(from: $0, now: syncedAt) }
         let thumbURL = extractBestThumbnailURL(from: renderer["thumbnail"])
 
@@ -422,6 +426,7 @@ public struct YouTubeFeedInitialDataParser: Sendable {
             thumbnailURL: thumbURL,
             isShort: isShort,
             isLiveOrUpcoming: isLive,
+            isRecordedLivestream: isRecordedLivestream,
             publishedTimeText: publishedText,
             estimatedPublishedAt: estimatedPublishedAt,
             rank: rank,
@@ -579,6 +584,7 @@ public struct YouTubeFeedInitialDataParser: Sendable {
         } ?? false
         let isShort = hasShortsEndpointOrBadge || (durationSec ?? 61) <= 60
         guard !isShort, !isLive else { return nil }
+        let isRecordedLivestream = Self.isStreamedPublishedTimeText(publishedText)
         let estimatedPublishedAt = publishedText.flatMap { parseEstimatedPublishedAt(from: $0, now: syncedAt) }
 
         return ParsedFeedVideo(
@@ -592,11 +598,18 @@ public struct YouTubeFeedInitialDataParser: Sendable {
             thumbnailURL: thumbURL,
             isShort: isShort,
             isLiveOrUpcoming: isLive,
+            isRecordedLivestream: isRecordedLivestream,
             publishedTimeText: publishedText,
             estimatedPublishedAt: estimatedPublishedAt,
             rank: rank,
             topicLabel: topicLabel
         )
+    }
+
+    private static func isStreamedPublishedTimeText(_ raw: String?) -> Bool {
+        guard let raw else { return false }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return trimmed.hasPrefix("streamed ")
     }
 
     private static func extractLockupVideoID(from lockup: [String: Any]) -> String? {

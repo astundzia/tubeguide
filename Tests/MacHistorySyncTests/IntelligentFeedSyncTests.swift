@@ -193,6 +193,96 @@ struct IntelligentFeedSyncTests {
         #expect(wlIdsAfter == ["wl_v2"])
     }
 
+    @Test("YouTubeFeedInitialDataParser detects 'Streamed X ago' recorded livestreams and BackgroundFeedSyncService upgrades existing cached videos")
+    func detectsRecordedLivestreamsFromWebFeeds() async throws {
+        let now = 1_770_000_000
+        let root: [String: Any] = [
+            "contents": [
+                "twoColumnBrowseResultsRenderer": [
+                    "tabs": [[
+                        "tabRenderer": [
+                            "content": [
+                                "richGridRenderer": [
+                                    "contents": [
+                                        [
+                                            "richItemRenderer": [
+                                                "content": [
+                                                    "videoRenderer": [
+                                                        "videoId": "streamed_v1",
+                                                        "title": ["simpleText": "Friday Night Hangout"],
+                                                        "longBylineText": [
+                                                            "runs": [[
+                                                                "text": "Creator A",
+                                                                "navigationEndpoint": ["browseEndpoint": ["browseId": "UC_STR_A"]]
+                                                            ]]
+                                                        ],
+                                                        "lengthText": ["simpleText": "1:45:00"],
+                                                        "viewCountText": ["simpleText": "18K views"],
+                                                        "publishedTimeText": ["simpleText": "Streamed 4 hours ago"]
+                                                    ]
+                                                ]
+                                            ]
+                                        ],
+                                        [
+                                            "richItemRenderer": [
+                                                "content": [
+                                                    "videoRenderer": [
+                                                        "videoId": "premiered_v1",
+                                                        "title": ["simpleText": "Space Telescope Documentary"],
+                                                        "longBylineText": [
+                                                            "runs": [[
+                                                                "text": "Creator A",
+                                                                "navigationEndpoint": ["browseEndpoint": ["browseId": "UC_STR_A"]]
+                                                            ]]
+                                                        ],
+                                                        "lengthText": ["simpleText": "24:00"],
+                                                        "viewCountText": ["simpleText": "95K views"],
+                                                        "publishedTimeText": ["simpleText": "Premiered 4 hours ago"]
+                                                    ]
+                                                ]
+                                            ]
+                                        ]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ]]
+                ]
+            ]
+        ]
+        let jsonData = try JSONSerialization.data(withJSONObject: root)
+        let jsonString = try #require(String(data: jsonData, encoding: .utf8))
+
+        let page = try YouTubeFeedInitialDataParser.parseFeedPage(from: jsonString, syncedAt: now)
+        let byId = Dictionary(uniqueKeysWithValues: page.videos.map { ($0.videoId, $0) })
+        #expect(byId["streamed_v1"]?.isRecordedLivestream == true)
+        #expect(byId["premiered_v1"]?.isRecordedLivestream == false)
+
+        // Seed streamed_v1 in SQLite with isRecordedLivestream == false, then run BackgroundFeedSyncService -> must upgrade to true!
+        let store = try SQLiteDatabaseStore(inMemory: true)
+        try await store.upsertChannel(TestFixtures.channel(id: "UC_STR_A", title: "Creator A"))
+        try await store.upsertVideo(TestFixtures.video(
+            id: "streamed_v1",
+            channelId: "UC_STR_A",
+            title: "Friday Night Hangout",
+            publishedAt: now - 14_400,
+            rawDurationSec: 6300,
+            isRecordedLivestream: false
+        ))
+
+        let service = BackgroundFeedSyncService(
+            store: store,
+            feedLoader: StaticYouTubeWebFeedLoader(payload: YouTubeWebFeedPayload(homePages: [jsonString])),
+            clock: FixedClock(nowUnix: now)
+        )
+        _ = try await service.syncFeedsNow()
+
+        let upgraded = try #require(try await store.fetchVideo(id: "streamed_v1"))
+        #expect(upgraded.isRecordedLivestream == true)
+        let premiered = try #require(try await store.fetchVideo(id: "premiered_v1"))
+        #expect(premiered.isRecordedLivestream == false)
+    }
+
     // MARK: - JSON Fixture Helpers
 
     private static func makeRichGridJSON(
