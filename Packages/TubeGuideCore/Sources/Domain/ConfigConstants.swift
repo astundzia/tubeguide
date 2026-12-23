@@ -94,4 +94,75 @@ public enum ConfigConstants {
     public static let implicitFavoriteMinWatches: Int = 3
     /// Upper bound on unsubscribed implicit favorite creators polled via RSS per cycle.
     public static let implicitFavoriteMaxChannels: Int = 25
+    /// Maximum age (seconds) for showing the hover-only "NEW" badge on recently published videos (72 hours).
+    public static let newVideoBadgeMaxAgeSec: Int = 72 * 3600
+    /// Age threshold (days) at which relative age switches to the exact publish date (14 days).
+    public static let videoAgeExactDateThresholdDays: Int = 14
+    /// Maximum number of per-channel topic tags stored on a theme.
+    public static let maxTopicTagsPerTheme: Int = 15
+    /// Minimum view count floor for unsubscribed tag-pulled videos older than 48 hours.
+    public static let minTagVideoViewsOlder48h: Int = 1_000
+    /// Minimum view count floor for fresh unsubscribed tag-pulled videos published within 48 hours.
+    public static let minTagVideoViewsRecent48h: Int = 250
+    /// Maximum uncategorized non-feed videos scanned per `SmartThemeRouter` pass to keep routing sub-second.
+    public static let smartRouterMaxUncategorizedVideos: Int = 1_500
+
+    // MARK: - Optional Google Gemini Decisions API Constants
+
+    /// Official Google Gemini Decisions API v1beta endpoint.
+    public static let geminiDecisionsEndpointURL: String = "https://generativelanguage.googleapis.com/v1beta/decisions"
+    /// Default Gemini Decisions model (`gemini-decision-2`).
+    public static let geminiDefaultModel: String = "gemini-decision-2"
+    /// Local-only credential storage key for the optional Gemini API key (never synced to iCloud).
+    public static let geminiAPIKeyCredentialKey: String = "gemini_decisions_api_key"
+    /// API hard limit on independent questions per Decisions request.
+    public static let geminiMaxQuestionsPerRequest: Int = 1_000
+    /// Per-request HTTP timeout (seconds) for Gemini Decisions calls.
+    public static let geminiRequestTimeoutSec: TimeInterval = 15.0
+    /// Overall resource timeout (seconds) for Gemini Decisions calls.
+    public static let geminiResourceTimeoutSec: TimeInterval = 30.0
+    /// Maximum transient retry attempts on HTTP 429/503/network errors.
+    public static let geminiMaxRetries: Int = 3
+    /// Maximum videos packed into a single batched text Decisions request.
+    public static let geminiMaxVideosPerBatch: Int = 12
+    /// Maximum questions packed into a single batched text Decisions request.
+    public static let geminiMaxQuestionsPerBatch: Int = 400
+    /// Default daily request budget cap for Gemini Decisions calls.
+    public static let geminiDefaultDailyRequestBudget: Int = 150
+    /// Default max candidate videos evaluated per routing run.
+    public static let geminiDefaultMaxCandidatesPerRun: Int = 40
+    /// Default minimum calibrated `noul` probability required for primary channel assignment.
+    public static let geminiDefaultMinProbability: Double = 0.65
+    /// Minimum `noul` confidence for accepting primary Gemini channel match.
+    public static let geminiMinModelConfidence: Double = 0.55
+    /// Local `SmartThemeRouter` score at or above which `.hybrid` skips calling Gemini.
+    public static let geminiLocalFastAcceptConfidence: Double = 0.78
+    /// Minimum probability required for secondary theme assignment (slot 2 of `maxThemesPerVideo`).
+    public static let geminiSecondaryMinProbability: Double = 0.72
+    /// Minimum confidence required for secondary theme assignment.
+    public static let geminiSecondaryMinConfidence: Double = 0.60
+    /// Maximum probability drop from primary match allowed for secondary theme assignment.
+    public static let geminiSecondaryMaxDelta: Double = 0.18
+    /// Minimum `noul` probability for hybrid corroboration with local router.
+    public static let geminiHybridMinProbability: Double = 0.58
+    /// Minimum local score for hybrid corroboration.
+    public static let geminiHybridMinLocalScore: Double = 0.35
+    /// Minimum blended confidence for hybrid corroboration.
+    public static let geminiHybridMinBlendedConfidence: Double = 0.60
+    /// Upper `noul` threshold below which Gemini rejects weak local matches in hybrid/verify modes.
+    public static let geminiLocalRejectMaxProbability: Double = 0.35
+    /// Minimum confidence required for Gemini to veto a weak local match.
+    public static let geminiLocalRejectMinConfidence: Double = 0.65
+    /// Minimum expected score on the 0..3 quality rubric to accept unsubscribed/tag videos when quality filtering is on.
+    public static let geminiQualityMinScore: Double = 1.5
+    /// Maximum character length for per-theme custom AI routing instructions.
+    public static let geminiMaxRoutingInstructionsLength: Int = 600
+    /// Retention TTL (seconds) for cached positive Gemini decisions (90 days).
+    public static let geminiCachePositiveTTLSec: Int = 90 * 86_400
+    /// Retention TTL (seconds) for cached negative Gemini decisions (30 days).
+    public static let geminiCacheNegativeTTLSec: Int = 30 * 86_400
+    /// Maximum total rows retained in `gemini_routing_cache`.
+    public static let geminiCacheMaxRows: Int = 50_000
+    /// Retention window (days) for `gemini_usage_ledger`.
+    public static let geminiUsageLedgerRetentionDays: Int = 90
 }

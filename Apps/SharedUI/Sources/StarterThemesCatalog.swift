@@ -62,6 +62,8 @@ public enum StarterThemesCatalog: Sendable {
                     "tech hardware review deep dive",
                     "computer engineering breakdown"
                 ],
+                topicTags: ["tech hardware", "computer engineering", "linux", "programming", "apple silicon", "ai engineering"],
+                routingInstructions: "In-depth technology, computer hardware, semiconductors, software engineering, and AI breakdowns; exclude generic lifestyle vlogs and clickbait rumor clips.",
                 sortOrder: 4
             ),
             includeKeywords: ["tech", "hardware", "cpu", "gpu", "apple", "linux", "programming", "software", "ai"],
@@ -82,6 +84,8 @@ public enum StarterThemesCatalog: Sendable {
                     "science space documentary explainer",
                     "physics astronomy deep dive"
                 ],
+                topicTags: ["space exploration", "physics explainer", "astronomy", "engineering", "biology documentary"],
+                routingInstructions: "Substantive science, spaceflight, physics, astronomy, biology, and engineering explainers; exclude pseudoscience or shallow trivia clips.",
                 sortOrder: 6
             ),
             includeKeywords: ["science", "space", "physics", "astronomy", "nasa", "rocket", "biology", "math"],
@@ -102,6 +106,8 @@ public enum StarterThemesCatalog: Sendable {
                     "video essay documentary history",
                     "longform investigative documentary"
                 ],
+                topicTags: ["video essay", "documentary", "history deep dive", "investigative journalism", "mystery explained"],
+                routingInstructions: "Long-form documentaries, investigative stories, historical analyses, and well-researched video essays; exclude short reaction clips.",
                 sortOrder: 8
             ),
             includeKeywords: ["documentary", "history", "essay", "explained", "deep dive", "mystery"],
@@ -122,6 +128,8 @@ public enum StarterThemesCatalog: Sendable {
                     "gaming retrospective review essay",
                     "retro game history documentary"
                 ],
+                topicTags: ["gaming retrospective", "retro gaming", "game design", "rpg review", "video game history"],
+                routingInstructions: "Game reviews, retrospectives, game design essays, and retro gaming history; exclude unedited raw stream dumps or clickbait drama.",
                 sortOrder: 10
             ),
             includeKeywords: ["gaming", "game", "nintendo", "playstation", "xbox", "steam", "retro", "rpg"],
@@ -142,6 +150,8 @@ public enum StarterThemesCatalog: Sendable {
                     "film analysis cinema essay",
                     "comedy entertainment deep dive"
                 ],
+                topicTags: ["film analysis", "cinema essay", "movie breakdown", "comedy", "television criticism"],
+                routingInstructions: "Film and television criticism, filmmaking craft, comedy specials, and thoughtful entertainment essays; exclude celebrity gossip clips.",
                 sortOrder: 12
             ),
             includeKeywords: ["movie", "film", "cinema", "comedy", "review", "story"],
@@ -162,6 +172,8 @@ public enum StarterThemesCatalog: Sendable {
                     "live concert session acoustic",
                     "music production breakdown"
                 ],
+                topicTags: ["live session", "acoustic concert", "music production", "album breakdown", "synth", "guitar"],
+                routingInstructions: "Live music performances, studio sessions, songwriting, and music production breakdowns; exclude lyric-only slideshows or unrelated vlogs.",
                 sortOrder: 14
             ),
             includeKeywords: ["music", "concert", "live session", "album", "guitar", "synth", "audio"],
@@ -183,6 +195,8 @@ public enum StarterThemesCatalog: Sendable {
                     "world news analysis geopolitics",
                     "economics explainer journalism"
                 ],
+                topicTags: ["geopolitics analysis", "world news", "economics explainer", "investigative news", "global affairs"],
+                routingInstructions: "Substantive world news reporting, geopolitics, economics, and policy analysis; exclude sensationalist rage-bait clips.",
                 sortOrder: 16
             ),
             includeKeywords: ["news", "world", "economy", "geopolitics", "finance", "analysis"],
@@ -337,8 +351,28 @@ public enum StarterThemesCatalog: Sendable {
         return inserted
     }
 
+    /// Returns built-in starter AI routing guidance keyed by `themeId` so pre-v7 installations
+    /// automatically get crisp default Gemini routing hints without overwriting user edits.
+    public static func defaultRoutingInstructionsMap() -> [String: String] {
+        var map: [String: String] = [:]
+        for def in definitions {
+            if let instructions = def.theme.routingInstructions, !instructions.isEmpty {
+                map[def.theme.themeId] = instructions
+            }
+        }
+        return map
+    }
+
+    public static func defaultRoutingInstructions(forThemeId themeId: String) -> String? {
+        definitions.first(where: { $0.theme.themeId == themeId })?.theme.routingInstructions
+    }
+
+    public static func defaultTopicTags(forThemeId themeId: String) -> [String] {
+        definitions.first(where: { $0.theme.themeId == themeId })?.theme.topicTags ?? []
+    }
+
     /// Maps subscribed channels into `CH 02 • All Subscriptions` and matches channels into
-    /// starter category themes based on their enriched videos' YouTube `categoryId`.
+    /// starter category themes based on their enriched videos' YouTube `categoryId` in one SQLite transaction.
     public static func assignSubscribedChannels(
         _ subscribedChannels: [Channel],
         videos: [Video],
@@ -348,10 +382,11 @@ public enum StarterThemesCatalog: Sendable {
 
         let existingThemes = try await store.fetchAllThemes()
         let existingThemeIds = Set(existingThemes.map(\.themeId))
+        var pairsToAssign: [(channelId: String, themeId: String)] = []
 
         if existingThemeIds.contains(allSubscriptionsThemeId) {
             for channel in subscribedChannels {
-                try await store.assignChannel(channel.channelId, toTheme: allSubscriptionsThemeId)
+                pairsToAssign.append((channelId: channel.channelId, themeId: allSubscriptionsThemeId))
             }
         }
 
@@ -367,9 +402,13 @@ public enum StarterThemesCatalog: Sendable {
             guard existingThemeIds.contains(def.theme.themeId) else { continue }
             for (channelId, cats) in categoriesByChannel {
                 if !cats.isDisjoint(with: def.youtubeCategoryIds) {
-                    try await store.assignChannel(channelId, toTheme: def.theme.themeId)
+                    pairsToAssign.append((channelId: channelId, themeId: def.theme.themeId))
                 }
             }
+        }
+
+        if !pairsToAssign.isEmpty {
+            try await store.assignChannels(pairsToAssign)
         }
     }
 }

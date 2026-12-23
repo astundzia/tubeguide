@@ -259,6 +259,48 @@ internal enum DatabaseMigrator {
                 """,
                 "CREATE INDEX IF NOT EXISTS idx_video_interactions_channel ON video_interactions(channel_id, recorded_at DESC);"
             ]
+        ),
+        DatabaseMigration(
+            version: 7,
+            name: "gemini_routing_and_channel_tags_v7",
+            statements: [
+                "ALTER TABLE themes ADD COLUMN routing_instructions TEXT;",
+                "ALTER TABLE themes ADD COLUMN topic_tags TEXT NOT NULL DEFAULT '[]';",
+                "ALTER TABLE smart_theme_assignments ADD COLUMN routing_source TEXT NOT NULL DEFAULT 'local_heuristic';",
+                "ALTER TABLE smart_theme_assignments ADD COLUMN model_name TEXT;",
+                "ALTER TABLE smart_theme_assignments ADD COLUMN model_confidence REAL;",
+                """
+                CREATE TABLE IF NOT EXISTS gemini_routing_cache (
+                    video_id                TEXT NOT NULL REFERENCES videos(video_id) ON DELETE CASCADE,
+                    theme_id                TEXT NOT NULL REFERENCES themes(theme_id) ON DELETE CASCADE,
+                    theme_profile_hash      TEXT NOT NULL,
+                    video_content_hash      TEXT NOT NULL DEFAULT '',
+                    model                   TEXT NOT NULL,
+                    used_thumbnail          INTEGER NOT NULL DEFAULT 0,
+                    decision                INTEGER NOT NULL CHECK (decision IN (0, 1)),
+                    probability             REAL NOT NULL,
+                    confidence              REAL NOT NULL,
+                    quality_score           REAL,
+                    reason                  TEXT,
+                    evaluated_at            INTEGER NOT NULL,
+                    PRIMARY KEY (video_id, theme_id, theme_profile_hash, model, used_thumbnail)
+                );
+                """,
+                "CREATE INDEX IF NOT EXISTS idx_gemini_routing_cache_theme_hash ON gemini_routing_cache(theme_id, theme_profile_hash, model);",
+                "CREATE INDEX IF NOT EXISTS idx_gemini_routing_cache_evaluated_at ON gemini_routing_cache(evaluated_at);",
+                """
+                CREATE TABLE IF NOT EXISTS gemini_usage_ledger (
+                    date_key                TEXT PRIMARY KEY,
+                    request_count           INTEGER NOT NULL DEFAULT 0,
+                    candidates_evaluated    INTEGER NOT NULL DEFAULT 0,
+                    input_tokens            INTEGER NOT NULL DEFAULT 0,
+                    cached_tokens           INTEGER NOT NULL DEFAULT 0,
+                    cache_hits              INTEGER NOT NULL DEFAULT 0,
+                    errors_count            INTEGER NOT NULL DEFAULT 0,
+                    updated_at              INTEGER NOT NULL DEFAULT 0
+                );
+                """
+            ]
         )
     ]
 

@@ -297,6 +297,17 @@ struct TubeGuideRootView: View {
                                 viewModel: container.themeEditorViewModel,
                                 onSuggestThemes: {
                                     container.presentRecommendedThemes()
+                                },
+                                isGeminiRoutingActive: container.isGeminiRoutingConfiguredAndEnabled,
+                                onOpenGeminiSettings: {
+                                    container.selectedDestination = .settings
+                                    container.settingsViewModel.selectedTab = .curation
+                                },
+                                onFetchChannelTagsNow: { themeId in
+                                    try await container.syncChannelTagsNow(forThemeId: themeId)
+                                },
+                                onRerouteThemeWithGemini: { themeId in
+                                    try await container.rerouteWithGeminiNow(themeId: themeId, bypassCache: true)
                                 }
                             )
                         },

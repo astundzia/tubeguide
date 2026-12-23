@@ -900,12 +900,32 @@ public struct LiveGuideSplitDeckView<PlayerSurface: View>: View {
                     .lineLimit(1)
 
                 if let badge = slot.provenanceBadge, !badge.isEmpty {
+                    let pillColor = Self.provenanceAccentColor(for: slot.provenanceStyle)
                     Text(badge)
                         .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(BroadcastTheme.premiumGold)
+                        .foregroundStyle(pillColor)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
-                        .background(BroadcastTheme.premiumGold.opacity(0.14), in: Capsule())
+                        .background(pillColor.opacity(0.14), in: Capsule())
+                        .lineLimit(1)
+                }
+
+                if let age = VideoPublishAgeFormatter.format(
+                    publishedAt: slot.video.publishedAt,
+                    now: guideViewModel.nowUnix,
+                    timeZone: timeZone
+                ) {
+                    if age.isNew {
+                        Text("NEW")
+                            .font(.system(size: 8.5, weight: .heavy, design: .monospaced))
+                            .foregroundStyle(Color.white)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(Color(hex: "#10B981"), in: Capsule())
+                    }
+                    Text(age.label)
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundStyle(age.isNew ? Color(hex: "#34D399") : BroadcastTheme.textMuted)
                         .lineLimit(1)
                 }
 
@@ -931,14 +951,17 @@ public struct LiveGuideSplitDeckView<PlayerSurface: View>: View {
                 .fixedSize(horizontal: false, vertical: true)
 
             if let detail = slot.provenanceDetail, !detail.isEmpty {
-                HStack(spacing: 5) {
-                    Image(systemName: "sparkles")
+                let pillColor = Self.provenanceAccentColor(for: slot.provenanceStyle)
+                HStack(alignment: .top, spacing: 5) {
+                    Image(systemName: Self.provenanceIconName(for: slot.provenanceStyle))
                         .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(BroadcastTheme.premiumGold)
+                        .foregroundStyle(pillColor)
+                        .padding(.top, 1.5)
                     Text(detail)
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(BroadcastTheme.textSecondary)
-                        .lineLimit(1)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
@@ -963,6 +986,32 @@ public struct LiveGuideSplitDeckView<PlayerSurface: View>: View {
                 .strokeBorder(themeColor.opacity(0.65), lineWidth: 1.2)
         )
         .shadow(color: Color.black.opacity(0.6), radius: 16, y: 6)
+    }
+
+    private static func provenanceAccentColor(for style: SlotProvenanceStyle?) -> Color {
+        switch style {
+        case .geminiDecision:
+            return Color(hex: "#38BDF8")
+        case .tagFeed:
+            return Color(hex: "#14B8A6")
+        case .recentUpload:
+            return Color(hex: "#34D399")
+        case .feedSignal, .localSmartMatch, .none:
+            return BroadcastTheme.premiumGold
+        }
+    }
+
+    private static func provenanceIconName(for style: SlotProvenanceStyle?) -> String {
+        switch style {
+        case .geminiDecision:
+            return "sparkles"
+        case .tagFeed:
+            return "number"
+        case .recentUpload:
+            return "clock.badge.checkmark"
+        case .feedSignal, .localSmartMatch, .none:
+            return "sparkles"
+        }
     }
 
     // MARK: - Translucent 2-Digit Numeric Channel Tune OSD Pill
@@ -1492,17 +1541,47 @@ private struct LiveGuideTopDeckView<PlayerSurface: View>: View {
                             .lineLimit(1)
 
                         if let badge = activeSlot.provenanceBadge, !badge.isEmpty {
+                            let pillColor: Color = {
+                                switch activeSlot.provenanceStyle {
+                                case .geminiDecision: return Color(hex: "#38BDF8")
+                                case .tagFeed: return Color(hex: "#14B8A6")
+                                case .recentUpload: return Color(hex: "#34D399")
+                                case .feedSignal, .localSmartMatch, .none: return BroadcastTheme.premiumGold
+                                }
+                            }()
+                            let iconName = activeSlot.provenanceStyle == .tagFeed ? "number" : "sparkles"
                             HStack(spacing: 3) {
-                                Image(systemName: "sparkles")
+                                Image(systemName: iconName)
                                     .font(.system(size: 8.5, weight: .bold))
                                 Text(badge)
                                     .font(.system(size: 9.5, weight: .bold))
                             }
-                            .foregroundStyle(BroadcastTheme.premiumGold)
+                            .foregroundStyle(pillColor)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
-                            .background(BroadcastTheme.premiumGold.opacity(0.14), in: Capsule())
+                            .background(pillColor.opacity(0.14), in: Capsule())
                             .help(activeSlot.provenanceDetail ?? badge)
+                        }
+
+                        if let age = VideoPublishAgeFormatter.format(
+                            publishedAt: activeSlot.video.publishedAt,
+                            now: guideViewModel.nowUnix,
+                            timeZone: timeZone
+                        ) {
+                            HStack(spacing: 4) {
+                                if age.isNew {
+                                    Text("NEW")
+                                        .font(.system(size: 8.5, weight: .heavy, design: .monospaced))
+                                        .foregroundStyle(Color.white)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1.5)
+                                        .background(Color(hex: "#10B981"), in: Capsule())
+                                }
+                                Text(age.label)
+                                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(age.isNew ? Color(hex: "#34D399") : BroadcastTheme.textSecondary)
+                            }
+                            .help("Published \(age.exactDateLabel)")
                         }
 
                         Text("•")

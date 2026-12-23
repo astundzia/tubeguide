@@ -113,8 +113,15 @@ final class ThemeEditorUIState: ObservableObject {
     @Published var draftMaxDurationMinutes: Int = 120
     @Published var draftAllowShorts: Bool = false
     @Published var draftDiscoveryQueries: [String] = []
+    @Published var draftTopicTags: [String] = []
+    @Published var draftRoutingInstructions: String = ""
 
     @Published var newDiscoveryQuery: String = ""
+    @Published var newTopicTag: String = ""
+    @Published var isFetchingChannelTags: Bool = false
+    @Published var channelTagFeedback: String?
+    @Published var isReroutingChannelWithGemini: Bool = false
+    @Published var geminiRerouteFeedback: String?
     @Published var newKeywordType: ThemeKeywordRule.RuleType = .include
     @Published var newKeywordPattern: String = ""
     @Published var subscribedChannelsOnly: Bool = true
@@ -140,6 +147,10 @@ final class ThemeEditorUIState: ObservableObject {
         draftMaxDurationMinutes = max(draftMinDurationMinutes, theme.maxDurationSec / 60)
         draftAllowShorts = theme.allowShorts
         draftDiscoveryQueries = theme.discoveryQueries
+        draftTopicTags = theme.topicTags
+        draftRoutingInstructions = theme.routingInstructions ?? ""
+        channelTagFeedback = nil
+        geminiRerouteFeedback = nil
     }
 
     func buildTheme(updating base: Theme) -> Theme {
@@ -161,6 +172,8 @@ final class ThemeEditorUIState: ObservableObject {
         updated.maxDurationSec = clampedMax * 60
         updated.allowShorts = draftAllowShorts
         updated.discoveryQueries = draftDiscoveryQueries
+        updated.topicTags = Theme.normalizeTopicTags(draftTopicTags)
+        updated.routingInstructions = Theme.normalizeRoutingInstructions(draftRoutingInstructions)
         return updated
     }
 
@@ -189,14 +202,26 @@ final class ThemeEditorUIState: ObservableObject {
 public struct ThemesAndChannelsView: View {
     public let viewModel: ThemeEditorViewModel
     public let onSuggestThemes: (@MainActor () -> Void)?
+    public let isGeminiRoutingActive: Bool
+    public let onOpenGeminiSettings: (@MainActor () -> Void)?
+    public let onFetchChannelTagsNow: (@MainActor (String) async throws -> String)?
+    public let onRerouteThemeWithGemini: (@MainActor (String) async throws -> String)?
     @StateObject private var uiState = ThemeEditorUIState()
 
     public init(
         viewModel: ThemeEditorViewModel,
-        onSuggestThemes: (@MainActor () -> Void)? = nil
+        onSuggestThemes: (@MainActor () -> Void)? = nil,
+        isGeminiRoutingActive: Bool = false,
+        onOpenGeminiSettings: (@MainActor () -> Void)? = nil,
+        onFetchChannelTagsNow: (@MainActor (String) async throws -> String)? = nil,
+        onRerouteThemeWithGemini: (@MainActor (String) async throws -> String)? = nil
     ) {
         self.viewModel = viewModel
         self.onSuggestThemes = onSuggestThemes
+        self.isGeminiRoutingActive = isGeminiRoutingActive
+        self.onOpenGeminiSettings = onOpenGeminiSettings
+        self.onFetchChannelTagsNow = onFetchChannelTagsNow
+        self.onRerouteThemeWithGemini = onRerouteThemeWithGemini
     }
 
     public var body: some View {
@@ -441,6 +466,8 @@ public struct ThemesAndChannelsView: View {
                     VStack(alignment: .leading, spacing: 18) {
                         identityAndAppearanceCard
                         durationAndAudioCard(for: selectedTheme)
+                        topicTagsCard(for: selectedTheme)
+                        aiRoutingInstructionsCard(for: selectedTheme)
                         discoveryQueriesCard(for: selectedTheme)
                         keywordRulesCard
                         subscribedChannelsCard
@@ -780,6 +807,273 @@ public struct ThemesAndChannelsView: View {
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private func topicTagsCard(for theme: Theme) -> some View {
+        if !SpecialThemeIDs.isExcludedFromSmartTopicRouting(theme.themeId) {
+            sectionCard(title: "Topic Tags (Zero-Quota YouTube Feeds)", systemImage: "number") {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Add hashtags or topic phrases (e.g. #aviation, bodycam analysis, retro hardware) to pull quality YouTube videos for this channel at 0 Search API quota and match personalized YouTube Home topic chips.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(BroadcastTheme.textSecondary)
+
+                    HStack(spacing: 8) {
+                        TextField("Add tag or comma-separated tags (e.g. #woodworking, maker build)", text: $uiState.newTopicTag)
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit {
+                                addDraftTopicTags(for: theme)
+                            }
+
+                        Button("Add Tag") {
+                            addDraftTopicTags(for: theme)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(Color(hex: "#14B8A6"))
+                        .disabled(uiState.newTopicTag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+
+                    if uiState.draftTopicTags.isEmpty {
+                        HStack(spacing: 8) {
+                            Text("No custom tags yet.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(BroadcastTheme.textMuted)
+                            let starterTags = StarterThemesCatalog.defaultTopicTags(forThemeId: theme.themeId)
+                            if !starterTags.isEmpty {
+                                Button("Add Starter Tags") {
+                                    uiState.draftTopicTags = Theme.normalizeTopicTags(starterTags)
+                                    let updated = uiState.buildTheme(updating: theme)
+                                    Task { await viewModel.saveTheme(updated) }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+                    } else {
+                        LazyVGrid(
+                            columns: [GridItem(.adaptive(minimum: 115, maximum: 220), spacing: 6)],
+                            alignment: .leading,
+                            spacing: 6
+                        ) {
+                            ForEach(Array(uiState.draftTopicTags.enumerated()), id: \.offset) { index, tag in
+                                HStack(spacing: 5) {
+                                    Image(systemName: tag.hasPrefix("#") ? "number" : "tag.fill")
+                                        .font(.system(size: 9.5, weight: .bold))
+                                        .foregroundStyle(Color(hex: "#14B8A6"))
+                                    Text(tag)
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(BroadcastTheme.textPrimary)
+                                        .lineLimit(1)
+                                    Spacer(minLength: 2)
+                                    Button {
+                                        removeDraftTopicTag(at: index, for: theme)
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(BroadcastTheme.textMuted)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("Remove Tag")
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(Color(hex: "#14B8A6").opacity(0.12), in: Capsule())
+                                .overlay(
+                                    Capsule()
+                                        .strokeBorder(Color(hex: "#14B8A6").opacity(0.32), lineWidth: 1)
+                                )
+                            }
+                        }
+                    }
+
+                    if let onFetchTags = onFetchChannelTagsNow {
+                        HStack(spacing: 8) {
+                            if let feedback = uiState.channelTagFeedback {
+                                Text(feedback)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(Color(hex: "#2ECC71"))
+                                    .lineLimit(2)
+                            } else {
+                                Text("\(uiState.draftTopicTags.count) / \(ConfigConstants.maxTopicTagsPerTheme) tags")
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundStyle(BroadcastTheme.textMuted)
+                            }
+                            Spacer()
+                            Button {
+                                let targetId = theme.themeId
+                                Task {
+                                    uiState.isFetchingChannelTags = true
+                                    uiState.channelTagFeedback = nil
+                                    defer { uiState.isFetchingChannelTags = false }
+                                    do {
+                                        if uiState.hasUnsavedChanges(comparedTo: theme) {
+                                            await viewModel.saveTheme(uiState.buildTheme(updating: theme))
+                                        }
+                                        uiState.channelTagFeedback = try await onFetchTags(targetId)
+                                    } catch {
+                                        uiState.channelTagFeedback = error.localizedDescription
+                                    }
+                                }
+                            } label: {
+                                if uiState.isFetchingChannelTags {
+                                    HStack(spacing: 5) {
+                                        ProgressView().controlSize(.mini)
+                                        Text("Fetching Tags…")
+                                    }
+                                } else {
+                                    Label("Fetch Tag Videos Now", systemImage: "arrow.down.circle")
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(uiState.isFetchingChannelTags || (uiState.draftTopicTags.isEmpty && theme.discoveryQueries.isEmpty))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func aiRoutingInstructionsCard(for theme: Theme) -> some View {
+        if !SpecialThemeIDs.isExcludedFromSmartTopicRouting(theme.themeId) {
+            let maxLen = ConfigConstants.geminiMaxRoutingInstructionsLength
+            let charCount = uiState.draftRoutingInstructions.count
+            let starterHint = StarterThemesCatalog.defaultRoutingInstructions(forThemeId: theme.themeId)
+
+            sectionCard(title: "AI Routing Description & Rules (Optional)", systemImage: "sparkles") {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(isGeminiRoutingActive ? Color(hex: "#38BDF8") : BroadcastTheme.textMuted)
+                                .frame(width: 7, height: 7)
+                            Text(isGeminiRoutingActive ? "Gemini Decisions Active" : "Optional • Gemini Decisions Off")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(isGeminiRoutingActive ? Color(hex: "#38BDF8") : BroadcastTheme.textMuted)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(
+                            (isGeminiRoutingActive ? Color(hex: "#38BDF8") : BroadcastTheme.textMuted).opacity(0.14),
+                            in: Capsule()
+                        )
+
+                        Spacer()
+
+                        if !isGeminiRoutingActive, let onOpenGeminiSettings {
+                            Button("Configure Gemini…") {
+                                onOpenGeminiSettings()
+                            }
+                            .buttonStyle(.link)
+                            .font(.system(size: 11, weight: .medium))
+                        }
+                    }
+
+                    ZStack(alignment: .topLeading) {
+                        TextEditor(text: $uiState.draftRoutingInstructions)
+                            .font(.system(size: 12))
+                            .foregroundStyle(BroadcastTheme.textPrimary)
+                            .scrollContentBackground(.hidden)
+                            .frame(minHeight: 72, maxHeight: 108)
+                            .padding(6)
+                            .background(BroadcastTheme.surfaceBackground, in: RoundedRectangle(cornerRadius: 7))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 7)
+                                    .strokeBorder(BroadcastTheme.hairlineBorder, lineWidth: 1)
+                            )
+
+                        if uiState.draftRoutingInstructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Text("Describe what belongs on this channel and what to exclude (e.g., \"Long-form police bodycam & interrogation breakdowns; exclude true-crime podcasts and short clips\").")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(BroadcastTheme.textMuted)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 12)
+                                .allowsHitTesting(false)
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        Text("\(charCount) / \(maxLen)")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(charCount > maxLen ? BroadcastTheme.liveRed : (charCount >= maxLen - 80 ? BroadcastTheme.premiumGold : BroadcastTheme.textMuted))
+
+                        if let starterHint, uiState.draftRoutingInstructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Button("Use Starter Hint") {
+                                uiState.draftRoutingInstructions = starterHint
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+
+                        if !uiState.draftRoutingInstructions.isEmpty {
+                            Button("Clear") {
+                                uiState.draftRoutingInstructions = ""
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+
+                        Spacer()
+
+                        if let feedback = uiState.geminiRerouteFeedback {
+                            Text(feedback)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(Color(hex: "#38BDF8"))
+                                .lineLimit(1)
+                        }
+
+                        if isGeminiRoutingActive, let onReroute = onRerouteThemeWithGemini {
+                            Button {
+                                let targetId = theme.themeId
+                                Task {
+                                    uiState.isReroutingChannelWithGemini = true
+                                    uiState.geminiRerouteFeedback = nil
+                                    defer { uiState.isReroutingChannelWithGemini = false }
+                                    do {
+                                        if uiState.hasUnsavedChanges(comparedTo: theme) {
+                                            await viewModel.saveTheme(uiState.buildTheme(updating: theme))
+                                        }
+                                        uiState.geminiRerouteFeedback = try await onReroute(targetId)
+                                    } catch {
+                                        uiState.geminiRerouteFeedback = error.localizedDescription
+                                    }
+                                }
+                            } label: {
+                                if uiState.isReroutingChannelWithGemini {
+                                    HStack(spacing: 5) {
+                                        ProgressView().controlSize(.mini)
+                                        Text("Routing…")
+                                    }
+                                } else {
+                                    Label("Re-route Channel with Gemini", systemImage: "sparkles")
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(uiState.isReroutingChannelWithGemini)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func addDraftTopicTags(for theme: Theme) {
+        let rawParts = uiState.newTopicTag
+            .split(separator: ",")
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !rawParts.isEmpty else { return }
+        uiState.draftTopicTags = Theme.normalizeTopicTags(uiState.draftTopicTags + rawParts)
+        uiState.newTopicTag = ""
+        let updated = uiState.buildTheme(updating: theme)
+        Task { await viewModel.saveTheme(updated) }
+    }
+
+    private func removeDraftTopicTag(at index: Int, for theme: Theme) {
+        guard uiState.draftTopicTags.indices.contains(index) else { return }
+        uiState.draftTopicTags.remove(at: index)
+        let updated = uiState.buildTheme(updating: theme)
+        Task { await viewModel.saveTheme(updated) }
     }
 
     private var keywordRulesCard: some View {

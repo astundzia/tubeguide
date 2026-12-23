@@ -52,6 +52,8 @@ public struct Theme: Sendable, Codable, Equatable, Hashable, Identifiable {
     public var maxDurationSec: Int
     public var allowShorts: Bool
     public var discoveryQueries: [String]
+    public var topicTags: [String]
+    public var routingInstructions: String?
     public var sortOrder: Int
 
     public init(
@@ -65,6 +67,8 @@ public struct Theme: Sendable, Codable, Equatable, Hashable, Identifiable {
         maxDurationSec: Int = 7200,
         allowShorts: Bool = false,
         discoveryQueries: [String] = [],
+        topicTags: [String] = [],
+        routingInstructions: String? = nil,
         sortOrder: Int = 0
     ) {
         self.themeId = themeId
@@ -77,7 +81,99 @@ public struct Theme: Sendable, Codable, Equatable, Hashable, Identifiable {
         self.maxDurationSec = maxDurationSec
         self.allowShorts = allowShorts
         self.discoveryQueries = discoveryQueries
+        self.topicTags = Self.normalizeTopicTags(topicTags)
+        self.routingInstructions = Self.normalizeRoutingInstructions(routingInstructions)
         self.sortOrder = sortOrder
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case themeId
+        case channelNumber
+        case name
+        case colorHex
+        case iconName
+        case isActive
+        case minDurationSec
+        case maxDurationSec
+        case allowShorts
+        case discoveryQueries
+        case topicTags
+        case routingInstructions
+        case sortOrder
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.themeId = try container.decode(String.self, forKey: .themeId)
+        self.channelNumber = try container.decode(Int.self, forKey: .channelNumber)
+        self.name = try container.decode(String.self, forKey: .name)
+        self.colorHex = try container.decode(String.self, forKey: .colorHex)
+        self.iconName = try container.decode(String.self, forKey: .iconName)
+        self.isActive = try container.decode(Bool.self, forKey: .isActive)
+        self.minDurationSec = try container.decode(Int.self, forKey: .minDurationSec)
+        self.maxDurationSec = try container.decode(Int.self, forKey: .maxDurationSec)
+        self.allowShorts = try container.decode(Bool.self, forKey: .allowShorts)
+        self.discoveryQueries = try container.decodeIfPresent([String].self, forKey: .discoveryQueries) ?? []
+        let rawTags = try container.decodeIfPresent([String].self, forKey: .topicTags) ?? []
+        self.topicTags = Self.normalizeTopicTags(rawTags)
+        let rawInstructions = try container.decodeIfPresent(String.self, forKey: .routingInstructions)
+        self.routingInstructions = Self.normalizeRoutingInstructions(rawInstructions)
+        self.sortOrder = try container.decode(Int.self, forKey: .sortOrder)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(themeId, forKey: .themeId)
+        try container.encode(channelNumber, forKey: .channelNumber)
+        try container.encode(name, forKey: .name)
+        try container.encode(colorHex, forKey: .colorHex)
+        try container.encode(iconName, forKey: .iconName)
+        try container.encode(isActive, forKey: .isActive)
+        try container.encode(minDurationSec, forKey: .minDurationSec)
+        try container.encode(maxDurationSec, forKey: .maxDurationSec)
+        try container.encode(allowShorts, forKey: .allowShorts)
+        try container.encode(discoveryQueries, forKey: .discoveryQueries)
+        // Omit empty optional fields to preserve byte-identical CloudSync v1 payload hashes on untouched themes.
+        if !topicTags.isEmpty {
+            try container.encode(topicTags, forKey: .topicTags)
+        }
+        try container.encodeIfPresent(routingInstructions, forKey: .routingInstructions)
+        try container.encode(sortOrder, forKey: .sortOrder)
+    }
+
+    /// Trims, collapses whitespace, deduplicates case-insensitively, and caps per-channel topic tags.
+    public static func normalizeTopicTags(_ rawTags: [String]) -> [String] {
+        var seen: Set<String> = []
+        var result: [String] = []
+        for raw in rawTags {
+            let collapsed = raw
+                .replacingOccurrences(of: "\r", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+                .split(whereSeparator: \.isWhitespace)
+                .joined(separator: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !collapsed.isEmpty else { continue }
+            let trimmed = collapsed.count > 64 ? String(collapsed.prefix(64)) : collapsed
+            let key = trimmed.lowercased()
+            if seen.insert(key).inserted {
+                result.append(trimmed)
+                if result.count >= ConfigConstants.maxTopicTagsPerTheme {
+                    break
+                }
+            }
+        }
+        return result
+    }
+
+    /// Normalizes custom AI routing guidance, returning `nil` for blank strings and clamping length.
+    public static func normalizeRoutingInstructions(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.count > ConfigConstants.geminiMaxRoutingInstructionsLength {
+            return String(trimmed.prefix(ConfigConstants.geminiMaxRoutingInstructionsLength))
+        }
+        return trimmed
     }
 
     public var formattedChannelNumber: String {
@@ -515,6 +611,14 @@ public struct EPGSlot: Sendable, Codable, Equatable, Hashable, Identifiable {
     }
 }
 
+public enum SlotProvenanceStyle: String, Sendable, Codable, Hashable {
+    case feedSignal = "feed_signal"
+    case tagFeed = "tag_feed"
+    case localSmartMatch = "local_smart_match"
+    case geminiDecision = "gemini_decision"
+    case recentUpload = "recent_upload"
+}
+
 public struct EnrichedEPGSlot: Sendable, Codable, Equatable, Hashable, Identifiable {
     public var id: String { "\(slot.themeId)-\(slot.startTime)-\(slot.videoId)" }
     public var slot: EPGSlot
@@ -523,6 +627,7 @@ public struct EnrichedEPGSlot: Sendable, Codable, Equatable, Hashable, Identifia
     public var segments: [SponsorSegment]
     public var provenanceBadge: String?
     public var provenanceDetail: String?
+    public var provenanceStyle: SlotProvenanceStyle?
 
     public init(
         slot: EPGSlot,
@@ -530,7 +635,8 @@ public struct EnrichedEPGSlot: Sendable, Codable, Equatable, Hashable, Identifia
         channel: Channel,
         segments: [SponsorSegment] = [],
         provenanceBadge: String? = nil,
-        provenanceDetail: String? = nil
+        provenanceDetail: String? = nil,
+        provenanceStyle: SlotProvenanceStyle? = nil
     ) {
         self.slot = slot
         self.video = video
@@ -538,6 +644,7 @@ public struct EnrichedEPGSlot: Sendable, Codable, Equatable, Hashable, Identifia
         self.segments = segments
         self.provenanceBadge = provenanceBadge
         self.provenanceDetail = provenanceDetail
+        self.provenanceStyle = provenanceStyle
     }
 }
 
@@ -781,6 +888,15 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
     public var autoRouteFeedVideosToThemes: Bool
     public var personalizationStrength: Double
     public var pollImplicitFavoriteCreators: Bool
+    /// Strictly optional: OFF by default. Never stores the API key (key stays local in `GeminiAPIKeyStore`).
+    public var geminiDecisionsEnabled: Bool
+    public var geminiDecisionsModel: String
+    public var geminiRoutingMode: GeminiRoutingMode
+    public var geminiMinProbability: Double
+    public var geminiQualityFilterEnabled: Bool
+    public var geminiIncludeThumbnails: Bool
+    public var geminiDailyRequestBudget: Int
+    public var geminiMaxCandidatesPerRun: Int
 
     /// Default end-screen skip lead time in milliseconds (400 ms trims only the final fraction of a second).
     public static let defaultSkipEndScreenLeadMs: Int = 400
@@ -830,7 +946,15 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
         harvestUpNextRecommendations: Bool = true,
         autoRouteFeedVideosToThemes: Bool = true,
         personalizationStrength: Double = 0.70,
-        pollImplicitFavoriteCreators: Bool = true
+        pollImplicitFavoriteCreators: Bool = true,
+        geminiDecisionsEnabled: Bool = false,
+        geminiDecisionsModel: String = ConfigConstants.geminiDefaultModel,
+        geminiRoutingMode: GeminiRoutingMode = .hybrid,
+        geminiMinProbability: Double = ConfigConstants.geminiDefaultMinProbability,
+        geminiQualityFilterEnabled: Bool = true,
+        geminiIncludeThumbnails: Bool = false,
+        geminiDailyRequestBudget: Int = ConfigConstants.geminiDefaultDailyRequestBudget,
+        geminiMaxCandidatesPerRun: Int = ConfigConstants.geminiDefaultMaxCandidatesPerRun
     ) {
         self.doNotReplayWatched = doNotReplayWatched
         self.recordWatchHistory = recordWatchHistory
@@ -878,6 +1002,16 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
         let safePersonalization = personalizationStrength.isFinite ? personalizationStrength : 0.70
         self.personalizationStrength = min(1.0, max(0.0, safePersonalization))
         self.pollImplicitFavoriteCreators = pollImplicitFavoriteCreators
+        self.geminiDecisionsEnabled = geminiDecisionsEnabled
+        let trimmedModel = geminiDecisionsModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.geminiDecisionsModel = trimmedModel.isEmpty ? ConfigConstants.geminiDefaultModel : trimmedModel
+        self.geminiRoutingMode = geminiRoutingMode
+        let safeGeminiProb = geminiMinProbability.isFinite ? geminiMinProbability : ConfigConstants.geminiDefaultMinProbability
+        self.geminiMinProbability = min(0.95, max(0.50, safeGeminiProb))
+        self.geminiQualityFilterEnabled = geminiQualityFilterEnabled
+        self.geminiIncludeThumbnails = geminiIncludeThumbnails
+        self.geminiDailyRequestBudget = min(5_000, max(10, geminiDailyRequestBudget))
+        self.geminiMaxCandidatesPerRun = min(200, max(10, geminiMaxCandidatesPerRun))
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -913,6 +1047,14 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
         case autoRouteFeedVideosToThemes
         case personalizationStrength
         case pollImplicitFavoriteCreators
+        case geminiDecisionsEnabled
+        case geminiDecisionsModel
+        case geminiRoutingMode
+        case geminiMinProbability
+        case geminiQualityFilterEnabled
+        case geminiIncludeThumbnails
+        case geminiDailyRequestBudget
+        case geminiMaxCandidatesPerRun
     }
 
     private static func decodeLossyEnum<E: RawRepresentable>(
@@ -1059,6 +1201,24 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
             ? min(1.0, max(0.0, rawPersonalization))
             : defaults.personalizationStrength
         self.pollImplicitFavoriteCreators = try container.decodeIfPresent(Bool.self, forKey: .pollImplicitFavoriteCreators) ?? defaults.pollImplicitFavoriteCreators
+        self.geminiDecisionsEnabled = try container.decodeIfPresent(Bool.self, forKey: .geminiDecisionsEnabled) ?? defaults.geminiDecisionsEnabled
+        let rawModel = (try container.decodeIfPresent(String.self, forKey: .geminiDecisionsModel) ?? defaults.geminiDecisionsModel)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.geminiDecisionsModel = rawModel.isEmpty ? defaults.geminiDecisionsModel : rawModel
+        self.geminiRoutingMode = Self.decodeLossyEnum(
+            GeminiRoutingMode.self,
+            from: container,
+            forKey: .geminiRoutingMode,
+            default: defaults.geminiRoutingMode
+        )
+        let rawGeminiProb = try container.decodeIfPresent(Double.self, forKey: .geminiMinProbability) ?? defaults.geminiMinProbability
+        self.geminiMinProbability = rawGeminiProb.isFinite ? min(0.95, max(0.50, rawGeminiProb)) : defaults.geminiMinProbability
+        self.geminiQualityFilterEnabled = try container.decodeIfPresent(Bool.self, forKey: .geminiQualityFilterEnabled) ?? defaults.geminiQualityFilterEnabled
+        self.geminiIncludeThumbnails = try container.decodeIfPresent(Bool.self, forKey: .geminiIncludeThumbnails) ?? defaults.geminiIncludeThumbnails
+        let rawGeminiBudget = try container.decodeIfPresent(Int.self, forKey: .geminiDailyRequestBudget) ?? defaults.geminiDailyRequestBudget
+        self.geminiDailyRequestBudget = min(5_000, max(10, rawGeminiBudget))
+        let rawGeminiMaxCandidates = try container.decodeIfPresent(Int.self, forKey: .geminiMaxCandidatesPerRun) ?? defaults.geminiMaxCandidatesPerRun
+        self.geminiMaxCandidatesPerRun = min(200, max(10, rawGeminiMaxCandidates))
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -1105,6 +1265,14 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
         try container.encode(autoRouteFeedVideosToThemes, forKey: .autoRouteFeedVideosToThemes)
         try container.encode(personalizationStrength, forKey: .personalizationStrength)
         try container.encode(pollImplicitFavoriteCreators, forKey: .pollImplicitFavoriteCreators)
+        try container.encode(geminiDecisionsEnabled, forKey: .geminiDecisionsEnabled)
+        try container.encode(geminiDecisionsModel, forKey: .geminiDecisionsModel)
+        try container.encode(geminiRoutingMode, forKey: .geminiRoutingMode)
+        try container.encode(geminiMinProbability, forKey: .geminiMinProbability)
+        try container.encode(geminiQualityFilterEnabled, forKey: .geminiQualityFilterEnabled)
+        try container.encode(geminiIncludeThumbnails, forKey: .geminiIncludeThumbnails)
+        try container.encode(geminiDailyRequestBudget, forKey: .geminiDailyRequestBudget)
+        try container.encode(geminiMaxCandidatesPerRun, forKey: .geminiMaxCandidatesPerRun)
     }
 
     public func effectiveAudioMode(for themeId: String?) -> AudioNormalizationMode {

@@ -166,6 +166,64 @@ public struct RemoteAPISettingsSnapshot: Sendable, Equatable {
     }
 }
 
+// MARK: - Gemini Decisions Settings Snapshot
+
+/// Read-only snapshot of optional local Google Gemini Decisions API state injected into `SettingsRootView`.
+public struct GeminiRoutingSettingsSnapshot: Sendable, Equatable {
+    public var hasAPIKey: Bool
+    public var maskedAPIKey: String?
+    public var keySourceLabel: String
+    public var isRoutingInProgress: Bool
+    public var isAuthInvalidated: Bool
+    public var lastRunAt: Int?
+    public var lastSummary: String?
+    public var lastError: String?
+    public var requestsUsedToday: Int
+    public var dailyRequestBudget: Int
+    public var inputTokensToday: Int
+    public var cachedTokensToday: Int
+    public var cacheHitsToday: Int
+    public var dateKey: String
+    public var cachedDecisionCount: Int
+    public var activeGeminiRoutedCount: Int
+
+    public init(
+        hasAPIKey: Bool = false,
+        maskedAPIKey: String? = nil,
+        keySourceLabel: String = "Not Configured",
+        isRoutingInProgress: Bool = false,
+        isAuthInvalidated: Bool = false,
+        lastRunAt: Int? = nil,
+        lastSummary: String? = nil,
+        lastError: String? = nil,
+        requestsUsedToday: Int = 0,
+        dailyRequestBudget: Int = ConfigConstants.geminiDefaultDailyRequestBudget,
+        inputTokensToday: Int = 0,
+        cachedTokensToday: Int = 0,
+        cacheHitsToday: Int = 0,
+        dateKey: String = "",
+        cachedDecisionCount: Int = 0,
+        activeGeminiRoutedCount: Int = 0
+    ) {
+        self.hasAPIKey = hasAPIKey
+        self.maskedAPIKey = maskedAPIKey
+        self.keySourceLabel = keySourceLabel
+        self.isRoutingInProgress = isRoutingInProgress
+        self.isAuthInvalidated = isAuthInvalidated
+        self.lastRunAt = lastRunAt
+        self.lastSummary = lastSummary
+        self.lastError = lastError
+        self.requestsUsedToday = max(0, requestsUsedToday)
+        self.dailyRequestBudget = max(1, dailyRequestBudget)
+        self.inputTokensToday = max(0, inputTokensToday)
+        self.cachedTokensToday = max(0, cachedTokensToday)
+        self.cacheHitsToday = max(0, cacheHitsToday)
+        self.dateKey = dateKey
+        self.cachedDecisionCount = max(0, cachedDecisionCount)
+        self.activeGeminiRoutedCount = max(0, activeGeminiRoutedCount)
+    }
+}
+
 // MARK: - Account & Sync Injected Context
 
 /// Injected OAuth, history-sync, remote API, and file-panel hooks for `SettingsRootView`.
@@ -209,6 +267,12 @@ public struct SettingsAccountContext {
     public var nativeAudioEngineIsUnavailable: Bool
     public var nativeAudioEngineNeedsPermission: Bool
     public var onRetryNativeAudioEngine: (@MainActor () -> Void)?
+    public var gemini: GeminiRoutingSettingsSnapshot?
+    public var onSaveGeminiAPIKey: (@MainActor (String) async throws -> Void)?
+    public var onClearGeminiAPIKey: (@MainActor () async throws -> Void)?
+    public var onTestGeminiConnection: (@MainActor (_ candidateKey: String?, _ model: String) async throws -> String)?
+    public var onRerouteWithGeminiNow: (@MainActor () async throws -> String)?
+    public var onClearGeminiCache: (@MainActor () async throws -> Int)?
 
     public init(
         oauthClientID: String? = nil,
@@ -248,7 +312,13 @@ public struct SettingsAccountContext {
         nativeAudioEngineIsHealthyActive: Bool = false,
         nativeAudioEngineIsUnavailable: Bool = false,
         nativeAudioEngineNeedsPermission: Bool = false,
-        onRetryNativeAudioEngine: (@MainActor () -> Void)? = nil
+        onRetryNativeAudioEngine: (@MainActor () -> Void)? = nil,
+        gemini: GeminiRoutingSettingsSnapshot? = nil,
+        onSaveGeminiAPIKey: (@MainActor (String) async throws -> Void)? = nil,
+        onClearGeminiAPIKey: (@MainActor () async throws -> Void)? = nil,
+        onTestGeminiConnection: (@MainActor (_ candidateKey: String?, _ model: String) async throws -> String)? = nil,
+        onRerouteWithGeminiNow: (@MainActor () async throws -> String)? = nil,
+        onClearGeminiCache: (@MainActor () async throws -> Int)? = nil
     ) {
         self.oauthClientID = oauthClientID
         self.isOAuthSignedIn = isOAuthSignedIn
@@ -288,6 +358,12 @@ public struct SettingsAccountContext {
         self.nativeAudioEngineIsUnavailable = nativeAudioEngineIsUnavailable
         self.nativeAudioEngineNeedsPermission = nativeAudioEngineNeedsPermission
         self.onRetryNativeAudioEngine = onRetryNativeAudioEngine
+        self.gemini = gemini
+        self.onSaveGeminiAPIKey = onSaveGeminiAPIKey
+        self.onClearGeminiAPIKey = onClearGeminiAPIKey
+        self.onTestGeminiConnection = onTestGeminiConnection
+        self.onRerouteWithGeminiNow = onRerouteWithGeminiNow
+        self.onClearGeminiCache = onClearGeminiCache
     }
 
     public var hasConfiguredClientID: Bool {
@@ -331,6 +407,15 @@ final class SettingsRootUIState: ObservableObject {
     @Published var draftRemoteAPIPort: String = "17842"
     @Published var copiedRemoteToken: Bool = false
     @Published var copiedRemoteCurl: Bool = false
+    @Published var isEditingGeminiAPIKey: Bool = false
+    @Published var draftGeminiAPIKey: String = ""
+    @Published var isSavingGeminiKey: Bool = false
+    @Published var isTestingGeminiKey: Bool = false
+    @Published var geminiTestFeedback: String?
+    @Published var geminiTestError: String?
+    @Published var isReroutingWithGemini: Bool = false
+    @Published var geminiActionFeedback: String?
+    @Published var isClearingGeminiCache: Bool = false
 
     func isSectionExpanded(id: String, isCompleted: Bool) -> Bool {
         !isCompleted || expandedCompletedSections.contains(id)
@@ -1198,9 +1283,10 @@ public struct SettingsRootView: View {
                                         .lineLimit(2)
                                 } else {
                                     let status = uiState.feedSyncStatus
+                                    let tagSuffix = status.tagFeedCount > 0 ? " • Tags: \(status.tagFeedCount)" : ""
                                     let countsText = status.totalSyncedFeedVideos > 0
-                                        ? "Home: \(status.homeFeedCount) • Subs: \(status.subscriptionsFeedCount) • Watch Later: \(status.watchLaterCount) • Smart-routed: \(status.routedVideoCount)"
-                                        : "Pulls your YouTube Home, Subscriptions, and Watch Later feeds right now."
+                                        ? "Home: \(status.homeFeedCount) • Subs: \(status.subscriptionsFeedCount) • Watch Later: \(status.watchLaterCount)\(tagSuffix) • Routed: \(status.routedVideoCount)"
+                                        : "Pulls your YouTube Home, Subscriptions, Watch Later, and Channel Tag feeds right now."
                                     Text(countsText)
                                         .font(.system(size: 11))
                                         .foregroundStyle(BroadcastTheme.textSecondary)
@@ -1243,7 +1329,482 @@ public struct SettingsRootView: View {
                 }
             }
 
+            geminiDecisionsRoutingCard
+
             blockedAndMutedChannelsCard
+        }
+    }
+
+    @ViewBuilder
+    private var geminiDecisionsRoutingCard: some View {
+        let geminiSnapshot = accountContext.gemini ?? GeminiRoutingSettingsSnapshot()
+        let enabledBinding = settingBinding(\.geminiDecisionsEnabled)
+        let modelBinding = settingBinding(\.geminiDecisionsModel)
+        let modeBinding = settingBinding(\.geminiRoutingMode)
+        let qualityFilterBinding = settingBinding(\.geminiQualityFilterEnabled)
+        let thumbnailsBinding = settingBinding(\.geminiIncludeThumbnails)
+        let dailyBudgetBinding = settingBinding(\.geminiDailyRequestBudget)
+        let maxCandidatesBinding = settingBinding(\.geminiMaxCandidatesPerRun)
+        let minProbPercent = Int((viewModel.settings.geminiMinProbability * 100.0).rounded())
+        let minProbBinding = Binding<Double>(
+            get: { (viewModel.settings.geminiMinProbability * 100.0).rounded() },
+            set: { newPct in
+                let clamped = min(0.95, max(0.50, newPct / 100.0))
+                guard abs(viewModel.settings.geminiMinProbability - clamped) > 0.001 else { return }
+                autoSaveSetting { $0.geminiMinProbability = clamped }
+            }
+        )
+        let controlsActive = viewModel.settings.geminiDecisionsEnabled && geminiSnapshot.hasAPIKey
+
+        let statusIndicator: (color: Color, label: String) = {
+            if geminiSnapshot.isRoutingInProgress || uiState.isReroutingWithGemini {
+                return (Color(hex: "#38BDF8"), "Routing…")
+            }
+            if !viewModel.settings.geminiDecisionsEnabled {
+                return (BroadcastTheme.textMuted, "Off (Optional)")
+            }
+            if !geminiSnapshot.hasAPIKey {
+                return (BroadcastTheme.premiumGold, "API Key Needed on This Mac")
+            }
+            if geminiSnapshot.isAuthInvalidated {
+                return (BroadcastTheme.liveRed, "API Key Rejected")
+            }
+            if geminiSnapshot.requestsUsedToday >= viewModel.settings.geminiDailyRequestBudget {
+                return (BroadcastTheme.premiumGold, "Daily Budget Reached")
+            }
+            return (Color(hex: "#2ECC71"), "Ready • \(geminiSnapshot.keySourceLabel)")
+        }()
+
+        settingsCard(title: "AI Topic Routing (Google Gemini Decisions — Optional)", systemImage: "sparkles.rectangle.stack") {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(statusIndicator.color)
+                        .frame(width: 8, height: 8)
+                    Text(statusIndicator.label)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(statusIndicator.color)
+                    Spacer()
+                    Text("0 Output Tokens • $0.10 / 1M Input")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(BroadcastTheme.textMuted)
+                }
+
+                Toggle(isOn: enabledBinding) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Use Google Gemini Decisions API for channel routing")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(BroadcastTheme.textPrimary)
+                        Text("Optional calibrated classification for borderline/unrouted Home, Topic Chip, Tag, and Up Next videos. Stays completely off unless enabled here with your own local API key.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(BroadcastTheme.textSecondary)
+                    }
+                }
+                .toggleStyle(.switch)
+
+                if viewModel.settings.geminiDecisionsEnabled && !viewModel.settings.autoRouteFeedVideosToThemes {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(BroadcastTheme.premiumGold)
+                        Text("Turn on \"Auto-route feed videos into matching themed channels\" above for Gemini routing to run.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(BroadcastTheme.premiumGold)
+                    }
+                }
+
+                if viewModel.settings.geminiDecisionsEnabled || uiState.isEditingGeminiAPIKey || geminiSnapshot.hasAPIKey {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "hand.raised.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Color(hex: "#F39C12"))
+                            .padding(.top, 2)
+                        Text("Optional third-party API: Candidate video titles, channel names, tags, short descriptions, and your channel routing descriptions are sent to Google's Gemini Decisions API (generativelanguage.googleapis.com) using your own key. Enabling thumbnail analysis also sends thumbnails. Your API key is stored locally only and is never synced to iCloud or included in database backups.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(BroadcastTheme.textSecondary)
+                    }
+                    .padding(10)
+                    .background(Color(hex: "#F39C12").opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .strokeBorder(Color(hex: "#F39C12").opacity(0.32), lineWidth: 1)
+                    )
+                }
+
+                Divider().overlay(BroadcastTheme.hairlineBorder)
+
+                // Local API Key Management
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("GEMINI API KEY (LOCAL ONLY — NEVER SYNCED TO ICLOUD)")
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .foregroundStyle(BroadcastTheme.textMuted)
+                        Spacer()
+                        if let studioURL = URL(string: "https://aistudio.google.com/apikey") {
+                            Link("Get API Key…", destination: studioURL)
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                    }
+
+                    if geminiSnapshot.hasAPIKey && !uiState.isEditingGeminiAPIKey {
+                        HStack(spacing: 8) {
+                            Text(geminiSnapshot.maskedAPIKey ?? "••••")
+                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(BroadcastTheme.textPrimary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(BroadcastTheme.surfaceBackground, in: RoundedRectangle(cornerRadius: 6))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .strokeBorder(BroadcastTheme.hairlineBorder, lineWidth: 1)
+                                )
+
+                            Text(geminiSnapshot.keySourceLabel)
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(BroadcastTheme.textSecondary)
+
+                            Spacer()
+
+                            Button("Change Key") {
+                                uiState.draftGeminiAPIKey = ""
+                                uiState.geminiTestFeedback = nil
+                                uiState.geminiTestError = nil
+                                uiState.isEditingGeminiAPIKey = true
+                            }
+                            .buttonStyle(.bordered)
+
+                            if let onTest = accountContext.onTestGeminiConnection {
+                                Button {
+                                    Task {
+                                        uiState.isTestingGeminiKey = true
+                                        uiState.geminiTestFeedback = nil
+                                        uiState.geminiTestError = nil
+                                        defer { uiState.isTestingGeminiKey = false }
+                                        do {
+                                            uiState.geminiTestFeedback = try await onTest(nil, viewModel.settings.geminiDecisionsModel)
+                                        } catch {
+                                            uiState.geminiTestError = error.localizedDescription
+                                        }
+                                    }
+                                } label: {
+                                    if uiState.isTestingGeminiKey {
+                                        ProgressView().controlSize(.mini)
+                                    } else {
+                                        Text("Test Connection")
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .disabled(uiState.isTestingGeminiKey)
+                            }
+
+                            if let onClear = accountContext.onClearGeminiAPIKey {
+                                Button("Clear Key", role: .destructive) {
+                                    Task {
+                                        uiState.geminiTestFeedback = nil
+                                        uiState.geminiTestError = nil
+                                        do {
+                                            try await onClear()
+                                            uiState.geminiTestFeedback = "Removed local Gemini API key."
+                                        } catch {
+                                            uiState.geminiTestError = error.localizedDescription
+                                        }
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                        }
+                    } else {
+                        HStack(spacing: 8) {
+                            SecureField("Paste Gemini API key (AIza…)", text: $uiState.draftGeminiAPIKey)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 12, design: .monospaced))
+
+                            if let onSave = accountContext.onSaveGeminiAPIKey {
+                                Button("Save Key") {
+                                    let candidate = uiState.draftGeminiAPIKey
+                                    Task {
+                                        uiState.isSavingGeminiKey = true
+                                        uiState.geminiTestFeedback = nil
+                                        uiState.geminiTestError = nil
+                                        defer { uiState.isSavingGeminiKey = false }
+                                        do {
+                                            try await onSave(candidate)
+                                            uiState.draftGeminiAPIKey = ""
+                                            uiState.isEditingGeminiAPIKey = false
+                                            uiState.geminiTestFeedback = "Saved Gemini API key locally."
+                                        } catch {
+                                            uiState.geminiTestError = error.localizedDescription
+                                        }
+                                    }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(BroadcastTheme.accentBlue)
+                                .disabled(uiState.draftGeminiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || uiState.isSavingGeminiKey)
+                            }
+
+                            if let onTest = accountContext.onTestGeminiConnection {
+                                Button {
+                                    let candidate = uiState.draftGeminiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    Task {
+                                        uiState.isTestingGeminiKey = true
+                                        uiState.geminiTestFeedback = nil
+                                        uiState.geminiTestError = nil
+                                        defer { uiState.isTestingGeminiKey = false }
+                                        do {
+                                            uiState.geminiTestFeedback = try await onTest(
+                                                candidate.isEmpty ? nil : candidate,
+                                                viewModel.settings.geminiDecisionsModel
+                                            )
+                                        } catch {
+                                            uiState.geminiTestError = error.localizedDescription
+                                        }
+                                    }
+                                } label: {
+                                    if uiState.isTestingGeminiKey {
+                                        ProgressView().controlSize(.mini)
+                                    } else {
+                                        Text("Test")
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .disabled(uiState.draftGeminiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || uiState.isTestingGeminiKey)
+                            }
+
+                            if uiState.isEditingGeminiAPIKey {
+                                Button("Cancel") {
+                                    uiState.draftGeminiAPIKey = ""
+                                    uiState.isEditingGeminiAPIKey = false
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                        }
+                    }
+
+                    if let okMsg = uiState.geminiTestFeedback {
+                        Text(okMsg)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Color(hex: "#2ECC71"))
+                    }
+                    if let errMsg = uiState.geminiTestError {
+                        Text(errMsg)
+                            .font(.system(size: 11))
+                            .foregroundStyle(BroadcastTheme.liveRed)
+                    }
+                }
+
+                // Classification Controls (disabled until opt-in ON + local key present)
+                VStack(alignment: .leading, spacing: 12) {
+                    Divider().overlay(BroadcastTheme.hairlineBorder)
+
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Decision Model")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(BroadcastTheme.textPrimary)
+                            Text("Calibrated probability models (no generative text tokens).")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(BroadcastTheme.textSecondary)
+                        }
+                        Spacer()
+                        Picker("Model", selection: modelBinding) {
+                            ForEach(GeminiDecisionModel.allCases) { model in
+                                Text(model.displayName).tag(model.rawValue)
+                            }
+                            if GeminiDecisionModel(rawValue: viewModel.settings.geminiDecisionsModel) == nil {
+                                Text(viewModel.settings.geminiDecisionsModel).tag(viewModel.settings.geminiDecisionsModel)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .labelsHidden()
+                        .frame(width: 240)
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Routing Strategy")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(BroadcastTheme.textPrimary)
+                        Picker("Routing Mode", selection: modeBinding) {
+                            ForEach(GeminiRoutingMode.allCases) { mode in
+                                Text(mode.displayName).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        Text(viewModel.settings.geminiRoutingMode.subtitle)
+                            .font(.system(size: 11))
+                            .foregroundStyle(BroadcastTheme.textSecondary)
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("Minimum Match Probability")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(BroadcastTheme.textPrimary)
+                            Spacer()
+                            Text("\(minProbPercent)%")
+                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(Color(hex: "#38BDF8"))
+                        }
+                        Slider(value: minProbBinding, in: 50...95, step: 5)
+                            .tint(Color(hex: "#38BDF8"))
+                        Text("Adjusting this threshold re-filters cached Gemini probabilities immediately on Guide Rebuild (0 API calls).")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(BroadcastTheme.textSecondary)
+                    }
+
+                    Toggle(isOn: qualityFilterBinding) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Filter low-effort / clickbait tag videos (4-tier quality score)")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(BroadcastTheme.textPrimary)
+                            Text("Evaluates informational depth alongside channel fit in the exact same Decisions API forward pass for unsubscribed/tag videos.")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(BroadcastTheme.textSecondary)
+                        }
+                    }
+                    .toggleStyle(.switch)
+
+                    Toggle(isOn: thumbnailsBinding) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Include video thumbnails (Multimodal)")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(BroadcastTheme.textPrimary)
+                            Text("Sends compact JPEG thumbnails for vague titles. Increases token usage and evaluates 1 video per request.")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(BroadcastTheme.textSecondary)
+                        }
+                    }
+                    .toggleStyle(.switch)
+
+                    HStack(spacing: 16) {
+                        Stepper(value: dailyBudgetBinding, in: 10...5000, step: 25) {
+                            Text("Daily Request Cap: \(viewModel.settings.geminiDailyRequestBudget)")
+                                .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                .foregroundStyle(BroadcastTheme.textPrimary)
+                        }
+                        Spacer()
+                        Picker("Max Videos / Run", selection: maxCandidatesBinding) {
+                            Text("20 / run").tag(20)
+                            Text("40 / run").tag(40)
+                            Text("80 / run").tag(80)
+                            Text("150 / run").tag(150)
+                        }
+                        .pickerStyle(.menu)
+                        .frame(width: 130)
+                    }
+
+                    Divider().overlay(BroadcastTheme.hairlineBorder)
+
+                    let budgetMax = max(1, viewModel.settings.geminiDailyRequestBudget)
+                    let budgetFraction = min(1.0, max(0.0, Double(geminiSnapshot.requestsUsedToday) / Double(budgetMax)))
+                    let budgetSeverity: QuotaProgressMetrics.Severity = budgetFraction >= 0.90
+                        ? .critical
+                        : (budgetFraction >= 0.70 ? .warning : .normal)
+                    quotaMeterRow(
+                        label: "Gemini Decisions Today (\(geminiSnapshot.dateKey.isEmpty ? "Pacific" : geminiSnapshot.dateKey))",
+                        used: geminiSnapshot.requestsUsedToday,
+                        maximum: budgetMax,
+                        fraction: budgetFraction,
+                        severity: budgetSeverity,
+                        unitLabel: "calls"
+                    )
+
+                    HStack(spacing: 10) {
+                        summaryStatPill(
+                            title: "Input Tokens Today",
+                            value: geminiSnapshot.inputTokensToday.formatted(),
+                            tint: Color(hex: "#38BDF8")
+                        )
+                        summaryStatPill(
+                            title: "Cached Decisions",
+                            value: geminiSnapshot.cachedDecisionCount.formatted(),
+                            tint: Color(hex: "#2ECC71")
+                        )
+                        summaryStatPill(
+                            title: "Gemini-Routed",
+                            value: geminiSnapshot.activeGeminiRoutedCount.formatted(),
+                            tint: BroadcastTheme.premiumGold
+                        )
+                    }
+
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            if let feedback = uiState.geminiActionFeedback {
+                                Text(feedback)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(Color(hex: "#2ECC71"))
+                            } else if let lastErr = geminiSnapshot.lastError, !lastErr.isEmpty {
+                                Text(lastErr)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(BroadcastTheme.liveRed)
+                                    .lineLimit(2)
+                            } else if let lastSummary = geminiSnapshot.lastSummary, !lastSummary.isEmpty {
+                                Text(lastSummary)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(BroadcastTheme.textSecondary)
+                            } else {
+                                Text("Cached positive and negative decisions prevent re-evaluating unchanged videos.")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(BroadcastTheme.textMuted)
+                            }
+                            if let lastRun = geminiSnapshot.lastRunAt {
+                                Text(formattedLastSyncText(unix: lastRun))
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(BroadcastTheme.textMuted)
+                            }
+                        }
+
+                        Spacer()
+
+                        if let onClearCache = accountContext.onClearGeminiCache {
+                            Button("Clear Cache") {
+                                Task {
+                                    uiState.isClearingGeminiCache = true
+                                    defer { uiState.isClearingGeminiCache = false }
+                                    do {
+                                        let removed = try await onClearCache()
+                                        uiState.geminiActionFeedback = "Cleared \(removed) cached Gemini decision(s)."
+                                    } catch {
+                                        uiState.geminiTestError = error.localizedDescription
+                                    }
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(uiState.isClearingGeminiCache || uiState.isReroutingWithGemini)
+                        }
+
+                        if let onReroute = accountContext.onRerouteWithGeminiNow {
+                            Button {
+                                Task {
+                                    uiState.isReroutingWithGemini = true
+                                    uiState.geminiActionFeedback = nil
+                                    uiState.geminiTestError = nil
+                                    defer { uiState.isReroutingWithGemini = false }
+                                    do {
+                                        uiState.geminiActionFeedback = try await onReroute()
+                                    } catch {
+                                        uiState.geminiTestError = error.localizedDescription
+                                    }
+                                }
+                            } label: {
+                                if uiState.isReroutingWithGemini || geminiSnapshot.isRoutingInProgress {
+                                    HStack(spacing: 6) {
+                                        ProgressView().controlSize(.mini)
+                                        Text("Routing…")
+                                    }
+                                } else {
+                                    Label("Re-route with Gemini", systemImage: "sparkles")
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(Color(hex: "#0284C7"))
+                            .disabled(!controlsActive || uiState.isReroutingWithGemini || geminiSnapshot.isRoutingInProgress)
+                        }
+                    }
+                }
+                .opacity(controlsActive ? 1.0 : 0.48)
+                .disabled(!controlsActive)
+            }
         }
     }
 
@@ -2446,7 +3007,8 @@ public struct SettingsRootView: View {
         used: Int,
         maximum: Int,
         fraction: Double,
-        severity: QuotaProgressMetrics.Severity
+        severity: QuotaProgressMetrics.Severity,
+        unitLabel: String = "units"
     ) -> some View {
         let barColor: Color
         switch severity {
@@ -2461,7 +3023,7 @@ public struct SettingsRootView: View {
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(BroadcastTheme.textPrimary)
                 Spacer()
-                Text("\(used.formatted()) / \(maximum.formatted()) units")
+                Text("\(used.formatted()) / \(maximum.formatted()) \(unitLabel)")
                     .font(.system(size: 12, weight: .bold, design: .monospaced))
                     .foregroundStyle(barColor)
             }

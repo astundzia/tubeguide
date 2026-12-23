@@ -34,6 +34,7 @@ public enum VideoFeedSource: String, Sendable, Codable, CaseIterable, Hashable {
     case watchLater = "watch_later"
     case likedVideos = "liked_videos"
     case relatedUpNext = "related_up_next"
+    case channelTag = "channel_tag"
 
     public var shortBadge: String {
         switch self {
@@ -43,6 +44,7 @@ public enum VideoFeedSource: String, Sendable, Codable, CaseIterable, Hashable {
         case .watchLater: return "Watch Later"
         case .likedVideos: return "Liked"
         case .relatedUpNext: return "Up Next"
+        case .channelTag: return "Tag Feed"
         }
     }
 
@@ -54,6 +56,7 @@ public enum VideoFeedSource: String, Sendable, Codable, CaseIterable, Hashable {
         case .watchLater: return "Watch Later"
         case .likedVideos: return "Liked Videos"
         case .relatedUpNext: return "Up Next Recommendation"
+        case .channelTag: return "Channel Topic Tag"
         }
     }
 
@@ -65,6 +68,7 @@ public enum VideoFeedSource: String, Sendable, Codable, CaseIterable, Hashable {
         case .watchLater: return "clock.badge.checkmark"
         case .likedVideos: return "hand.thumbsup.fill"
         case .relatedUpNext: return "arrow.triangle.branch"
+        case .channelTag: return "number"
         }
     }
 
@@ -74,6 +78,7 @@ public enum VideoFeedSource: String, Sendable, Codable, CaseIterable, Hashable {
         case .watchLater: return 6
         case .homeFeed: return 5
         case .homeTopicChip: return 4
+        case .channelTag: return 4
         case .relatedUpNext: return 3
         case .subscriptionsFeed: return 2
         case .likedVideos: return 1
@@ -110,7 +115,18 @@ public struct FeedSignal: Sendable, Codable, Equatable, Hashable, Identifiable {
 
 // MARK: - Smart Theme Routing Assignment
 
-/// Automatic high-confidence mapping of a video (e.g. from Home Feed or Up Next) into a user theme.
+/// Engine that produced a `SmartThemeAssignment`.
+public enum SmartThemeAssignmentSource: String, Sendable, Codable, CaseIterable, Hashable {
+    case localHeuristic = "local_heuristic"
+    case geminiDecisions = "gemini_decisions"
+    case hybrid = "hybrid"
+
+    public var isGeminiBacked: Bool {
+        self == .geminiDecisions || self == .hybrid
+    }
+}
+
+/// Automatic high-confidence mapping of a video (e.g. from Home Feed, Tag Feed, or Up Next) into a user theme.
 public struct SmartThemeAssignment: Sendable, Codable, Equatable, Hashable, Identifiable {
     public var id: String { "\(videoId):\(themeId)" }
     public var videoId: String
@@ -118,19 +134,61 @@ public struct SmartThemeAssignment: Sendable, Codable, Equatable, Hashable, Iden
     public var confidence: Double
     public var reason: String
     public var assignedAt: Int
+    public var source: SmartThemeAssignmentSource
+    public var modelName: String?
+    public var modelConfidence: Double?
 
     public init(
         videoId: String,
         themeId: String,
         confidence: Double,
         reason: String,
-        assignedAt: Int
+        assignedAt: Int,
+        source: SmartThemeAssignmentSource = .localHeuristic,
+        modelName: String? = nil,
+        modelConfidence: Double? = nil
     ) {
         self.videoId = videoId
         self.themeId = themeId
         self.confidence = confidence.isFinite ? min(1.0, max(0.0, confidence)) : 0.0
         self.reason = reason
         self.assignedAt = assignedAt
+        self.source = source
+        self.modelName = modelName
+        self.modelConfidence = modelConfidence.flatMap { $0.isFinite ? min(1.0, max(0.0, $0)) : nil }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case videoId
+        case themeId
+        case confidence
+        case reason
+        case assignedAt
+        case source
+        case modelName
+        case modelConfidence
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let videoId = try container.decode(String.self, forKey: .videoId)
+        let themeId = try container.decode(String.self, forKey: .themeId)
+        let confidence = try container.decode(Double.self, forKey: .confidence)
+        let reason = try container.decode(String.self, forKey: .reason)
+        let assignedAt = try container.decode(Int.self, forKey: .assignedAt)
+        let source = (try? container.decodeIfPresent(SmartThemeAssignmentSource.self, forKey: .source)) ?? .localHeuristic
+        let modelName = try container.decodeIfPresent(String.self, forKey: .modelName)
+        let modelConfidence = try container.decodeIfPresent(Double.self, forKey: .modelConfidence)
+        self.init(
+            videoId: videoId,
+            themeId: themeId,
+            confidence: confidence,
+            reason: reason,
+            assignedAt: assignedAt,
+            source: source,
+            modelName: modelName,
+            modelConfidence: modelConfidence
+        )
     }
 }
 
@@ -209,6 +267,7 @@ public struct FeedSyncStatus: Sendable, Codable, Equatable {
     public var homeFeedCount: Int
     public var subscriptionsFeedCount: Int
     public var watchLaterCount: Int
+    public var tagFeedCount: Int
     public var routedVideoCount: Int
     public var lastError: String?
 
@@ -218,6 +277,7 @@ public struct FeedSyncStatus: Sendable, Codable, Equatable {
         homeFeedCount: Int = 0,
         subscriptionsFeedCount: Int = 0,
         watchLaterCount: Int = 0,
+        tagFeedCount: Int = 0,
         routedVideoCount: Int = 0,
         lastError: String? = nil
     ) {
@@ -226,11 +286,12 @@ public struct FeedSyncStatus: Sendable, Codable, Equatable {
         self.homeFeedCount = max(0, homeFeedCount)
         self.subscriptionsFeedCount = max(0, subscriptionsFeedCount)
         self.watchLaterCount = max(0, watchLaterCount)
+        self.tagFeedCount = max(0, tagFeedCount)
         self.routedVideoCount = max(0, routedVideoCount)
         self.lastError = lastError
     }
 
     public var totalSyncedFeedVideos: Int {
-        homeFeedCount + subscriptionsFeedCount + watchLaterCount
+        homeFeedCount + subscriptionsFeedCount + watchLaterCount + tagFeedCount
     }
 }

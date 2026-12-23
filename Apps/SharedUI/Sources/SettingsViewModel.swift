@@ -355,6 +355,12 @@ public final class SettingsViewModel {
             || baseline.sponsorBlockCategoryRules != updated.sponsorBlockCategoryRules
             || abs(baseline.personalizationStrength - updated.personalizationStrength) > 0.001
             || baseline.autoRouteFeedVideosToThemes != updated.autoRouteFeedVideosToThemes
+            || baseline.geminiDecisionsEnabled != updated.geminiDecisionsEnabled
+            || baseline.geminiDecisionsModel != updated.geminiDecisionsModel
+            || baseline.geminiRoutingMode != updated.geminiRoutingMode
+            || abs(baseline.geminiMinProbability - updated.geminiMinProbability) > 0.001
+            || baseline.geminiQualityFilterEnabled != updated.geminiQualityFilterEnabled
+            || baseline.geminiIncludeThumbnails != updated.geminiIncludeThumbnails
     }
 
     /// Formats UTC `YYYY-MM-DD` matching `YouTubeDataAPIClient` quota ledger keys.

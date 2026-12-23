@@ -15,6 +15,33 @@ public struct HomeTopicChipPayload: Sendable, Equatable {
     }
 }
 
+/// Zero-quota YouTube web search or hashtag query associated with a specific TubeGuide theme channel.
+public struct TagFeedQuery: Sendable, Codable, Equatable, Hashable {
+    public var themeId: String
+    public var tag: String
+    /// Optional YouTube search filter `params` (`sp`) such as video-only + medium/long duration.
+    public var searchParams: String?
+
+    public init(themeId: String, tag: String, searchParams: String? = nil) {
+        self.themeId = themeId
+        self.tag = tag
+        self.searchParams = searchParams
+    }
+}
+
+/// Raw JSON payload returned for a per-channel tag search or hashtag browse.
+public struct TagFeedPayload: Sendable, Equatable {
+    public var themeId: String
+    public var tag: String
+    public var json: String
+
+    public init(themeId: String, tag: String, json: String) {
+        self.themeId = themeId
+        self.tag = tag
+        self.json = json
+    }
+}
+
 /// Complete multi-feed snapshot retrieved from a single authenticated YouTube WebKit session.
 public struct YouTubeWebFeedPayload: Sendable, Equatable {
     public var homePages: [String]
@@ -22,6 +49,7 @@ public struct YouTubeWebFeedPayload: Sendable, Equatable {
     public var subscriptionsPages: [String]
     public var watchLaterPages: [String]
     public var likedVideosPages: [String]
+    public var tagFeedPages: [TagFeedPayload]
     public var didFetchWatchLater: Bool
 
     public init(
@@ -30,6 +58,7 @@ public struct YouTubeWebFeedPayload: Sendable, Equatable {
         subscriptionsPages: [String] = [],
         watchLaterPages: [String] = [],
         likedVideosPages: [String] = [],
+        tagFeedPages: [TagFeedPayload] = [],
         didFetchWatchLater: Bool = false
     ) {
         self.homePages = homePages
@@ -37,11 +66,12 @@ public struct YouTubeWebFeedPayload: Sendable, Equatable {
         self.subscriptionsPages = subscriptionsPages
         self.watchLaterPages = watchLaterPages
         self.likedVideosPages = likedVideosPages
+        self.tagFeedPages = tagFeedPages
         self.didFetchWatchLater = didFetchWatchLater
     }
 }
 
-/// Configuration controlling which YouTube web feeds and continuation depths are loaded.
+/// Configuration controlling which YouTube web feeds, topic chips, and per-channel tags are loaded.
 public struct YouTubeWebFeedRequest: Sendable, Equatable {
     public var includeHomeFeed: Bool
     public var includeSubscriptionsFeed: Bool
@@ -51,6 +81,10 @@ public struct YouTubeWebFeedRequest: Sendable, Equatable {
     public var maxHomeTopicChips: Int
     public var maxSubscriptionPages: Int
     public var maxWatchLaterPages: Int
+    /// Active theme names & topic tags used to prioritize matching Home topic chips.
+    public var preferredTopicKeywords: [String]
+    /// Per-channel zero-quota tag search queries evaluated via same-origin `/youtubei/v1/search`.
+    public var tagQueries: [TagFeedQuery]
 
     public init(
         includeHomeFeed: Bool = true,
@@ -58,9 +92,11 @@ public struct YouTubeWebFeedRequest: Sendable, Equatable {
         includeWatchLater: Bool = true,
         includeLikedVideos: Bool = true,
         maxHomeContinuationPages: Int = 3,
-        maxHomeTopicChips: Int = 2,
+        maxHomeTopicChips: Int = 6,
         maxSubscriptionPages: Int = 3,
-        maxWatchLaterPages: Int = 2
+        maxWatchLaterPages: Int = 2,
+        preferredTopicKeywords: [String] = [],
+        tagQueries: [TagFeedQuery] = []
     ) {
         self.includeHomeFeed = includeHomeFeed
         self.includeSubscriptionsFeed = includeSubscriptionsFeed
@@ -70,6 +106,8 @@ public struct YouTubeWebFeedRequest: Sendable, Equatable {
         self.maxHomeTopicChips = max(0, maxHomeTopicChips)
         self.maxSubscriptionPages = max(0, maxSubscriptionPages)
         self.maxWatchLaterPages = max(0, maxWatchLaterPages)
+        self.preferredTopicKeywords = preferredTopicKeywords
+        self.tagQueries = tagQueries
     }
 }
 
@@ -273,6 +311,7 @@ internal enum YouTubeFeedScripts: Sendable {
             subscriptionsPages: [],
             watchLaterPages: [],
             likedVideosPages: [],
+            tagFeedPages: [],
             didFetchWatchLater: false
         };
 
@@ -288,24 +327,24 @@ internal enum YouTubeFeedScripts: Sendable {
             || '';
         const authHeader = await buildAuthHeader();
 
-        const browsePost = async (bodyObj) => {
-            if (!apiKey || !context || !authHeader) return null;
+        const innerTubePost = async (endpointPath, bodyObj) => {
+            if (!apiKey || !context) return null;
             const origin = window.location.origin;
             const controller = new AbortController();
             const timer = setTimeout(() => controller.abort(), 7000);
             try {
                 const headers = {
                     'Content-Type': 'application/json',
-                    'Authorization': authHeader,
                     'X-Origin': origin,
                     'X-Goog-AuthUser': String(authUser),
                     'X-Youtube-Client-Name': String(clientName)
                 };
+                if (authHeader) headers['Authorization'] = authHeader;
                 if (clientVersion) headers['X-Youtube-Client-Version'] = String(clientVersion);
                 if (visitorData) headers['X-Goog-Visitor-Id'] = String(visitorData);
                 if (pageId) headers['X-Goog-PageId'] = String(pageId);
 
-                const resp = await fetch(`/youtubei/v1/browse?key=${encodeURIComponent(apiKey)}`, {
+                const resp = await fetch(`/youtubei/v1/${endpointPath}?key=${encodeURIComponent(apiKey)}`, {
                     method: 'POST',
                     credentials: 'include',
                     headers,
@@ -321,12 +360,26 @@ internal enum YouTubeFeedScripts: Sendable {
             }
         };
 
+        const browsePost = async (bodyObj) => {
+            if (!authHeader) return null;
+            return await innerTubePost('browse', bodyObj);
+        };
+
+        const searchPost = async (queryStr, paramsStr) => {
+            const payload = { query: String(queryStr || '') };
+            if (paramsStr && typeof paramsStr === 'string' && paramsStr.length > 0) {
+                payload.params = paramsStr;
+            }
+            return await innerTubePost('search', payload);
+        };
+
         const trimBrowsePayload = (obj) => {
             if (!obj || typeof obj !== 'object') return null;
             return JSON.stringify({
                 contents: obj.contents || null,
                 onResponseReceivedActions: obj.onResponseReceivedActions || null,
-                onResponseReceivedEndpoints: obj.onResponseReceivedEndpoints || null
+                onResponseReceivedEndpoints: obj.onResponseReceivedEndpoints || null,
+                onResponseReceivedCommands: obj.onResponseReceivedCommands || null
             });
         };
 
@@ -352,16 +405,23 @@ internal enum YouTubeFeedScripts: Sendable {
                     nextTok = findContinuationToken(data.onResponseReceivedActions || data.contents);
                 }
 
-                // Topic Chips: prioritize "New to you" / "Recently uploaded", then top personalized topic chips
+                // Topic Chips: prioritize "New to you" / "Recently uploaded", then chips matching active channel themes/tags
                 const chipLimit = typeof maxHomeTopicChips === 'number' ? Math.max(0, Math.floor(maxHomeTopicChips)) : 0;
                 if (chipLimit > 0) {
                     const chips = extractTopicChips(homeSeed.contents);
                     const priorityNames = ['new to you', 'recently uploaded'];
-                    chips.sort((a, b) => {
-                        const aPri = priorityNames.includes(a.title.toLowerCase()) ? 0 : 1;
-                        const bPri = priorityNames.includes(b.title.toLowerCase()) ? 0 : 1;
-                        return aPri - bPri;
-                    });
+                    const prefKeywords = Array.isArray(preferredTopicKeywords)
+                        ? preferredTopicKeywords.map((k) => String(k || '').toLowerCase().trim()).filter((k) => k.length >= 2)
+                        : [];
+                    const chipPriority = (title) => {
+                        const lower = title.toLowerCase();
+                        if (priorityNames.includes(lower)) return 0;
+                        for (const kw of prefKeywords) {
+                            if (lower.includes(kw) || kw.includes(lower)) return 1;
+                        }
+                        return 2;
+                    };
+                    chips.sort((a, b) => chipPriority(a.title) - chipPriority(b.title));
                     for (const chip of chips.slice(0, chipLimit)) {
                         const chipData = await browsePost({ continuation: chip.token });
                         if (!chipData) continue;
@@ -424,6 +484,24 @@ internal enum YouTubeFeedScripts: Sendable {
             }
         }
 
+        // 5. Per-Channel Zero-Quota Topic Tag Search (/youtubei/v1/search)
+        if (Array.isArray(tagQueries) && tagQueries.length > 0) {
+            const cappedTags = tagQueries.slice(0, 12);
+            for (const tq of cappedTags) {
+                if (!tq || !tq.themeId || !tq.tag) continue;
+                const searchData = await searchPost(tq.tag, tq.searchParams || '');
+                if (!searchData) continue;
+                const trimmed = trimBrowsePayload(searchData);
+                if (trimmed) {
+                    result.tagFeedPages.push({
+                        themeId: String(tq.themeId),
+                        tag: String(tq.tag),
+                        json: trimmed
+                    });
+                }
+            }
+        }
+
         return JSON.stringify(result);
         """
 }
@@ -446,11 +524,17 @@ private final class OffscreenFeedWebViewSession: NSObject, WKNavigationDelegate 
             let chipTitle: String
             let json: String
         }
+        struct RawTagPage: Decodable {
+            let themeId: String
+            let tag: String
+            let json: String
+        }
         let homePages: [String]?
         let homeChipPages: [RawChip]?
         let subscriptionsPages: [String]?
         let watchLaterPages: [String]?
         let likedVideosPages: [String]?
+        let tagFeedPages: [RawTagPage]?
         let didFetchWatchLater: Bool?
     }
 
@@ -488,6 +572,17 @@ private final class OffscreenFeedWebViewSession: NSObject, WKNavigationDelegate 
             throw DomainError.networkError("Unexpected YouTube feed origin: \(webView.url?.absoluteString ?? "nil")")
         }
 
+        let serializedTagQueries: [[String: String]] = request.tagQueries.map { item in
+            var dict: [String: String] = [
+                "themeId": item.themeId,
+                "tag": item.tag
+            ]
+            if let sp = item.searchParams, !sp.isEmpty {
+                dict["searchParams"] = sp
+            }
+            return dict
+        }
+
         let arguments: [String: Any] = [
             "includeHomeFeed": request.includeHomeFeed,
             "includeSubscriptionsFeed": request.includeSubscriptionsFeed,
@@ -496,7 +591,9 @@ private final class OffscreenFeedWebViewSession: NSObject, WKNavigationDelegate 
             "maxHomeContinuationPages": request.maxHomeContinuationPages,
             "maxHomeTopicChips": request.maxHomeTopicChips,
             "maxSubscriptionPages": request.maxSubscriptionPages,
-            "maxWatchLaterPages": request.maxWatchLaterPages
+            "maxWatchLaterPages": request.maxWatchLaterPages,
+            "preferredTopicKeywords": request.preferredTopicKeywords,
+            "tagQueries": serializedTagQueries
         ]
 
         guard let rawJSON = try await callAsyncJavaScriptString(
@@ -521,6 +618,9 @@ private final class OffscreenFeedWebViewSession: NSObject, WKNavigationDelegate 
             subscriptionsPages: decoded.subscriptionsPages ?? [],
             watchLaterPages: decoded.watchLaterPages ?? [],
             likedVideosPages: decoded.likedVideosPages ?? [],
+            tagFeedPages: (decoded.tagFeedPages ?? []).map {
+                TagFeedPayload(themeId: $0.themeId, tag: $0.tag, json: $0.json)
+            },
             didFetchWatchLater: decoded.didFetchWatchLater ?? false
         )
     }

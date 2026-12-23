@@ -678,7 +678,8 @@ public final class GuideViewModel {
                 channel: item.channel,
                 segments: item.segments,
                 provenanceBadge: item.provenanceBadge,
-                provenanceDetail: item.provenanceDetail
+                provenanceDetail: item.provenanceDetail,
+                provenanceStyle: item.provenanceStyle
             )
         }
     }
@@ -743,7 +744,8 @@ public final class GuideViewModel {
                 channel: anchorItem.channel,
                 segments: anchorItem.segments,
                 provenanceBadge: anchorItem.provenanceBadge,
-                provenanceDetail: anchorItem.provenanceDetail
+                provenanceDetail: anchorItem.provenanceDetail,
+                provenanceStyle: anchorItem.provenanceStyle
             )
         )
 
@@ -937,7 +939,8 @@ public final class GuideViewModel {
                 channel: anchorItem.channel,
                 segments: anchorItem.segments,
                 provenanceBadge: anchorItem.provenanceBadge,
-                provenanceDetail: anchorItem.provenanceDetail
+                provenanceDetail: anchorItem.provenanceDetail,
+                provenanceStyle: anchorItem.provenanceStyle
             )
         )
 
@@ -1191,7 +1194,8 @@ public final class GuideViewModel {
                 channel: item.channel,
                 segments: item.segments,
                 provenanceBadge: item.provenanceBadge,
-                provenanceDetail: item.provenanceDetail
+                provenanceDetail: item.provenanceDetail,
+                provenanceStyle: item.provenanceStyle
             ))
         }
 
@@ -1536,7 +1540,8 @@ public final class GuideViewModel {
             channel: targetBeforeRepack.channel,
             segments: targetBeforeRepack.segments,
             provenanceBadge: targetBeforeRepack.provenanceBadge,
-            provenanceDetail: targetBeforeRepack.provenanceDetail
+            provenanceDetail: targetBeforeRepack.provenanceDetail,
+            provenanceStyle: targetBeforeRepack.provenanceStyle
         )
         fullUpdatedThemeSlots.append(finalTarget)
 
@@ -2133,7 +2138,8 @@ public final class GuideViewModel {
                     channel: target,
                     segments: current.segments,
                     provenanceBadge: current.provenanceBadge,
-                    provenanceDetail: current.provenanceDetail
+                    provenanceDetail: current.provenanceDetail,
+                    provenanceStyle: current.provenanceStyle
                 )
             }
             if let upcoming = nextSlot, upcoming.channel.channelId == trimmed {
@@ -2143,7 +2149,8 @@ public final class GuideViewModel {
                     channel: target,
                     segments: upcoming.segments,
                     provenanceBadge: upcoming.provenanceBadge,
-                    provenanceDetail: upcoming.provenanceDetail
+                    provenanceDetail: upcoming.provenanceDetail,
+                    provenanceStyle: upcoming.provenanceStyle
                 )
             }
             var updatedMap = slotsByTheme
@@ -2547,7 +2554,8 @@ public final class GuideViewModel {
                     channel: current.channel,
                     segments: sorted,
                     provenanceBadge: current.provenanceBadge,
-                    provenanceDetail: current.provenanceDetail
+                    provenanceDetail: current.provenanceDetail,
+                    provenanceStyle: current.provenanceStyle
                 )
                 activeChanged = true
             }
@@ -2565,7 +2573,8 @@ public final class GuideViewModel {
                     channel: upcoming.channel,
                     segments: sorted,
                     provenanceBadge: upcoming.provenanceBadge,
-                    provenanceDetail: upcoming.provenanceDetail
+                    provenanceDetail: upcoming.provenanceDetail,
+                    provenanceStyle: upcoming.provenanceStyle
                 )
             }
         }
@@ -2589,7 +2598,8 @@ public final class GuideViewModel {
                     channel: entry.channel,
                     segments: sorted,
                     provenanceBadge: entry.provenanceBadge,
-                    provenanceDetail: entry.provenanceDetail
+                    provenanceDetail: entry.provenanceDetail,
+                    provenanceStyle: entry.provenanceStyle
                 )
             }
             if mutated {
@@ -3163,7 +3173,7 @@ public final class GuideViewModel {
             } else {
                 segments = segmentsByVideoId[slot.videoId] ?? []
             }
-            let provenance = Self.resolveProvenance(
+            let provenance = Self.resolveProvenanceDetail(
                 video: video,
                 themeId: slot.themeId,
                 feedSignals: feedSignalsByVideoId[slot.videoId] ?? [],
@@ -3176,7 +3186,8 @@ public final class GuideViewModel {
                 channel: channel,
                 segments: segments,
                 provenanceBadge: provenance.badge,
-                provenanceDetail: provenance.detail
+                provenanceDetail: provenance.detail,
+                provenanceStyle: provenance.style
             )
             grouped[slot.themeId, default: []].append(enriched)
         }
@@ -3316,7 +3327,10 @@ public final class GuideViewModel {
                     slot: currentSlot.slot,
                     video: freshVideo,
                     channel: freshChannel,
-                    segments: freshSegments
+                    segments: freshSegments,
+                    provenanceBadge: currentSlot.provenanceBadge,
+                    provenanceDetail: currentSlot.provenanceDetail,
+                    provenanceStyle: currentSlot.provenanceStyle
                 )
                 self.activeSlot = preserved
                 self.nextSlot = findNextSlot(after: preserved, in: themeSlots) ?? themeSlots.first
@@ -3605,7 +3619,7 @@ public final class GuideViewModel {
     }
 
     /// Computes a concise, human-readable provenance badge and tooltip explaining why a video
-    /// appeared in this channel's schedule (e.g., `For You`, `Watch Later`, `Up Next`, `Smart Match`, `New`).
+    /// appeared in this channel's schedule (e.g., `For You`, `Watch Later`, `Tag Feed`, `Gemini • 92%`, `Smart Match`, `New`).
     public static func resolveProvenance(
         video: Video,
         themeId: String,
@@ -3613,47 +3627,85 @@ public final class GuideViewModel {
         smartAssignment: SmartThemeAssignment?,
         now: Int
     ) -> (badge: String?, detail: String?) {
-        if let bestSignal = feedSignals
-            .filter({ $0.source != .likedVideos })
-            .max(by: { lhs, rhs in
+        let resolved = resolveProvenanceDetail(
+            video: video,
+            themeId: themeId,
+            feedSignals: feedSignals,
+            smartAssignment: smartAssignment,
+            now: now
+        )
+        return (resolved.badge, resolved.detail)
+    }
+
+    /// Full provenance resolver including visual `SlotProvenanceStyle` for Gemini, Tag Feed, Feed Signal, and Recent Upload badges.
+    public static func resolveProvenanceDetail(
+        video: Video,
+        themeId: String,
+        feedSignals: [FeedSignal],
+        smartAssignment: SmartThemeAssignment?,
+        now: Int
+    ) -> (badge: String?, detail: String?, style: SlotProvenanceStyle?) {
+        let bestSignal = feedSignals
+            .filter { $0.source != .likedVideos }
+            .max { lhs, rhs in
                 if lhs.source.badgePriority != rhs.source.badgePriority {
                     return lhs.source.badgePriority < rhs.source.badgePriority
                 }
                 return lhs.rank > rhs.rank
-            }) {
-            let detail: String
-            switch bestSignal.source {
+            }
+
+        let feedDetail: String? = bestSignal.map { signal in
+            switch signal.source {
             case .watchLater:
-                detail = "Saved in your YouTube Watch Later playlist"
+                return "Saved in your YouTube Watch Later playlist"
             case .homeFeed:
-                detail = "Recommended on your YouTube Home feed"
+                return "Recommended on your YouTube Home feed"
             case .homeTopicChip:
-                if let label = bestSignal.topicLabel, !label.isEmpty {
-                    detail = "From your YouTube Home \"\(label)\" topic feed"
-                } else {
-                    detail = "From your YouTube Home topic feed"
+                if let label = signal.topicLabel, !label.isEmpty {
+                    return "From your YouTube Home \"\(label)\" topic feed"
                 }
+                return "From your YouTube Home topic feed"
+            case .channelTag:
+                if let label = signal.topicLabel, !label.isEmpty {
+                    return "Pulled from channel tag \"\(label)\""
+                }
+                return "Pulled from channel topic tag feed"
             case .relatedUpNext:
-                detail = "Recommended in YouTube Up Next from a video you watched"
+                return "Recommended in YouTube Up Next from a video you watched"
             case .subscriptionsFeed:
-                detail = "From your YouTube Subscriptions feed"
+                return "From your YouTube Subscriptions feed"
             case .likedVideos:
-                detail = "From your YouTube Liked Videos"
+                return "From your YouTube Liked Videos"
             }
+        }
+
+        if let smartAssignment,
+           !SpecialThemeIDs.isDedicatedFeedChannel(themeId),
+           smartAssignment.source.isGeminiBacked {
+            let pct = Int((smartAssignment.confidence * 100.0).rounded())
+            let badge = "Gemini • \(pct)%"
+            let modelSuffix = smartAssignment.modelName.map { " (\($0))" } ?? ""
+            let geminiLine = "Routed by Gemini Decisions (\(pct)% confidence\(modelSuffix))"
+            let combinedDetail = feedDetail.map { "\($0) • \(geminiLine)" } ?? geminiLine
+            return (badge, combinedDetail, .geminiDecision)
+        }
+
+        if let bestSignal, let feedDetail {
+            let style: SlotProvenanceStyle = bestSignal.source == .channelTag ? .tagFeed : .feedSignal
             if let smartAssignment, !SpecialThemeIDs.isDedicatedFeedChannel(themeId) {
-                return (bestSignal.source.shortBadge, "\(detail) • \(smartAssignment.reason)")
+                return (bestSignal.source.shortBadge, "\(feedDetail) • \(smartAssignment.reason)", style)
             }
-            return (bestSignal.source.shortBadge, detail)
+            return (bestSignal.source.shortBadge, feedDetail, style)
         }
 
         if let smartAssignment, !SpecialThemeIDs.isDedicatedFeedChannel(themeId) {
-            return ("Smart Match", smartAssignment.reason)
+            return ("Smart Match", smartAssignment.reason, .localSmartMatch)
         }
 
         if video.publishedAt > 0 && now >= video.publishedAt && (now - video.publishedAt) <= (48 * 3600) {
-            return ("New", "Uploaded within the last 48 hours")
+            return ("New", "Uploaded within the last 48 hours", .recentUpload)
         }
 
-        return (nil, nil)
+        return (nil, nil, nil)
     }
 }

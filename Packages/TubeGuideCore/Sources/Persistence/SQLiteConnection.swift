@@ -400,6 +400,13 @@ internal final class SQLiteStatement {
         sqlite3_column_double(pointer, index)
     }
 
+    internal func columnOptionalDouble(_ index: Int32) -> Double? {
+        guard sqlite3_column_type(pointer, index) != SQLITE_NULL else {
+            return nil
+        }
+        return sqlite3_column_double(pointer, index)
+    }
+
     /// Zero-allocation 2-byte fast path for `"[]"` JSON array columns (e.g. `tags_json`,
     /// `discovery_queries`), falling back to `JSONDecoder` only for non-empty arrays.
     internal func columnStringArray(_ index: Int32, using decoder: JSONDecoder? = nil) throws -> [String] {

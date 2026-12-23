@@ -22,6 +22,7 @@ public protocol ChannelRepository: Sendable {
     func fetchChannel(id: String) async throws -> Channel?
     func fetchAllChannels() async throws -> [Channel]
     func fetchSubscribedChannels() async throws -> [Channel]
+    func fetchAllThemeAssignedChannels() async throws -> [Channel]
     func fetchBlockedChannels() async throws -> [Channel]
     func setChannelBlocked(channelId: String, isBlocked: Bool) async throws
     func updateChannelRSSMetadata(channelId: String, etag: String?, lastModified: String?, lastPolledAt: Int) async throws
@@ -37,6 +38,10 @@ public extension ChannelRepository {
             try await upsertChannels(absent)
         }
     }
+
+    func fetchAllThemeAssignedChannels() async throws -> [Channel] {
+        []
+    }
 }
 
 public protocol ThemeRepository: Sendable {
@@ -47,6 +52,7 @@ public protocol ThemeRepository: Sendable {
     func fetchAllThemes() async throws -> [Theme]
     func fetchActiveThemes() async throws -> [Theme]
     func assignChannel(_ channelId: String, toTheme themeId: String) async throws
+    func assignChannels(_ pairs: [(channelId: String, themeId: String)]) async throws
     func removeChannel(_ channelId: String, fromTheme themeId: String) async throws
     func fetchChannelIds(forTheme themeId: String) async throws -> Set<String>
     func excludeChannel(_ channelId: String, fromTheme themeId: String, excludedAt: Int) async throws
@@ -65,6 +71,12 @@ public extension ThemeRepository {
         }
         for theme in finalThemes {
             try await upsertTheme(theme)
+        }
+    }
+
+    func assignChannels(_ pairs: [(channelId: String, themeId: String)]) async throws {
+        for pair in pairs {
+            try await assignChannel(pair.channelId, toTheme: pair.themeId)
         }
     }
 }
@@ -271,11 +283,64 @@ public protocol FeedSignalRepository: Sendable {
     func fetchSmartThemeAssignments(forTheme themeId: String) async throws -> [SmartThemeAssignment]
     func fetchAllSmartThemeAssignments() async throws -> [SmartThemeAssignment]
     func deleteSmartThemeAssignments(forTheme themeId: String) async throws
+    func deleteSmartThemeAssignments(forTheme themeId: String, source: SmartThemeAssignmentSource) async throws
     func pruneSmartThemeAssignments(olderThan cutoffUnix: Int) async throws
 
     func recordVideoInteraction(_ interaction: VideoInteractionSignal) async throws
     func recordVideoInteractions(_ interactions: [VideoInteractionSignal]) async throws
     func fetchVideoInteractions(since cutoffUnix: Int?) async throws -> [VideoInteractionSignal]
+}
+
+public protocol GeminiDecisionRepository: Sendable {
+    func fetchGeminiRoutingCache(
+        videoIds: [String],
+        themeId: String,
+        themeProfileHash: String,
+        model: String,
+        usedThumbnail: Bool
+    ) async throws -> [String: GeminiRoutingCacheEntry]
+
+    func fetchGeminiRoutingCache(
+        forVideos videoIds: [String],
+        model: String,
+        usedThumbnail: Bool?
+    ) async throws -> [GeminiRoutingCacheEntry]
+
+    func upsertGeminiRoutingCache(_ entries: [GeminiRoutingCacheEntry]) async throws
+
+    func deleteGeminiRoutingCache(
+        forTheme themeId: String,
+        keepingProfileHash: String?
+    ) async throws
+
+    @discardableResult
+    func deleteAllGeminiRoutingCache() async throws -> Int
+
+    func countGeminiRoutingCacheEntries() async throws -> Int
+
+    @discardableResult
+    func pruneGeminiRoutingCache(
+        positiveCutoffUnix: Int,
+        negativeCutoffUnix: Int,
+        maxRows: Int?
+    ) async throws -> Int
+
+    func fetchGeminiDailyUsage(dateKey: String) async throws -> GeminiDailyUsage
+
+    @discardableResult
+    func recordGeminiUsage(
+        dateKey: String,
+        requestDelta: Int,
+        candidatesDelta: Int,
+        inputTokensDelta: Int,
+        cachedTokensDelta: Int,
+        cacheHitsDelta: Int,
+        errorsDelta: Int,
+        updatedAt: Int
+    ) async throws -> GeminiDailyUsage
+
+    func fetchRecentGeminiUsage(limitDays: Int) async throws -> [GeminiDailyUsage]
+    func pruneGeminiUsageLedger(beforeDateKey cutoffDateKey: String) async throws
 }
 
 public protocol DatabaseStore:
@@ -287,7 +352,8 @@ public protocol DatabaseStore:
     ScheduleRepository,
     SettingsRepository,
     QuotaRepository,
-    FeedSignalRepository
+    FeedSignalRepository,
+    GeminiDecisionRepository
 {
     func backupDatabase(to destinationURL: URL) async throws
     func recordSyncDirtyTimestamp(recordName: String, mutatedAt: Int) async throws
@@ -324,11 +390,87 @@ public extension DatabaseStore {
     func fetchSmartThemeAssignments(forTheme themeId: String) async throws -> [SmartThemeAssignment] { _ = themeId; return [] }
     func fetchAllSmartThemeAssignments() async throws -> [SmartThemeAssignment] { [] }
     func deleteSmartThemeAssignments(forTheme themeId: String) async throws { _ = themeId }
+    func deleteSmartThemeAssignments(forTheme themeId: String, source: SmartThemeAssignmentSource) async throws {
+        _ = themeId
+        _ = source
+    }
     func pruneSmartThemeAssignments(olderThan cutoffUnix: Int) async throws { _ = cutoffUnix }
 
     func recordVideoInteraction(_ interaction: VideoInteractionSignal) async throws { _ = interaction }
     func recordVideoInteractions(_ interactions: [VideoInteractionSignal]) async throws { _ = interactions }
     func fetchVideoInteractions(since cutoffUnix: Int?) async throws -> [VideoInteractionSignal] { _ = cutoffUnix; return [] }
+
+    func fetchGeminiRoutingCache(
+        videoIds: [String],
+        themeId: String,
+        themeProfileHash: String,
+        model: String,
+        usedThumbnail: Bool
+    ) async throws -> [String: GeminiRoutingCacheEntry] {
+        _ = (videoIds, themeId, themeProfileHash, model, usedThumbnail)
+        return [:]
+    }
+
+    func fetchGeminiRoutingCache(
+        forVideos videoIds: [String],
+        model: String,
+        usedThumbnail: Bool?
+    ) async throws -> [GeminiRoutingCacheEntry] {
+        _ = (videoIds, model, usedThumbnail)
+        return []
+    }
+
+    func upsertGeminiRoutingCache(_ entries: [GeminiRoutingCacheEntry]) async throws { _ = entries }
+
+    func deleteGeminiRoutingCache(
+        forTheme themeId: String,
+        keepingProfileHash: String?
+    ) async throws {
+        _ = (themeId, keepingProfileHash)
+    }
+
+    @discardableResult
+    func deleteAllGeminiRoutingCache() async throws -> Int { 0 }
+
+    func countGeminiRoutingCacheEntries() async throws -> Int { 0 }
+
+    @discardableResult
+    func pruneGeminiRoutingCache(
+        positiveCutoffUnix: Int,
+        negativeCutoffUnix: Int,
+        maxRows: Int?
+    ) async throws -> Int {
+        _ = (positiveCutoffUnix, negativeCutoffUnix, maxRows)
+        return 0
+    }
+
+    func fetchGeminiDailyUsage(dateKey: String) async throws -> GeminiDailyUsage {
+        GeminiDailyUsage(dateKey: dateKey)
+    }
+
+    @discardableResult
+    func recordGeminiUsage(
+        dateKey: String,
+        requestDelta: Int,
+        candidatesDelta: Int,
+        inputTokensDelta: Int,
+        cachedTokensDelta: Int,
+        cacheHitsDelta: Int,
+        errorsDelta: Int,
+        updatedAt: Int
+    ) async throws -> GeminiDailyUsage {
+        _ = (requestDelta, candidatesDelta, inputTokensDelta, cachedTokensDelta, cacheHitsDelta, errorsDelta, updatedAt)
+        return GeminiDailyUsage(dateKey: dateKey)
+    }
+
+    func fetchRecentGeminiUsage(limitDays: Int) async throws -> [GeminiDailyUsage] {
+        _ = limitDays
+        return []
+    }
+
+    func pruneGeminiUsageLedger(beforeDateKey cutoffDateKey: String) async throws {
+        _ = cutoffDateKey
+    }
 }
 
 // MARK: - Core Services
@@ -343,6 +485,28 @@ public protocol CredentialStoring: Sendable {
     func saveData(_ data: Data, forKey key: String) throws
     func loadData(forKey key: String) throws -> Data?
     func deleteData(forKey key: String) throws
+}
+
+public protocol GeminiAPIKeyStoring: Sendable {
+    func loadAPIKey() throws -> String?
+    func saveAPIKey(_ apiKey: String) throws
+    func deleteAPIKey() throws
+    func hasAPIKey() -> Bool
+    func maskedAPIKeySummary() -> String?
+    func activeStorageSourceLabel() -> String
+}
+
+public protocol GeminiDecisionsClienting: Sendable {
+    func isConfigured() async -> Bool
+    func evaluate(_ request: GeminiDecisionRequest) async throws -> GeminiDecisionResponse
+    func validateAPIKey(_ candidateKey: String, model: String) async throws -> GeminiDecisionUsage
+    func currentUsageStatus() async throws -> GeminiDailyUsage
+    func circuitBreakerState() async -> GeminiCircuitBreakerSnapshot
+    func resetCircuitBreaker() async
+}
+
+public protocol VideoThumbnailFetching: Sendable {
+    func fetchJPEGData(for thumbnailURL: String) async -> Data?
 }
 
 public protocol AuthProviding: Sendable {

@@ -127,7 +127,7 @@ public struct YouTubeFeedInitialDataParser: Sendable {
         var nextRank = max(0, startingRank)
 
         let roots: [Any] = {
-            let keys = ["contents", "onResponseReceivedActions", "onResponseReceivedEndpoints", "items"]
+            let keys = ["contents", "onResponseReceivedActions", "onResponseReceivedEndpoints", "onResponseReceivedCommands", "items"]
             let found = keys.compactMap { root[$0] }
             return found.isEmpty ? [root] : found
         }()

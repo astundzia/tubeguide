@@ -359,17 +359,50 @@ private struct FullScreenBottomScrubBarChromeView: View {
                 .buttonStyle(.plain)
                 .help("Play / Pause (Space or K)")
 
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text(guideViewModel.activeSlot?.video.title ?? "TubeGuide Full Screen")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(BroadcastTheme.textPrimary)
                         .lineLimit(1)
 
-                    if let creator = guideViewModel.activeSlot?.channel.title {
-                        Text(creator)
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(BroadcastTheme.textSecondary)
-                            .lineLimit(1)
+                    HStack(spacing: 6) {
+                        if let publishedAt = guideViewModel.activeSlot?.video.publishedAt,
+                           let age = VideoPublishAgeFormatter.format(
+                               publishedAt: publishedAt,
+                               now: guideViewModel.nowUnix
+                           ) {
+                            if age.isNew {
+                                Text("NEW")
+                                    .font(.system(size: 9, weight: .heavy, design: .monospaced))
+                                    .foregroundStyle(Color.white)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(Color(hex: "#10B981"), in: Capsule())
+                                    .help("Published \(age.exactDateLabel)")
+                            }
+
+                            HStack(spacing: 3) {
+                                Image(systemName: age.isExactDate ? "calendar" : "clock")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                Text(age.label)
+                                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            }
+                            .foregroundStyle(age.isNew ? Color(hex: "#34D399") : BroadcastTheme.textSecondary)
+                            .help("Published \(age.exactDateLabel)")
+
+                            if guideViewModel.activeSlot?.channel.title != nil {
+                                Text("•")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(BroadcastTheme.textMuted)
+                            }
+                        }
+
+                        if let creator = guideViewModel.activeSlot?.channel.title {
+                            Text(creator)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(BroadcastTheme.textSecondary)
+                                .lineLimit(1)
+                        }
                     }
                 }
 

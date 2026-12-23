@@ -1690,8 +1690,24 @@ public actor EPGScheduler: EPGScheduling {
         let interactions = (try? await store.fetchVideoInteractions(since: now - 180 * 86_400)) ?? []
 
         var smartAssignedVideoIdsByTheme: [String: Set<String>] = [:]
-        for assignment in smartAssignments where assignment.confidence >= ConfigConstants.smartThemeMinConfidence {
-            smartAssignedVideoIdsByTheme[assignment.themeId, default: []].insert(assignment.videoId)
+        if settings.autoRouteFeedVideosToThemes {
+            for assignment in smartAssignments {
+                let passesThreshold: Bool
+                switch assignment.source {
+                case .localHeuristic:
+                    passesThreshold = assignment.confidence >= ConfigConstants.smartThemeMinConfidence
+                case .geminiDecisions:
+                    passesThreshold = settings.geminiDecisionsEnabled
+                        && assignment.confidence >= settings.geminiMinProbability
+                case .hybrid:
+                    passesThreshold = assignment.confidence >= ConfigConstants.smartThemeMinConfidence
+                        && (!settings.geminiDecisionsEnabled
+                            || assignment.confidence >= min(settings.geminiMinProbability, ConfigConstants.geminiHybridMinBlendedConfidence))
+                }
+                if passesThreshold {
+                    smartAssignedVideoIdsByTheme[assignment.themeId, default: []].insert(assignment.videoId)
+                }
+            }
         }
 
         let personalizationProfile = personalizationEngine.buildProfile(

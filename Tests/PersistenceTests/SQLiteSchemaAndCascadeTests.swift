@@ -34,10 +34,10 @@ struct SQLiteSchemaAndCascadeTests {
         #expect(FileManager.default.fileExists(atPath: dbURL.path))
         #expect(try await store.journalMode().lowercased() == "wal")
         #expect(try await store.foreignKeysEnabled() == true)
-        #expect(DatabaseMigrator.latestVersion == 6)
+        #expect(DatabaseMigrator.latestVersion == 7)
         #expect(try await store.schemaVersion() == DatabaseMigrator.latestVersion)
 
-        // Verify all 18 tables exist
+        // Verify all 20 tables exist
         let expectedTables = [
             "channels",
             "themes",
@@ -56,7 +56,9 @@ struct SQLiteSchemaAndCascadeTests {
             "sync_dirty_timestamps",
             "feed_signals",
             "smart_theme_assignments",
-            "video_interactions"
+            "video_interactions",
+            "gemini_routing_cache",
+            "gemini_usage_ledger"
         ]
         for table in expectedTables {
             let found = try await store.queryScalarString(
@@ -83,7 +85,9 @@ struct SQLiteSchemaAndCascadeTests {
             "idx_feed_signals_source_seen",
             "idx_feed_signals_seen_at",
             "idx_smart_theme_assignments_theme",
-            "idx_video_interactions_channel"
+            "idx_video_interactions_channel",
+            "idx_gemini_routing_cache_theme_hash",
+            "idx_gemini_routing_cache_evaluated_at"
         ]
         for idx in expectedIndexes {
             let found = try await store.queryScalarString(
@@ -306,7 +310,9 @@ struct SQLiteSchemaAndCascadeTests {
             "idx_feed_signals_source_seen",
             "idx_feed_signals_seen_at",
             "idx_smart_theme_assignments_theme",
-            "idx_video_interactions_channel"
+            "idx_video_interactions_channel",
+            "idx_gemini_routing_cache_theme_hash",
+            "idx_gemini_routing_cache_evaluated_at"
         ] {
             let found = try await upgraded.queryScalarString(
                 "SELECT name FROM sqlite_master WHERE type = 'index' AND name = '\(idx)';"
@@ -555,10 +561,163 @@ struct SQLiteSchemaAndCascadeTests {
         try await store.executeRawSQL("DELETE FROM videos WHERE video_id = 'vid_home_1';")
         #expect(try await store.fetchFeedSignals(forVideos: ["vid_home_1"]).isEmpty)
 
-        // purgeAllAccountData clears remaining rows across all 3 v6 tables.
+        // purgeAllAccountData clears remaining rows across all v6 & v7 tables.
         try await store.purgeAllAccountData()
         #expect(try await store.fetchAllFeedSignals(since: nil).isEmpty)
         #expect(try await store.fetchAllSmartThemeAssignments().isEmpty)
         #expect(try await store.fetchVideoInteractions(since: nil).isEmpty)
+    }
+
+    @Test("v7 migration preserves v6 rows and supports Gemini cache, usage ledger, topicTags, routingInstructions, and theme-assigned channels")
+    func v7MigrationCacheLedgerAndThemeFields() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let dbURL = tempDir.appendingPathComponent("upgrade-v6-to-v7.sqlite", isDirectory: false)
+        do {
+            let conn = try SQLiteConnection(path: dbURL.path)
+            try conn.execute("PRAGMA journal_mode = WAL;")
+            try conn.execute("PRAGMA foreign_keys = ON;")
+            let v1ToV6 = DatabaseMigrator.migrations.filter { $0.version <= 6 }.sorted { $0.version < $1.version }
+            try conn.inTransaction {
+                for m in v1ToV6 {
+                    for sql in m.statements {
+                        try conn.execute(sql)
+                    }
+                    try conn.execute("PRAGMA user_version = \(m.version);")
+                }
+                try conn.execute("""
+                    INSERT INTO channels (channel_id, title, is_subscribed, is_blocked, median_views)
+                    VALUES ('UC_V6_UNSUB', 'Theme Unsub Creator', 0, 0, 5000);
+                    """)
+                try conn.execute("""
+                    INSERT INTO themes (theme_id, channel_number, name, color_hex, icon_name, is_active, min_duration_sec, max_duration_sec, allow_shorts, discovery_queries, sort_order)
+                    VALUES ('theme-v6', 4, 'Legacy Tech', '#3B82F6', 'cpu', 1, 180, 7200, 0, '[]', 4);
+                    """)
+                try conn.execute("INSERT INTO theme_channels (theme_id, channel_id) VALUES ('theme-v6', 'UC_V6_UNSUB');")
+            }
+        }
+
+        let store = try SQLiteDatabaseStore(url: dbURL)
+        #expect(try await store.schemaVersion() == 7)
+
+        let legacyTheme = try #require(try await store.fetchTheme(id: "theme-v6"))
+        #expect(legacyTheme.topicTags.isEmpty)
+        #expect(legacyTheme.routingInstructions == nil)
+
+        // Verify fetchAllThemeAssignedChannels includes non-subscribed assigned creators.
+        let assigned = try await store.fetchAllThemeAssignedChannels()
+        #expect(assigned.map(\.channelId) == ["UC_V6_UNSUB"])
+
+        // Round-trip topicTags & routingInstructions.
+        var updatedTheme = legacyTheme
+        updatedTheme.topicTags = ["#linux", "apple silicon", "#LINUX"]
+        updatedTheme.routingInstructions = "Deep engineering breakdowns only."
+        try await store.upsertTheme(updatedTheme)
+        let reloaded = try #require(try await store.fetchTheme(id: "theme-v6"))
+        #expect(reloaded.topicTags == ["#linux", "apple silicon"])
+        #expect(reloaded.routingInstructions == "Deep engineering breakdowns only.")
+
+        // Gemini cache positive & negative entries, pruning, and cascade on theme delete.
+        let now = 1_760_000_000
+        try await store.upsertVideo(TestFixtures.video(id: "vid_gem_1", channelId: "UC_V6_UNSUB", title: "Kernel Dive"))
+        try await store.upsertVideo(TestFixtures.video(id: "vid_gem_2", channelId: "UC_V6_UNSUB", title: "Random Vlog"))
+        try await store.upsertGeminiRoutingCache([
+            GeminiRoutingCacheEntry(
+                videoId: "vid_gem_1",
+                themeId: "theme-v6",
+                themeProfileHash: "hash_a",
+                videoContentHash: "vh1",
+                model: "gemini-decision-2",
+                usedThumbnail: false,
+                decision: true,
+                probability: 0.93,
+                confidence: 0.93,
+                qualityScore: 2.8,
+                reason: "Gemini matched (93%)",
+                evaluatedAt: now
+            ),
+            GeminiRoutingCacheEntry(
+                videoId: "vid_gem_2",
+                themeId: "theme-v6",
+                themeProfileHash: "hash_a",
+                videoContentHash: "vh2",
+                model: "gemini-decision-2",
+                usedThumbnail: false,
+                decision: false,
+                probability: 0.11,
+                confidence: 0.89,
+                qualityScore: 0.6,
+                reason: nil,
+                evaluatedAt: now - 40 * 86_400
+            )
+        ])
+        #expect(try await store.countGeminiRoutingCacheEntries() == 2)
+        let hits = try await store.fetchGeminiRoutingCache(
+            videoIds: ["vid_gem_1", "vid_gem_2"],
+            themeId: "theme-v6",
+            themeProfileHash: "hash_a",
+            model: "gemini-decision-2",
+            usedThumbnail: false
+        )
+        #expect(hits.count == 2)
+        #expect(hits["vid_gem_1"]?.decision == true)
+        #expect(hits["vid_gem_2"]?.decision == false)
+
+        // Prune expired negative entry (> 30d old) while preserving fresh positive entry.
+        let pruned = try await store.pruneGeminiRoutingCache(
+            positiveCutoffUnix: now - 90 * 86_400,
+            negativeCutoffUnix: now - 30 * 86_400,
+            maxRows: 100
+        )
+        #expect(pruned == 1)
+        #expect(try await store.countGeminiRoutingCacheEntries() == 1)
+
+        // Usage ledger accumulation.
+        let u1 = try await store.recordGeminiUsage(
+            dateKey: "2026-12-23",
+            requestDelta: 1,
+            candidatesDelta: 12,
+            inputTokensDelta: 1500,
+            cachedTokensDelta: 0,
+            cacheHitsDelta: 4,
+            errorsDelta: 0,
+            updatedAt: now
+        )
+        #expect(u1.requestCount == 1)
+        #expect(u1.inputTokens == 1500)
+        let u2 = try await store.recordGeminiUsage(
+            dateKey: "2026-12-23",
+            requestDelta: 2,
+            candidatesDelta: 8,
+            inputTokensDelta: 900,
+            cachedTokensDelta: 0,
+            cacheHitsDelta: 10,
+            errorsDelta: 1,
+            updatedAt: now + 60
+        )
+        #expect(u2.requestCount == 3)
+        #expect(u2.candidatesEvaluated == 20)
+        #expect(u2.inputTokens == 2400)
+        #expect(u2.cacheHits == 14)
+        #expect(u2.errorsCount == 1)
+
+        // SmartThemeAssignment preserves routing_source/model_name/model_confidence & source-scoped delete.
+        try await store.upsertSmartThemeAssignments([
+            SmartThemeAssignment(videoId: "vid_gem_1", themeId: "theme-v6", confidence: 0.93, reason: "Gemini", assignedAt: now, source: .geminiDecisions, modelName: "gemini-decision-2", modelConfidence: 0.93),
+            SmartThemeAssignment(videoId: "vid_gem_2", themeId: "theme-v6", confidence: 0.55, reason: "Local", assignedAt: now, source: .localHeuristic)
+        ])
+        try await store.deleteSmartThemeAssignments(forTheme: "theme-v6", source: .localHeuristic)
+        let remaining = try await store.fetchSmartThemeAssignments(forTheme: "theme-v6")
+        #expect(remaining.count == 1)
+        #expect(remaining[0].source == .geminiDecisions)
+        #expect(remaining[0].modelName == "gemini-decision-2")
+
+        // Theme deletion cascades gemini_routing_cache.
+        try await store.deleteTheme(themeId: "theme-v6")
+        #expect(try await store.countGeminiRoutingCacheEntries() == 0)
+
+        try await store.purgeAllAccountData()
+        #expect(try await store.fetchGeminiDailyUsage(dateKey: "2026-12-23").requestCount == 0)
     }
 }

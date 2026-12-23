@@ -67,6 +67,10 @@ public struct PersonalizationProfile: Sendable, Equatable {
                 let rankBase = max(0.32, 0.82 - 0.012 * rank)
                 let decay = pow(2.0, -ageHours / 72.0)
                 candidateScore = rankBase * decay
+            case .channelTag:
+                let rankBase = max(0.34, 0.80 - 0.010 * rank)
+                let decay = pow(2.0, -ageHours / 96.0)
+                candidateScore = rankBase * decay
             case .relatedUpNext:
                 let rankBase = max(0.30, 0.80 - 0.020 * rank)
                 let decay = pow(2.0, -ageHours / 96.0)

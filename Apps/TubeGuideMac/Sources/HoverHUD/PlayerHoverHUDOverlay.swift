@@ -269,63 +269,98 @@ public struct PlayerHoverHUDOverlay: View {
                 if showsBottomVolumeControl || guideViewModel.pendingSponsorPrompt != nil {
                     HStack(alignment: .bottom, spacing: 12) {
                         if showsBottomVolumeControl {
-                            HStack(spacing: 8) {
-                                PlayerVolumeControlPill(
-                                    volume: guideViewModel.playerVolume,
-                                    isMuted: guideViewModel.isPlayerMuted,
-                                    onSetVolume: { nextVolume in
-                                        if let onSetVolume {
-                                            onSetVolume(nextVolume)
-                                        } else {
-                                            guideViewModel.setPlayerVolume(nextVolume)
+                            VStack(alignment: .leading, spacing: 6) {
+                                if let publishedAt = guideViewModel.activeSlot?.video.publishedAt,
+                                   let age = VideoPublishAgeFormatter.format(
+                                       publishedAt: publishedAt,
+                                       now: guideViewModel.nowUnix
+                                   ) {
+                                    HStack(spacing: 5) {
+                                        if age.isNew {
+                                            Text("NEW")
+                                                .font(.system(size: 8.5, weight: .heavy, design: .monospaced))
+                                                .foregroundStyle(Color.white)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1.5)
+                                                .background(Color(hex: "#10B981"), in: Capsule())
                                         }
-                                    },
-                                    onToggleMute: {
-                                        if let onToggleMute {
-                                            onToggleMute()
-                                        } else {
-                                            guideViewModel.togglePlayerMute()
-                                        }
-                                    },
-                                    onDraggingChanged: { dragging in
-                                        controller.setVolumeDragging(dragging)
+                                        Image(systemName: age.isExactDate ? "calendar" : "clock")
+                                            .font(.system(size: 9.5, weight: .semibold))
+                                        Text(age.label)
+                                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
                                     }
-                                )
+                                    .foregroundStyle(age.isNew ? Color(hex: "#34D399") : Color.white.opacity(0.9))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(Capsule().fill(Color.black.opacity(0.68)))
+                                    .overlay(
+                                        Capsule()
+                                            .strokeBorder(
+                                                age.isNew ? Color(hex: "#10B981").opacity(0.55) : Color.white.opacity(0.18),
+                                                lineWidth: 1
+                                            )
+                                    )
+                                    .help("Published \(age.exactDateLabel)")
+                                }
 
-                                PlayerCaptionsTogglePill(
-                                    isEnabled: guideViewModel.isCaptionsEnabled,
-                                    onToggle: {
-                                        if let onToggleCaptions {
-                                            onToggleCaptions()
-                                        }
-                                    }
-                                )
-
-                                PlayerVideoRatingPill(
-                                    rating: guideViewModel.currentVideoRating,
-                                    isBusy: guideViewModel.isUpdatingVideoRating,
-                                    onSelectRating: { rating in
-                                        if let onRateVideo {
-                                            onRateVideo(rating)
-                                        } else {
-                                            _ = guideViewModel.beginToggleCurrentVideoRating(rating)
-                                        }
-                                    }
-                                )
-
-                                if let channel = guideViewModel.activeSlot?.channel {
-                                    PlayerSubscribePillButton(
-                                        channelTitle: channel.title,
-                                        isSubscribed: channel.isSubscribed,
-                                        isBusy: guideViewModel.isUpdatingSubscription,
-                                        onToggle: {
-                                            if let onToggleSubscribe {
-                                                onToggleSubscribe()
+                                HStack(spacing: 8) {
+                                    PlayerVolumeControlPill(
+                                        volume: guideViewModel.playerVolume,
+                                        isMuted: guideViewModel.isPlayerMuted,
+                                        onSetVolume: { nextVolume in
+                                            if let onSetVolume {
+                                                onSetVolume(nextVolume)
                                             } else {
-                                                Task { _ = await guideViewModel.toggleCurrentChannelSubscription() }
+                                                guideViewModel.setPlayerVolume(nextVolume)
+                                            }
+                                        },
+                                        onToggleMute: {
+                                            if let onToggleMute {
+                                                onToggleMute()
+                                            } else {
+                                                guideViewModel.togglePlayerMute()
+                                            }
+                                        },
+                                        onDraggingChanged: { dragging in
+                                            controller.setVolumeDragging(dragging)
+                                        }
+                                    )
+
+                                    PlayerCaptionsTogglePill(
+                                        isEnabled: guideViewModel.isCaptionsEnabled,
+                                        onToggle: {
+                                            if let onToggleCaptions {
+                                                onToggleCaptions()
                                             }
                                         }
                                     )
+
+                                    PlayerVideoRatingPill(
+                                        rating: guideViewModel.currentVideoRating,
+                                        isBusy: guideViewModel.isUpdatingVideoRating,
+                                        onSelectRating: { rating in
+                                            if let onRateVideo {
+                                                onRateVideo(rating)
+                                            } else {
+                                                _ = guideViewModel.beginToggleCurrentVideoRating(rating)
+                                            }
+                                        }
+                                    )
+
+                                    if let channel = guideViewModel.activeSlot?.channel {
+                                        PlayerSubscribePillButton(
+                                            channelTitle: channel.title,
+                                            isSubscribed: channel.isSubscribed,
+                                            isBusy: guideViewModel.isUpdatingSubscription,
+                                            onToggle: {
+                                                if let onToggleSubscribe {
+                                                    onToggleSubscribe()
+                                                } else {
+                                                    Task { _ = await guideViewModel.toggleCurrentChannelSubscription() }
+                                                }
+                                            }
+                                        )
+                                    }
                                 }
                             }
                             .opacity(controller.isHUDVisible ? 1.0 : 0.0)

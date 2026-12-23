@@ -15,6 +15,7 @@ let package = Package(
         .library(name: "TubeGuideIngestionRSS", targets: ["TubeGuideIngestionRSS"]),
         .library(name: "TubeGuideAudioDSP", targets: ["TubeGuideAudioDSP"]),
         .library(name: "TubeGuideInnerTube", targets: ["TubeGuideInnerTube"]),
+        .library(name: "TubeGuideGeminiDecisions", targets: ["TubeGuideGeminiDecisions"]),
         .library(name: "TubeGuideIngestionAPI", targets: ["TubeGuideIngestionAPI"]),
         .library(name: "TubeGuideScheduler", targets: ["TubeGuideScheduler"]),
         .library(name: "TubeGuideCloudSync", targets: ["TubeGuideCloudSync"]),
@@ -78,6 +79,11 @@ let package = Package(
             name: "TubeGuideInnerTube",
             dependencies: ["TubeGuideDomain"],
             path: "Packages/TubeGuideCore/Sources/InnerTube"
+        ),
+        .target(
+            name: "TubeGuideGeminiDecisions",
+            dependencies: ["TubeGuideDomain"],
+            path: "Packages/TubeGuideCore/Sources/GeminiDecisions"
         ),
 
         // MARK: - Wave 2: Engine Modules
@@ -199,6 +205,7 @@ let package = Package(
                 "TubeGuideIngestionRSS",
                 "TubeGuideAudioDSP",
                 "TubeGuideIngestionAPI",
+                "TubeGuideGeminiDecisions",
                 "TubeGuideScheduler",
                 "TubeGuideCloudSync",
                 "TubeGuideTelemetry",
@@ -243,6 +250,18 @@ let package = Package(
             name: "InnerTubeTests",
             dependencies: ["TubeGuideDomain", "TubeGuideInnerTube", "TubeGuideTelemetry", "TubeGuideTestSupport"],
             path: "Tests/InnerTubeTests"
+        ),
+        .testTarget(
+            name: "GeminiDecisionsTests",
+            dependencies: [
+                "TubeGuideDomain",
+                "TubeGuidePersistence",
+                "TubeGuideAuth",
+                "TubeGuideCloudSync",
+                "TubeGuideGeminiDecisions",
+                "TubeGuideTestSupport"
+            ],
+            path: "Tests/GeminiDecisionsTests"
         ),
         .testTarget(
             name: "TVPlayerEngineTests",
@@ -352,6 +371,7 @@ let package = Package(
                 "TubeGuideIngestionRSS",
                 "TubeGuideAudioDSP",
                 "TubeGuideIngestionAPI",
+                "TubeGuideGeminiDecisions",
                 "TubeGuideScheduler",
                 "TubeGuideCloudSync",
                 "TubeGuideTelemetry",
