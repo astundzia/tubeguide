@@ -84,4 +84,14 @@ public enum ConfigConstants {
     public static let maxEPGZoomPointsPerMinute: Double = 16.0
     /// Minimum effective slot duration in seconds after SponsorBlock adjustment.
     public static let minEffectiveDurationSec: Int = 60
+    /// Background YouTube Home / Subscriptions / Watch Later web feed sync cadence (30 minutes).
+    public static let feedSyncIntervalSec: Int = 1800
+    /// Retention window for ephemeral Home/Subscriptions/Up Next feed signals (14 days).
+    public static let feedSignalRetentionSec: Int = 14 * 86_400
+    /// Minimum semantic + lexical confidence threshold for smart auto-routing into a theme.
+    public static let smartThemeMinConfidence: Double = 0.42
+    /// Minimum watched videos from an unsubscribed creator to qualify as an implicit favorite for RSS polling.
+    public static let implicitFavoriteMinWatches: Int = 3
+    /// Upper bound on unsubscribed implicit favorite creators polled via RSS per cycle.
+    public static let implicitFavoriteMaxChannels: Int = 25
 }

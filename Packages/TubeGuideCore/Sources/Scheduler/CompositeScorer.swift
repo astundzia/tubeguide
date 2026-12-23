@@ -10,6 +10,9 @@ public struct VideoScoreComponents: Sendable, Equatable {
     public let freshness: Double
     public let engagement: Double
     public let baseScore: Double
+    public let creatorAffinity: Double?
+    public let feedSignalScore: Double?
+    public let personalizationScore: Double?
 
     public init(
         videoId: String,
@@ -18,7 +21,10 @@ public struct VideoScoreComponents: Sendable, Equatable {
         vNorm: Double,
         freshness: Double,
         engagement: Double,
-        baseScore: Double
+        baseScore: Double,
+        creatorAffinity: Double? = nil,
+        feedSignalScore: Double? = nil,
+        personalizationScore: Double? = nil
     ) {
         self.videoId = videoId
         self.themeViewPercentile = themeViewPercentile
@@ -27,6 +33,9 @@ public struct VideoScoreComponents: Sendable, Equatable {
         self.freshness = freshness
         self.engagement = engagement
         self.baseScore = baseScore
+        self.creatorAffinity = creatorAffinity
+        self.feedSignalScore = feedSignalScore
+        self.personalizationScore = personalizationScore
     }
 }
 
@@ -269,6 +278,142 @@ public struct CompositeScorer: Sendable {
         return componentsById
     }
 
+    /// Computes pre-jitter `VideoScoreComponents` with optional personalization signals
+    /// (creator affinity, YouTube feed prominence, duration preference, and age-adjusted
+    /// velocity for new uploads).
+    ///
+    /// When `personalization` is `nil`, has no signals, or `personalizationStrength <= 0`,
+    /// delegates directly to the exact Section 5.3 baseline calculation.
+    public func computeBaseComponents(
+        for candidates: [Video],
+        channelsById: [String: Channel],
+        viewPriority: ViewPriorityLevel,
+        activeRecencyWindow: RecencyWindow,
+        now: Int,
+        personalization: PersonalizationProfile?,
+        personalizationStrength: Double
+    ) -> [String: VideoScoreComponents] {
+        guard !candidates.isEmpty else { return [:] }
+        let strength = personalizationStrength.isFinite
+            ? min(1.0, max(0.0, personalizationStrength))
+            : 0.0
+        guard let profile = personalization, strength > 0.0001, profile.hasAnySignals else {
+            return computeBaseComponents(
+                for: candidates,
+                channelsById: channelsById,
+                viewPriority: viewPriority,
+                activeRecencyWindow: activeRecencyWindow,
+                now: now
+            )
+        }
+
+        var themeLogViews: [Double] = []
+        themeLogViews.reserveCapacity(candidates.count)
+        var themeEngagements: [Double] = []
+        themeEngagements.reserveCapacity(candidates.count)
+        var channelRelViewsPerCandidate: [Double] = []
+        channelRelViewsPerCandidate.reserveCapacity(candidates.count)
+        var channelRelViewsRaw: [String: [Double]] = [:]
+
+        for video in candidates {
+            let logViews = Self.logViewsMetric(viewCount: video.viewCount)
+            let medianViews = channelsById[video.channelId]?.medianViews ?? 1
+            let rawChannelRel = Self.channelRelativeViewsMetric(
+                viewCount: video.viewCount,
+                medianViews: medianViews
+            )
+            let velocityChannelRel = PersonalizationProfile.effectiveChannelRelativeViewsMetric(
+                viewCount: video.viewCount,
+                medianViews: medianViews,
+                publishedAt: video.publishedAt,
+                now: now
+            )
+            let blendedChannelRel = rawChannelRel + (velocityChannelRel - rawChannelRel) * strength
+            let engagement = Self.engagementMetric(
+                likeCount: video.likeCount,
+                viewCount: video.viewCount
+            )
+
+            themeLogViews.append(logViews)
+            themeEngagements.append(engagement)
+            channelRelViewsPerCandidate.append(blendedChannelRel)
+            channelRelViewsRaw[video.channelId, default: []].append(blendedChannelRel)
+        }
+
+        let sortedThemeLogViews = themeLogViews.sorted()
+        let sortedThemeEngagements = themeEngagements.sorted()
+        let sortedChannelRelViews = channelRelViewsRaw.mapValues { $0.sorted() }
+
+        let halfLifeDays = activeRecencyWindow.halfLifeDays
+        let hasAffinity = !profile.creatorAffinityByChannelId.isEmpty
+        let hasFeedSignals = !profile.feedSignalsByVideoId.isEmpty
+        let wViews = viewPriority.weight
+        let wAffinity = hasAffinity ? (0.85 * strength) : 0.0
+        let wFeed = hasFeedSignals ? (0.90 * strength) : 0.0
+
+        var componentsById: [String: VideoScoreComponents] = [:]
+        componentsById.reserveCapacity(candidates.count)
+
+        for (index, video) in candidates.enumerated() {
+            let logViews = themeLogViews[index]
+            let channelRel = channelRelViewsPerCandidate[index]
+            let engMetric = themeEngagements[index]
+
+            let pctTheme = Self.percentileRank(of: logViews, inSorted: sortedThemeLogViews)
+            let pctChannel = Self.percentileRank(
+                of: channelRel,
+                inSorted: sortedChannelRelViews[video.channelId] ?? []
+            )
+            let vNorm = 0.5 * pctTheme + 0.5 * pctChannel
+            let freshness = Self.freshnessScore(
+                publishedAt: video.publishedAt,
+                now: now,
+                halfLifeDays: halfLifeDays
+            )
+            let engagement = Self.percentileRank(of: engMetric, inSorted: sortedThemeEngagements)
+
+            let rawAffinity = profile.creatorAffinity(for: video.channelId)
+            let affinityUnit = profile.creatorAffinityUnit(for: video.channelId)
+            let feedScore = profile.feedScore(for: video.videoId, now: now)
+            let durationMatch = profile.durationMatchScore(for: video.rawDurationSec)
+            let wDuration = durationMatch != nil ? (0.20 * strength) : 0.0
+            let freshUploadBonus = profile.freshUploadBonus(
+                for: video,
+                channel: channelsById[video.channelId],
+                now: now
+            ) * strength
+
+            let numerator = (wViews * vNorm)
+                + (Self.freshnessWeight * freshness)
+                + (Self.engagementWeight * engagement)
+                + (wAffinity * affinityUnit)
+                + (wFeed * feedScore)
+                + (wDuration * (durationMatch ?? 0.5))
+            let denominator = wViews + Self.freshnessWeight + Self.engagementWeight + wAffinity + wFeed + wDuration
+            let base = min(1.0, max(0.0, (numerator / denominator) + freshUploadBonus))
+
+            let personalizationWeightSum = wAffinity + wFeed + wDuration
+            let personalizationCombined: Double? = personalizationWeightSum > 0
+                ? ((wAffinity * affinityUnit) + (wFeed * feedScore) + (wDuration * (durationMatch ?? 0.5))) / personalizationWeightSum
+                : nil
+
+            componentsById[video.videoId] = VideoScoreComponents(
+                videoId: video.videoId,
+                themeViewPercentile: pctTheme,
+                channelViewPercentile: pctChannel,
+                vNorm: vNorm,
+                freshness: freshness,
+                engagement: engagement,
+                baseScore: base,
+                creatorAffinity: hasAffinity ? rawAffinity : nil,
+                feedSignalScore: hasFeedSignals ? feedScore : nil,
+                personalizationScore: personalizationCombined
+            )
+        }
+
+        return componentsById
+    }
+
     /// Scores and deterministically ranks `candidates` for `(utcDateString(now), themeId, slotIndex)`.
     public func scoreCandidates(
         _ candidates: [Video],
@@ -279,13 +424,38 @@ public struct CompositeScorer: Sendable {
         themeId: String,
         slotIndex: Int
     ) -> [ScoredCandidate] {
+        scoreCandidates(
+            candidates,
+            channelsById: channelsById,
+            settings: settings,
+            activeRecencyWindow: activeRecencyWindow,
+            now: now,
+            themeId: themeId,
+            slotIndex: slotIndex,
+            personalization: nil
+        )
+    }
+
+    /// Scores and deterministically ranks `candidates` with optional personalization signals.
+    public func scoreCandidates(
+        _ candidates: [Video],
+        channelsById: [String: Channel],
+        settings: CurationSettings,
+        activeRecencyWindow: RecencyWindow,
+        now: Int,
+        themeId: String,
+        slotIndex: Int,
+        personalization: PersonalizationProfile?
+    ) -> [ScoredCandidate] {
         guard !candidates.isEmpty else { return [] }
         let baseComponents = computeBaseComponents(
             for: candidates,
             channelsById: channelsById,
             viewPriority: settings.viewPriority,
             activeRecencyWindow: activeRecencyWindow,
-            now: now
+            now: now,
+            personalization: personalization,
+            personalizationStrength: settings.personalizationStrength
         )
         let utcDate = DeterministicPRNG.utcDateString(from: now)
         return applySlotJitter(

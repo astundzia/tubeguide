@@ -175,6 +175,7 @@ public struct SettingsAccountContext {
     public var isOAuthSignedIn: Bool
     public var accountEmail: String?
     public var initialHistorySyncStatus: HistorySyncStatus
+    public var initialFeedSyncStatus: FeedSyncStatus
     public var onSaveOAuthCredentials: (@MainActor (_ clientID: String, _ clientSecret: String?) async throws -> Void)?
     public var onImportOAuthClientJSON: (@MainActor (URL) async throws -> String)?
     public var onChooseOAuthJSONURL: @MainActor () -> URL?
@@ -185,6 +186,7 @@ public struct SettingsAccountContext {
     public var onOpenStartupLoginFlow: (@MainActor () -> Void)?
     public var onOpenThemeRecommendations: (@MainActor () -> Void)?
     public var onSyncWatchHistoryNow: (@MainActor () async throws -> Int)?
+    public var onSyncYouTubeFeedsNow: (@MainActor () async throws -> String)?
     public var onChooseBackupURL: @MainActor () -> URL?
     public var onBackupCompleted: (@MainActor (URL) -> Void)?
     public var onChooseTakeoutURL: @MainActor () -> URL?
@@ -213,6 +215,7 @@ public struct SettingsAccountContext {
         isOAuthSignedIn: Bool = false,
         accountEmail: String? = nil,
         initialHistorySyncStatus: HistorySyncStatus = HistorySyncStatus(),
+        initialFeedSyncStatus: FeedSyncStatus = FeedSyncStatus(),
         onSaveOAuthCredentials: (@MainActor (_ clientID: String, _ clientSecret: String?) async throws -> Void)? = nil,
         onImportOAuthClientJSON: (@MainActor (URL) async throws -> String)? = nil,
         onChooseOAuthJSONURL: @escaping @MainActor () -> URL? = { SettingsFilePanels.chooseOAuthClientJSONURL() },
@@ -223,6 +226,7 @@ public struct SettingsAccountContext {
         onOpenStartupLoginFlow: (@MainActor () -> Void)? = nil,
         onOpenThemeRecommendations: (@MainActor () -> Void)? = nil,
         onSyncWatchHistoryNow: (@MainActor () async throws -> Int)? = nil,
+        onSyncYouTubeFeedsNow: (@MainActor () async throws -> String)? = nil,
         onChooseBackupURL: @escaping @MainActor () -> URL? = { SettingsFilePanels.chooseDatabaseBackupURL() },
         onBackupCompleted: (@MainActor (URL) -> Void)? = nil,
         onChooseTakeoutURL: @escaping @MainActor () -> URL? = { SettingsFilePanels.chooseTakeoutJSONURL() },
@@ -250,6 +254,7 @@ public struct SettingsAccountContext {
         self.isOAuthSignedIn = isOAuthSignedIn
         self.accountEmail = accountEmail
         self.initialHistorySyncStatus = initialHistorySyncStatus
+        self.initialFeedSyncStatus = initialFeedSyncStatus
         self.onSaveOAuthCredentials = onSaveOAuthCredentials
         self.onImportOAuthClientJSON = onImportOAuthClientJSON
         self.onChooseOAuthJSONURL = onChooseOAuthJSONURL
@@ -260,6 +265,7 @@ public struct SettingsAccountContext {
         self.onOpenStartupLoginFlow = onOpenStartupLoginFlow
         self.onOpenThemeRecommendations = onOpenThemeRecommendations
         self.onSyncWatchHistoryNow = onSyncWatchHistoryNow
+        self.onSyncYouTubeFeedsNow = onSyncYouTubeFeedsNow
         self.onChooseBackupURL = onChooseBackupURL
         self.onBackupCompleted = onBackupCompleted
         self.onChooseTakeoutURL = onChooseTakeoutURL
@@ -310,6 +316,9 @@ final class SettingsRootUIState: ObservableObject {
     @Published var historySyncStatus: HistorySyncStatus
     @Published var isSyncingWatchHistory: Bool = false
     @Published var historySyncFeedback: String?
+    @Published var feedSyncStatus: FeedSyncStatus
+    @Published var isSyncingYouTubeFeeds: Bool = false
+    @Published var feedSyncFeedback: String?
     @Published var isPerformingOAuthAction: Bool = false
     var oauthActionGeneration: Int = 0
     @Published var isEditingOAuthClient: Bool = false
@@ -337,10 +346,12 @@ final class SettingsRootUIState: ObservableObject {
 
     init(
         initialHistorySyncStatus: HistorySyncStatus = HistorySyncStatus(),
+        initialFeedSyncStatus: FeedSyncStatus = FeedSyncStatus(),
         initialClientID: String? = nil,
         initialRemoteAPIPort: Int = 17842
     ) {
         self.historySyncStatus = initialHistorySyncStatus
+        self.feedSyncStatus = initialFeedSyncStatus
         self.draftOAuthClientID = initialClientID ?? ""
         self.draftRemoteAPIPort = "\(initialRemoteAPIPort)"
     }
@@ -371,6 +382,7 @@ public struct SettingsRootView: View {
         self._uiState = StateObject(
             wrappedValue: SettingsRootUIState(
                 initialHistorySyncStatus: accountContext.initialHistorySyncStatus,
+                initialFeedSyncStatus: accountContext.initialFeedSyncStatus,
                 initialClientID: accountContext.oauthClientID,
                 initialRemoteAPIPort: accountContext.remoteAPI?.port ?? 17842
             )
@@ -920,8 +932,21 @@ public struct SettingsRootView: View {
         )
         let varietyBinding = settingBinding(\.dynamicCreatorVariety)
         let recencyBinding = settingBinding(\.recencyWindow)
+        let syncHomeFeedBinding = settingBinding(\.syncYouTubeHomeFeed)
+        let syncWatchLaterBinding = settingBinding(\.syncWatchLaterFeed)
+        let harvestUpNextBinding = settingBinding(\.harvestUpNextRecommendations)
+        let autoRouteThemesBinding = settingBinding(\.autoRouteFeedVideosToThemes)
+        let pollImplicitCreatorsBinding = settingBinding(\.pollImplicitFavoriteCreators)
+        let personalizationPctBinding = Binding<Double>(
+            get: { (viewModel.settings.personalizationStrength * 100.0).rounded() },
+            set: { newPct in
+                let stepped = (min(100.0, max(0.0, newPct)) / 5.0).rounded() * 5.0
+                autoSaveSetting { $0.personalizationStrength = stepped / 100.0 }
+            }
+        )
 
         let subscribedPercent = Int((viewModel.settings.preferSubscribedRatio * 100.0).rounded())
+        let personalizationPercent = Int((viewModel.settings.personalizationStrength * 100.0).rounded())
         let discoveryPaused = subscribedPercent >= 100
 
         return VStack(alignment: .leading, spacing: 16) {
@@ -1070,6 +1095,150 @@ public struct SettingsRootView: View {
                         .pickerStyle(.menu)
                         .labelsHidden()
                         .frame(width: 190)
+                    }
+                }
+            }
+
+            settingsCard(title: "Intelligent Feeds & Personalization", systemImage: "sparkles") {
+                VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("Personalization Strength")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(BroadcastTheme.textPrimary)
+                            Spacer()
+                            Text(personalizationPercent == 0 ? "Off (Classic Ranking)" : "\(personalizationPercent)%")
+                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(personalizationPercent == 0 ? BroadcastTheme.textMuted : BroadcastTheme.premiumGold)
+                        }
+
+                        Slider(value: personalizationPctBinding, in: 0...100, step: 5)
+                            .tint(BroadcastTheme.premiumGold)
+
+                        Text("Blends your watch completion affinity, Thumbs Up/Down, skips, YouTube Home/Watch Later prominence, and early view velocity for brand-new uploads.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(BroadcastTheme.textSecondary)
+                    }
+
+                    Divider().overlay(BroadcastTheme.hairlineBorder)
+
+                    Toggle(isOn: syncHomeFeedBinding) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Sync YouTube Home & Subscriptions feeds (CH 01 • For You)")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(BroadcastTheme.textPrimary)
+                            Text("Uses your signed-in YouTube web session to pull personalized Home recommendations, topic chips, and real-time Subscriptions feed videos.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(BroadcastTheme.textSecondary)
+                        }
+                    }
+                    .toggleStyle(.switch)
+
+                    Toggle(isOn: syncWatchLaterBinding) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Sync Watch Later playlist (CH 03 • Watch Later)")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(BroadcastTheme.textPrimary)
+                            Text("Turns your saved YouTube Watch Later queue into a dedicated channel and boosts saved videos across matching themes.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(BroadcastTheme.textSecondary)
+                        }
+                    }
+                    .toggleStyle(.switch)
+
+                    Toggle(isOn: harvestUpNextBinding) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Learn from \"Up Next\" recommendations while watching")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(BroadcastTheme.textPrimary)
+                            Text("Passively collects related videos from videos you finish or thumbs-up, with zero extra background page loads.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(BroadcastTheme.textSecondary)
+                        }
+                    }
+                    .toggleStyle(.switch)
+
+                    Toggle(isOn: autoRouteThemesBinding) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Auto-route feed videos into matching themed channels")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(BroadcastTheme.textPrimary)
+                            Text("On-device semantic matching routes Home, Topic Chip, Watch Later, and Up Next videos into your relevant topic channels.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(BroadcastTheme.textSecondary)
+                        }
+                    }
+                    .toggleStyle(.switch)
+
+                    Toggle(isOn: pollImplicitCreatorsBinding) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Auto-follow frequently watched unsubscribed creators")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(BroadcastTheme.textPrimary)
+                            Text("Silently polls zero-quota RSS feeds for up to \(ConfigConstants.implicitFavoriteMaxChannels) unsubscribed creators you watch repeatedly.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(BroadcastTheme.textSecondary)
+                        }
+                    }
+                    .toggleStyle(.switch)
+
+                    if let onSyncFeeds = accountContext.onSyncYouTubeFeedsNow {
+                        Divider().overlay(BroadcastTheme.hairlineBorder)
+
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                if let feedback = uiState.feedSyncFeedback {
+                                    Text(feedback)
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(Color(hex: "#2ECC71"))
+                                } else if let err = uiState.feedSyncStatus.lastError, !err.isEmpty {
+                                    Text(err)
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(BroadcastTheme.liveRed)
+                                        .lineLimit(2)
+                                } else {
+                                    let status = uiState.feedSyncStatus
+                                    let countsText = status.totalSyncedFeedVideos > 0
+                                        ? "Home: \(status.homeFeedCount) • Subs: \(status.subscriptionsFeedCount) • Watch Later: \(status.watchLaterCount) • Smart-routed: \(status.routedVideoCount)"
+                                        : "Pulls your YouTube Home, Subscriptions, and Watch Later feeds right now."
+                                    Text(countsText)
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(BroadcastTheme.textSecondary)
+                                }
+                                Text(formattedLastSyncText(unix: uiState.feedSyncStatus.lastSyncAt))
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(BroadcastTheme.textMuted)
+                            }
+
+                            Spacer()
+
+                            Button {
+                                Task {
+                                    uiState.isSyncingYouTubeFeeds = true
+                                    uiState.feedSyncFeedback = nil
+                                    defer { uiState.isSyncingYouTubeFeeds = false }
+                                    do {
+                                        let summary = try await onSyncFeeds()
+                                        uiState.feedSyncFeedback = summary
+                                        uiState.feedSyncStatus.lastSyncAt = Int(Date().timeIntervalSince1970)
+                                        uiState.feedSyncStatus.lastError = nil
+                                    } catch {
+                                        uiState.feedSyncStatus.lastError = error.localizedDescription
+                                    }
+                                }
+                            } label: {
+                                if uiState.isSyncingYouTubeFeeds {
+                                    HStack(spacing: 6) {
+                                        ProgressView().controlSize(.mini)
+                                        Text("Syncing Feeds…")
+                                    }
+                                } else {
+                                    Label("Sync YouTube Feeds Now", systemImage: "sparkles")
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(uiState.isSyncingYouTubeFeeds || viewModel.isBusy)
+                        }
                     }
                 }
             }

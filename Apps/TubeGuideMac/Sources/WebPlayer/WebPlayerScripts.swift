@@ -11,6 +11,7 @@ public enum WebPlayerBridgeEvent: Sendable, Equatable {
     case error(message: String, videoId: String = "")
     case subscriptionResult(channelId: String, subscribed: Bool, ok: Bool, message: String = "")
     case ratingResult(videoId: String, rating: VideoRating, ok: Bool, message: String = "")
+    case relatedVideos(sourceVideoId: String, items: [RelatedVideoStub])
 }
 
 /// Live control commands dispatched from SwiftUI / keyboard shortcuts into `YouTubeWebPlayerView`.
@@ -451,6 +452,7 @@ public struct WebPlayerScripts: Sendable {
           var lastReadyVideoId = null;
           var lastEndedVideoId = null;
           var lastLiveEdgeJumpVideoId = null;
+          var lastHarvestedRelatedVideoId = null;
           var lastErrorMessage = null;
           var wasAdShowing = false;
           var programmaticCaptionsOverride = null;
@@ -794,6 +796,221 @@ public struct WebPlayerScripts: Sendable {
               }
             } catch (_) {}
             return 'none';
+          }
+
+          function extractYouTubeText(obj) {
+            if (!obj) return '';
+            if (typeof obj === 'string') return obj.trim();
+            if (typeof obj.simpleText === 'string') return obj.simpleText.trim();
+            if (typeof obj.content === 'string') return obj.content.trim();
+            if (Array.isArray(obj.runs)) {
+              var out = '';
+              for (var i = 0; i < obj.runs.length; i++) {
+                if (obj.runs[i] && typeof obj.runs[i].text === 'string') {
+                  out += obj.runs[i].text;
+                }
+              }
+              return out.trim();
+            }
+            return '';
+          }
+
+          function parseDurationClockSec(text) {
+            var trimmed = String(text || '').trim();
+            if (!trimmed || trimmed.indexOf(':') === -1) return null;
+            var parts = trimmed.split(':');
+            if (parts.length < 2 || parts.length > 3) return null;
+            var total = 0;
+            for (var i = 0; i < parts.length; i++) {
+              var n = parseInt(parts[i], 10);
+              if (!Number.isFinite(n) || n < 0) return null;
+              total = total * 60 + n;
+            }
+            return total > 0 ? total : null;
+          }
+
+          function parseCompactViewCount(text) {
+            var lower = String(text || '').toLowerCase();
+            if (!lower || (lower.indexOf('view') === -1 && lower.indexOf('watching') === -1)) return null;
+            var m = /([0-9][0-9.,]*)\\s*([kmb])?/.exec(lower);
+            if (!m || !m[1]) return null;
+            var raw = m[1];
+            var suffix = m[2] || '';
+            var cleaned = suffix ? raw.replace(/,/g, '') : raw.replace(/[.,]/g, '');
+            var value = parseFloat(cleaned);
+            if (!Number.isFinite(value) || value < 0) return null;
+            var mult = 1;
+            if (suffix === 'k') mult = 1000;
+            else if (suffix === 'm') mult = 1000000;
+            else if (suffix === 'b') mult = 1000000000;
+            return Math.round(value * mult);
+          }
+
+          function harvestRelatedVideosIfAvailable(sourceVideoId) {
+            var vid = String(sourceVideoId || '').trim();
+            if (!vid || lastHarvestedRelatedVideoId === vid) return false;
+            try {
+              var results = null;
+              var initialData = window.ytInitialData;
+              var endpointVid = initialData
+                && initialData.currentVideoEndpoint
+                && initialData.currentVideoEndpoint.watchEndpoint
+                && initialData.currentVideoEndpoint.watchEndpoint.videoId;
+              if (initialData && (!endpointVid || endpointVid === vid)) {
+                results = initialData.contents
+                  && initialData.contents.twoColumnWatchNextResults
+                  && initialData.contents.twoColumnWatchNextResults.secondaryResults
+                  && initialData.contents.twoColumnWatchNextResults.secondaryResults.secondaryResults
+                  && initialData.contents.twoColumnWatchNextResults.secondaryResults.secondaryResults.results;
+              }
+              if ((!Array.isArray(results) || results.length === 0) && typeof document !== 'undefined' && typeof document.querySelector === 'function') {
+                var secEl = document.querySelector('ytd-watch-next-secondary-results-renderer');
+                if (secEl && secEl.data && Array.isArray(secEl.data.results)) {
+                  results = secEl.data.results;
+                }
+              }
+              if (!Array.isArray(results) || results.length === 0) return false;
+
+              var items = [];
+              var seen = {};
+              for (var i = 0; i < results.length && items.length < 12; i++) {
+                var entry = results[i];
+                if (!entry || typeof entry !== 'object') continue;
+
+                var compact = entry.compactVideoRenderer;
+                if (compact && typeof compact.videoId === 'string') {
+                  var cVid = compact.videoId.trim();
+                  if (!cVid || cVid === vid || seen[cVid]) continue;
+                  var cUrl = (compact.navigationEndpoint && compact.navigationEndpoint.commandMetadata && compact.navigationEndpoint.commandMetadata.webCommandMetadata && compact.navigationEndpoint.commandMetadata.webCommandMetadata.url) || '';
+                  if (cUrl.indexOf('/shorts/') !== -1) continue;
+                  var cTitle = extractYouTubeText(compact.title);
+                  if (!cTitle) continue;
+                  var lengthStr = extractYouTubeText(compact.lengthText);
+                  if (!lengthStr && Array.isArray(compact.thumbnailOverlays)) {
+                    for (var o = 0; o < compact.thumbnailOverlays.length; o++) {
+                      var ts = compact.thumbnailOverlays[o] && compact.thumbnailOverlays[o].thumbnailOverlayTimeStatusRenderer;
+                      if (ts && ts.style === 'LIVE') { lengthStr = 'LIVE'; break; }
+                      if (ts && ts.text) { lengthStr = extractYouTubeText(ts.text); break; }
+                    }
+                  }
+                  var upperLen = String(lengthStr || '').toUpperCase();
+                  if (upperLen === 'LIVE' || upperLen === 'UPCOMING' || upperLen === 'SHORTS') continue;
+                  var durationSec = parseDurationClockSec(lengthStr);
+                  var byline = compact.longBylineText || compact.shortBylineText;
+                  var channelTitle = extractYouTubeText(byline) || null;
+                  var channelId = null;
+                  if (byline && Array.isArray(byline.runs)) {
+                    for (var r = 0; r < byline.runs.length; r++) {
+                      var bid = byline.runs[r] && byline.runs[r].navigationEndpoint && byline.runs[r].navigationEndpoint.browseEndpoint && byline.runs[r].navigationEndpoint.browseEndpoint.browseId;
+                      if (typeof bid === 'string' && bid.indexOf('UC') === 0) { channelId = bid; break; }
+                    }
+                  }
+                  var viewCount = parseCompactViewCount(extractYouTubeText(compact.viewCountText) || extractYouTubeText(compact.shortViewCountText));
+                  var thumbURL = null;
+                  if (compact.thumbnail && Array.isArray(compact.thumbnail.thumbnails) && compact.thumbnail.thumbnails.length > 0) {
+                    var lastT = compact.thumbnail.thumbnails[compact.thumbnail.thumbnails.length - 1];
+                    if (lastT && typeof lastT.url === 'string') thumbURL = lastT.url;
+                  }
+                  seen[cVid] = true;
+                  items.push({
+                    videoId: cVid,
+                    title: cTitle,
+                    channelId: channelId,
+                    channelTitle: channelTitle,
+                    durationSec: durationSec,
+                    viewCount: viewCount,
+                    thumbnailURL: thumbURL,
+                    rank: items.length
+                  });
+                  continue;
+                }
+
+                var lockup = entry.lockupViewModel;
+                if (lockup && typeof lockup === 'object') {
+                  var contentType = String(lockup.contentType || '');
+                  if (contentType && contentType !== 'LOCKUP_CONTENT_TYPE_VIDEO') continue;
+                  var lVid = (typeof lockup.contentId === 'string' && lockup.contentId.length === 11)
+                    ? lockup.contentId
+                    : (lockup.rendererContext && lockup.rendererContext.commandContext && lockup.rendererContext.commandContext.onTap && lockup.rendererContext.commandContext.onTap.innertubeCommand && lockup.rendererContext.commandContext.onTap.innertubeCommand.watchEndpoint && lockup.rendererContext.commandContext.onTap.innertubeCommand.watchEndpoint.videoId);
+                  if (!lVid || typeof lVid !== 'string' || lVid === vid || seen[lVid]) continue;
+                  var meta = lockup.metadata && lockup.metadata.lockupMetadataViewModel;
+                  var lTitle = extractYouTubeText(meta && meta.title);
+                  if (!lTitle) continue;
+                  var lChannelTitle = null;
+                  var lChannelId = null;
+                  var lViewCount = null;
+                  var rows = meta && meta.metadata && meta.metadata.contentMetadataViewModel && meta.metadata.contentMetadataViewModel.metadataRows;
+                  if (Array.isArray(rows)) {
+                    for (var rowIdx = 0; rowIdx < rows.length; rowIdx++) {
+                      var parts = rows[rowIdx] && rows[rowIdx].metadataParts;
+                      if (!Array.isArray(parts)) continue;
+                      for (var pIdx = 0; pIdx < parts.length; pIdx++) {
+                        var pText = extractYouTubeText(parts[pIdx] && parts[pIdx].text);
+                        if (!pText) continue;
+                        if (rowIdx === 0 && !lChannelTitle) lChannelTitle = pText;
+                        else if (lViewCount === null) {
+                          var vc = parseCompactViewCount(pText);
+                          if (vc !== null) lViewCount = vc;
+                        }
+                      }
+                    }
+                  }
+                  var avatarBrowseId = meta && meta.image && meta.image.decoratedAvatarViewModel && meta.image.decoratedAvatarViewModel.rendererContext && meta.image.decoratedAvatarViewModel.rendererContext.commandContext && meta.image.decoratedAvatarViewModel.rendererContext.commandContext.onTap && meta.image.decoratedAvatarViewModel.rendererContext.commandContext.onTap.innertubeCommand && meta.image.decoratedAvatarViewModel.rendererContext.commandContext.onTap.innertubeCommand.browseEndpoint && meta.image.decoratedAvatarViewModel.rendererContext.commandContext.onTap.innertubeCommand.browseEndpoint.browseId;
+                  if (typeof avatarBrowseId === 'string' && avatarBrowseId.indexOf('UC') === 0) {
+                    lChannelId = avatarBrowseId;
+                  }
+                  var lDurationSec = null;
+                  var isLiveLockup = false;
+                  var lThumbURL = null;
+                  var thumbVM = lockup.contentImage && lockup.contentImage.thumbnailViewModel;
+                  if (thumbVM) {
+                    var srcs = thumbVM.image && thumbVM.image.sources;
+                    if (Array.isArray(srcs) && srcs.length > 0 && srcs[srcs.length - 1] && typeof srcs[srcs.length - 1].url === 'string') {
+                      lThumbURL = srcs[srcs.length - 1].url;
+                    }
+                    if (Array.isArray(thumbVM.overlays)) {
+                      for (var ov = 0; ov < thumbVM.overlays.length; ov++) {
+                        var badges = thumbVM.overlays[ov] && thumbVM.overlays[ov].thumbnailOverlayBadgeViewModel && thumbVM.overlays[ov].thumbnailOverlayBadgeViewModel.thumbnailBadges;
+                        if (!Array.isArray(badges)) continue;
+                        for (var b = 0; b < badges.length; b++) {
+                          var bvm = badges[b] && badges[b].thumbnailBadgeViewModel;
+                          var bText = String((bvm && bvm.text) || '').trim();
+                          var bUpper = bText.toUpperCase();
+                          if (bUpper === 'LIVE' || bUpper === 'UPCOMING' || bUpper === 'SHORTS' || (bvm && bvm.badgeStyle === 'THUMBNAIL_OVERLAY_BADGE_STYLE_LIVE')) {
+                            isLiveLockup = true;
+                          } else if (lDurationSec === null) {
+                            lDurationSec = parseDurationClockSec(bText);
+                          }
+                        }
+                      }
+                    }
+                  }
+                  if (isLiveLockup) continue;
+                  seen[lVid] = true;
+                  items.push({
+                    videoId: lVid,
+                    title: lTitle,
+                    channelId: lChannelId,
+                    channelTitle: lChannelTitle,
+                    durationSec: lDurationSec,
+                    viewCount: lViewCount,
+                    thumbnailURL: lThumbURL,
+                    rank: items.length
+                  });
+                }
+              }
+
+              if (items.length === 0) return false;
+              lastHarvestedRelatedVideoId = vid;
+              postBridgeMessage({
+                type: 'relatedVideos',
+                sourceVideoId: vid,
+                items: items
+              });
+              return true;
+            } catch (_) {
+              return false;
+            }
           }
 
           function applyEffectiveMuteState(player, video, syncPersistedPlayer) {
@@ -1273,6 +1490,9 @@ public struct WebPlayerScripts: Sendable {
               cachedQualityLabel = resolveQualityLabel(player);
               cachedCaptionsEnabled = resolveCaptionsEnabled(player, video);
               cachedVideoRating = resolveVideoRating(videoId);
+              if (!adShowing && videoId && lastHarvestedRelatedVideoId !== videoId) {
+                harvestRelatedVideosIfAvailable(videoId);
+              }
             }
 
             var unavailableReason = cachedUnavailableReason;
@@ -2001,6 +2221,44 @@ public struct WebPlayerScripts: Sendable {
             let ok = extractBool(dict["ok"]) ?? false
             let message = (dict["message"] as? String) ?? ""
             return .ratingResult(videoId: videoId, rating: rating, ok: ok, message: message)
+
+        case "relatedVideos":
+            guard let sourceVideoId = (dict["sourceVideoId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !sourceVideoId.isEmpty,
+                  let rawItems = dict["items"] as? [[String: Any]]
+            else {
+                return nil
+            }
+            var parsed: [RelatedVideoStub] = []
+            parsed.reserveCapacity(rawItems.count)
+            for (index, item) in rawItems.enumerated() {
+                guard let videoId = (item["videoId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !videoId.isEmpty,
+                      let title = (item["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !title.isEmpty
+                else {
+                    continue
+                }
+                let channelId = (item["channelId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let channelTitle = (item["channelTitle"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let durationSec = extractFiniteDouble(item["durationSec"]).map { Int($0.rounded()) }
+                let viewCount = extractFiniteDouble(item["viewCount"]).map { Int($0.rounded()) }
+                let thumbnailURL = (item["thumbnailURL"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let rank = extractFiniteDouble(item["rank"]).map { Int($0.rounded()) } ?? index
+                parsed.append(
+                    RelatedVideoStub(
+                        videoId: videoId,
+                        title: title,
+                        channelId: channelId?.isEmpty == true ? nil : channelId,
+                        channelTitle: channelTitle?.isEmpty == true ? nil : channelTitle,
+                        durationSec: durationSec,
+                        viewCount: viewCount,
+                        thumbnailURL: thumbnailURL?.isEmpty == true ? nil : thumbnailURL,
+                        rank: max(0, rank)
+                    )
+                )
+            }
+            return .relatedVideos(sourceVideoId: sourceVideoId, items: parsed)
 
         default:
             return nil

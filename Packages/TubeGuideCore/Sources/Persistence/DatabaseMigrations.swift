@@ -219,6 +219,46 @@ internal enum DatabaseMigrator {
                 "DROP INDEX IF EXISTS idx_watch_history_source_pct;",
                 "DROP INDEX IF EXISTS idx_videos_channel_id;"
             ]
+        ),
+        DatabaseMigration(
+            version: 6,
+            name: "intelligent_feeds_and_personalization_v6",
+            statements: [
+                """
+                CREATE TABLE IF NOT EXISTS feed_signals (
+                    video_id                TEXT NOT NULL REFERENCES videos(video_id) ON DELETE CASCADE,
+                    source                  TEXT NOT NULL,
+                    rank                    INTEGER NOT NULL DEFAULT 0,
+                    topic_label             TEXT,
+                    source_video_id         TEXT,
+                    seen_at                 INTEGER NOT NULL,
+                    PRIMARY KEY (video_id, source)
+                );
+                """,
+                "CREATE INDEX IF NOT EXISTS idx_feed_signals_source_seen ON feed_signals(source, seen_at DESC, rank ASC);",
+                "CREATE INDEX IF NOT EXISTS idx_feed_signals_seen_at ON feed_signals(seen_at DESC);",
+                """
+                CREATE TABLE IF NOT EXISTS smart_theme_assignments (
+                    video_id                TEXT NOT NULL REFERENCES videos(video_id) ON DELETE CASCADE,
+                    theme_id                TEXT NOT NULL REFERENCES themes(theme_id) ON DELETE CASCADE,
+                    confidence              REAL NOT NULL,
+                    reason                  TEXT NOT NULL,
+                    assigned_at             INTEGER NOT NULL,
+                    PRIMARY KEY (video_id, theme_id)
+                );
+                """,
+                "CREATE INDEX IF NOT EXISTS idx_smart_theme_assignments_theme ON smart_theme_assignments(theme_id, confidence DESC);",
+                """
+                CREATE TABLE IF NOT EXISTS video_interactions (
+                    video_id                TEXT NOT NULL,
+                    channel_id              TEXT NOT NULL,
+                    kind                    TEXT NOT NULL,
+                    recorded_at             INTEGER NOT NULL,
+                    PRIMARY KEY (video_id, kind)
+                );
+                """,
+                "CREATE INDEX IF NOT EXISTS idx_video_interactions_channel ON video_interactions(channel_id, recorded_at DESC);"
+            ]
         )
     ]
 

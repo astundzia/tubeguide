@@ -250,6 +250,7 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
     public let onError: (@MainActor (String) -> Void)?
     public let onSubscriptionResult: (@MainActor (String, Bool, Bool, String) -> Void)?
     public let onRatingResult: (@MainActor (String, VideoRating, Bool, String) -> Void)?
+    public let onRelatedVideos: (@MainActor (String, [RelatedVideoStub]) -> Void)?
 
     public init(
         videoId: String,
@@ -276,7 +277,8 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
         onReady: (@MainActor (String) -> Void)? = nil,
         onError: (@MainActor (String) -> Void)? = nil,
         onSubscriptionResult: (@MainActor (String, Bool, Bool, String) -> Void)? = nil,
-        onRatingResult: (@MainActor (String, VideoRating, Bool, String) -> Void)? = nil
+        onRatingResult: (@MainActor (String, VideoRating, Bool, String) -> Void)? = nil,
+        onRelatedVideos: (@MainActor (String, [RelatedVideoStub]) -> Void)? = nil
     ) {
         self.videoId = videoId
         self.startSeconds = startSeconds
@@ -303,6 +305,7 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
         self.onError = onError
         self.onSubscriptionResult = onSubscriptionResult
         self.onRatingResult = onRatingResult
+        self.onRelatedVideos = onRelatedVideos
     }
 
     public func makeCoordinator() -> Coordinator {
@@ -931,6 +934,10 @@ public struct YouTubeWebPlayerView: NSViewRepresentable {
 
             case .ratingResult(let videoId, let rating, let ok, let message):
                 parent.onRatingResult?(videoId, rating, ok, message)
+
+            case .relatedVideos(let sourceVideoId, let items):
+                guard matchesCurrentVideo(sourceVideoId), !items.isEmpty else { return }
+                parent.onRelatedVideos?(sourceVideoId, items)
             }
         }
 

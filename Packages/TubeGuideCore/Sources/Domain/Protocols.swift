@@ -259,6 +259,25 @@ public protocol QuotaRepository: Sendable {
     func saveDiscoveryCache(_ entry: DiscoveryCacheEntry) async throws
 }
 
+public protocol FeedSignalRepository: Sendable {
+    func upsertFeedSignals(_ signals: [FeedSignal]) async throws
+    func fetchFeedSignals(forVideos videoIds: [String]) async throws -> [String: [FeedSignal]]
+    func fetchAllFeedSignals(since cutoffUnix: Int?) async throws -> [FeedSignal]
+    func fetchFeedVideoIds(sources: [VideoFeedSource], since cutoffUnix: Int?) async throws -> Set<String>
+    func replaceWatchLaterSignals(_ signals: [FeedSignal]) async throws
+    func pruneFeedSignals(olderThan cutoffUnix: Int) async throws
+
+    func upsertSmartThemeAssignments(_ assignments: [SmartThemeAssignment]) async throws
+    func fetchSmartThemeAssignments(forTheme themeId: String) async throws -> [SmartThemeAssignment]
+    func fetchAllSmartThemeAssignments() async throws -> [SmartThemeAssignment]
+    func deleteSmartThemeAssignments(forTheme themeId: String) async throws
+    func pruneSmartThemeAssignments(olderThan cutoffUnix: Int) async throws
+
+    func recordVideoInteraction(_ interaction: VideoInteractionSignal) async throws
+    func recordVideoInteractions(_ interactions: [VideoInteractionSignal]) async throws
+    func fetchVideoInteractions(since cutoffUnix: Int?) async throws -> [VideoInteractionSignal]
+}
+
 public protocol DatabaseStore:
     ChannelRepository,
     ThemeRepository,
@@ -267,7 +286,8 @@ public protocol DatabaseStore:
     WatchHistoryRepository,
     ScheduleRepository,
     SettingsRepository,
-    QuotaRepository
+    QuotaRepository,
+    FeedSignalRepository
 {
     func backupDatabase(to destinationURL: URL) async throws
     func recordSyncDirtyTimestamp(recordName: String, mutatedAt: Int) async throws
@@ -288,6 +308,27 @@ public extension DatabaseStore {
     func clearSyncDirtyTimestamps(recordNames: [String]) async throws {
         _ = recordNames
     }
+
+    func upsertFeedSignals(_ signals: [FeedSignal]) async throws { _ = signals }
+    func fetchFeedSignals(forVideos videoIds: [String]) async throws -> [String: [FeedSignal]] { _ = videoIds; return [:] }
+    func fetchAllFeedSignals(since cutoffUnix: Int?) async throws -> [FeedSignal] { _ = cutoffUnix; return [] }
+    func fetchFeedVideoIds(sources: [VideoFeedSource], since cutoffUnix: Int?) async throws -> Set<String> {
+        _ = sources
+        _ = cutoffUnix
+        return []
+    }
+    func replaceWatchLaterSignals(_ signals: [FeedSignal]) async throws { _ = signals }
+    func pruneFeedSignals(olderThan cutoffUnix: Int) async throws { _ = cutoffUnix }
+
+    func upsertSmartThemeAssignments(_ assignments: [SmartThemeAssignment]) async throws { _ = assignments }
+    func fetchSmartThemeAssignments(forTheme themeId: String) async throws -> [SmartThemeAssignment] { _ = themeId; return [] }
+    func fetchAllSmartThemeAssignments() async throws -> [SmartThemeAssignment] { [] }
+    func deleteSmartThemeAssignments(forTheme themeId: String) async throws { _ = themeId }
+    func pruneSmartThemeAssignments(olderThan cutoffUnix: Int) async throws { _ = cutoffUnix }
+
+    func recordVideoInteraction(_ interaction: VideoInteractionSignal) async throws { _ = interaction }
+    func recordVideoInteractions(_ interactions: [VideoInteractionSignal]) async throws { _ = interactions }
+    func fetchVideoInteractions(since cutoffUnix: Int?) async throws -> [VideoInteractionSignal] { _ = cutoffUnix; return [] }
 }
 
 // MARK: - Core Services

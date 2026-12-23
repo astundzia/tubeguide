@@ -25,7 +25,10 @@ public enum StarterThemesCatalog: Sendable {
         }
     }
 
-    public static let allSubscriptionsThemeId = "starter-all-subscriptions"
+    public static let allSubscriptionsThemeId = SpecialThemeIDs.allSubscriptions
+    public static let forYouThemeId = SpecialThemeIDs.forYouFeed
+    public static let watchLaterThemeId = SpecialThemeIDs.watchLater
+    public static let smartFeedChannelsProvisionedKey = "smart_feed_channels_provisioned_v1"
 
     public static let definitions: [Definition] = [
         Definition(
@@ -184,6 +187,37 @@ public enum StarterThemesCatalog: Sendable {
             ),
             includeKeywords: ["news", "world", "economy", "geopolitics", "finance", "analysis"],
             youtubeCategoryIds: ["25"]
+        ),
+        // Appended after the original 8 starter channels so existing definition indices remain stable.
+        Definition(
+            theme: Theme(
+                themeId: forYouThemeId,
+                channelNumber: 1,
+                name: "For You",
+                colorHex: "#F59E0B",
+                iconName: "sparkles",
+                isActive: true,
+                minDurationSec: 120,
+                maxDurationSec: 7200,
+                allowShorts: false,
+                discoveryQueries: [],
+                sortOrder: 1
+            )
+        ),
+        Definition(
+            theme: Theme(
+                themeId: watchLaterThemeId,
+                channelNumber: 3,
+                name: "Watch Later",
+                colorHex: "#14B8A6",
+                iconName: "clock.badge.checkmark",
+                isActive: true,
+                minDurationSec: 60,
+                maxDurationSec: 14400,
+                allowShorts: false,
+                discoveryQueries: [],
+                sortOrder: 3
+            )
         )
     ]
 
@@ -243,6 +277,64 @@ public enum StarterThemesCatalog: Sendable {
         }
 
         return try await store.fetchAllThemes()
+    }
+
+    /// One-time automatic provisioning of `CH 01 • For You` and `CH 03 • Watch Later` for existing
+    /// installations once personalized YouTube feed data arrives. Tracked by a persistent setting
+    /// flag so if a user later deletes either smart channel, TubeGuide respects that choice.
+    @discardableResult
+    public static func ensureSmartFeedChannelsOnce(
+        in store: any DatabaseStore,
+        includeForYou: Bool,
+        includeWatchLater: Bool,
+        now: Int
+    ) async throws -> [Theme] {
+        guard includeForYou || includeWatchLater else { return [] }
+
+        let existingFlag = (try? await store.fetchSetting(key: smartFeedChannelsProvisionedKey))?.valueJSON ?? ""
+        var provisionedSet = Set(existingFlag.split(separator: ",").map(String.init))
+
+        let existingThemes = try await store.fetchAllThemes()
+        let existingIds = Set(existingThemes.map(\.themeId))
+        var usedChannelNumbers = Set(existingThemes.map(\.channelNumber))
+
+        var targets: [String] = []
+        if includeForYou && !provisionedSet.contains(forYouThemeId) {
+            targets.append(forYouThemeId)
+        }
+        if includeWatchLater && !provisionedSet.contains(watchLaterThemeId) {
+            targets.append(watchLaterThemeId)
+        }
+        guard !targets.isEmpty else { return [] }
+
+        var inserted: [Theme] = []
+        for targetId in targets {
+            provisionedSet.insert(targetId)
+            guard !existingIds.contains(targetId),
+                  let def = definitions.first(where: { $0.theme.themeId == targetId }) else {
+                continue
+            }
+            var theme = def.theme
+            if usedChannelNumbers.contains(theme.channelNumber) {
+                var candidate = 1
+                while usedChannelNumbers.contains(candidate) && candidate < 99 {
+                    candidate += 1
+                }
+                theme.channelNumber = candidate
+                theme.sortOrder = candidate
+            }
+            usedChannelNumbers.insert(theme.channelNumber)
+            try await store.upsertTheme(theme)
+            inserted.append(theme)
+        }
+
+        let serialized = provisionedSet.sorted().joined(separator: ",")
+        try await store.saveSetting(
+            key: smartFeedChannelsProvisionedKey,
+            valueJSON: serialized,
+            updatedAt: now
+        )
+        return inserted
     }
 
     /// Maps subscribed channels into `CH 02 • All Subscriptions` and matches channels into

@@ -38,6 +38,7 @@ final class AppContainer {
     let guideSnapshotCoordinator: GuideSnapshotCoordinator
     let takeoutImporter: GoogleTakeoutImporter
     let historySyncService: BackgroundHistorySyncService
+    let feedSyncService: BackgroundFeedSyncService
     let sessionStore: WebPlayerSessionStore
     let playerDispatcher: WebPlayerCommandDispatcher
     let remoteAPIConfigStore: RemoteAPIConfigurationStore
@@ -69,6 +70,7 @@ final class AppContainer {
     var isSyncingICloud: Bool = false
     var didRestoreFromICloudInOnboarding: Bool = false
     var historySyncStatus: HistorySyncStatus = HistorySyncStatus()
+    var feedSyncStatus: FeedSyncStatus = FeedSyncStatus()
     var hasUndoableSponsorSkip: Bool = false
     var isUsingEphemeralFallbackDB: Bool = false
     var databaseErrorMessage: String?
@@ -98,6 +100,11 @@ final class AppContainer {
     @ObservationIgnored private var bootstrapPhase2Task: Task<Void, Never>?
     @ObservationIgnored private var historySyncStartTask: Task<Void, Never>?
     @ObservationIgnored private var historySyncedTask: Task<Void, Never>?
+    @ObservationIgnored private var feedSyncStartTask: Task<Void, Never>?
+    @ObservationIgnored private var feedSyncedTask: Task<Void, Never>?
+    @ObservationIgnored private var relatedVideosCommitTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingRelatedVideosBySourceId: [String: [RelatedVideoStub]] = [:]
+    @ObservationIgnored private var committedRelatedSourceIds: Set<String> = []
     @ObservationIgnored private var initialICloudSyncTask: Task<Void, Never>?
     @ObservationIgnored private var startupChannelRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var rssPollTask: Task<Void, Never>?
@@ -195,6 +202,16 @@ final class AppContainer {
             pageLoader: OffscreenWKWebViewHistoryLoader()
         )
         self.historySyncService = historySync
+        let feedSync = BackgroundFeedSyncService(
+            store: database,
+            feedLoader: OffscreenWKWebViewFeedLoader(),
+            enrichUncachedVideos: { videoIds in
+                guard await auth.isSignedIn() else { return [] }
+                let enriched = try await api.enrichUncachedVideos(videoIds: videoIds)
+                return enriched.newlyFetched + enriched.cached
+            }
+        )
+        self.feedSyncService = feedSync
         self.sessionStore = .shared
         self.playerDispatcher = WebPlayerCommandDispatcher()
         let apiConfigStore = RemoteAPIConfigurationStore()
@@ -262,6 +279,7 @@ final class AppContainer {
             self.guideViewModel.applyUpdatedSettings(self.settingsViewModel.settings)
             self.syncNativeAudioEngineState()
             await self.syncHistorySyncServiceState()
+            await self.syncFeedSyncServiceState()
             if self.settingsViewModel.settings.sponsorBlockEnabled {
                 self.prefetchSponsorBlockInBackground()
             }
@@ -566,6 +584,12 @@ final class AppContainer {
         historySyncStartTask = nil
         historySyncedTask?.cancel()
         historySyncedTask = nil
+        feedSyncStartTask?.cancel()
+        feedSyncStartTask = nil
+        feedSyncedTask?.cancel()
+        feedSyncedTask = nil
+        relatedVideosCommitTask?.cancel()
+        relatedVideosCommitTask = nil
         initialICloudSyncTask?.cancel()
         initialICloudSyncTask = nil
         startupChannelRefreshTask?.cancel()
@@ -588,10 +612,12 @@ final class AppContainer {
         activeOAuthTask?.cancel()
         activeOAuthTask = nil
         let historyService = self.historySyncService
+        let feedService = self.feedSyncService
         let apiServer = self.remoteAPIServer
         isRemoteAPIRunning = false
         Task {
             await historyService.stopPeriodicSync()
+            await feedService.stopPeriodicSync()
             await apiServer.stop()
         }
     }
@@ -602,6 +628,7 @@ final class AppContainer {
         shutdown()
         await guideViewModel.persistCurrentPlaybackCheckpoint(force: true)
         await historySyncService.stopPeriodicSync()
+        await feedSyncService.stopPeriodicSync()
         await remoteAPIServer.stop()
     }
 
@@ -724,6 +751,7 @@ final class AppContainer {
         cloudSyncBackendName = await cloudTransport.activeBackendDisplayName()
         availableCloudBackup = await cloudTransport.inspectBackupSummary()
         historySyncStatus = await historySyncService.status()
+        feedSyncStatus = await feedSyncService.status()
     }
 
     /// Backs up the user's Desktop OAuth Client ID configuration to private iCloud Drive (if iCloud Sync is enabled)
@@ -1302,14 +1330,29 @@ final class AppContainer {
 
             var newlyEnrichedCount = 0
             var reusedCachedCount = 0
+            let settingsSnapshot = try await store.fetchCurationSettings()
 
-            if !subscribedChannels.isEmpty {
-                settingsViewModel.statusMessage = "Polling zero-quota RSS feeds for \(subscribedChannels.count) subscriptions…"
-                syncActivityTracker.updateStep(id: "rss", state: .running, detail: "Polling Atom feeds for \(subscribedChannels.count) creators (0 API quota)…", progressFraction: 0.4)
-                let results = await rssPoller.pollChannels(subscribedChannels)
+            var channelsToPoll = subscribedChannels
+            if settingsSnapshot.pollImplicitFavoriteCreators && settingsSnapshot.preferSubscribedRatio < 1.0 {
+                let implicitFavorites = (try? await ImplicitCreatorTracker().findImplicitFavoriteChannels(
+                    in: store,
+                    now: nowUnix
+                )) ?? []
+                let subscribedIdSet = Set(subscribedChannels.map(\.channelId))
+                for fav in implicitFavorites where !subscribedIdSet.contains(fav.channelId) {
+                    channelsToPoll.append(fav)
+                }
+            }
 
-                // Collect stubs per channel for balanced round-robin enrichment across all creators.
+            if !channelsToPoll.isEmpty {
+                settingsViewModel.statusMessage = "Polling zero-quota RSS feeds for \(channelsToPoll.count) channels…"
+                syncActivityTracker.updateStep(id: "rss", state: .running, detail: "Polling Atom feeds for \(channelsToPoll.count) creators (0 API quota)…", progressFraction: 0.4)
+                let results = await rssPoller.pollChannels(channelsToPoll)
+
+                // Collect stubs per channel: take a balanced 3-per-channel breadth pass first,
+                // then fill remaining slots up to 1,000 sorted by newest `publishedAt DESC`.
                 var stubsByChannel: [[RSSVideoStub]] = []
+                var allStubs: [RSSVideoStub] = []
                 var updatedFeeds = 0
                 var notModifiedFeeds = 0
                 for result in results {
@@ -1324,10 +1367,11 @@ final class AppContainer {
                         )
                         if !stubs.isEmpty {
                             stubsByChannel.append(stubs)
+                            allStubs.append(contentsOf: stubs)
                         }
                     case .notModified:
                         notModifiedFeeds += 1
-                        if let existing = subscribedChannels.first(where: { $0.channelId == result.channelId }) {
+                        if let existing = channelsToPoll.first(where: { $0.channelId == result.channelId }) {
                             try? await store.updateChannelRSSMetadata(
                                 channelId: result.channelId,
                                 etag: existing.rssETag,
@@ -1340,30 +1384,36 @@ final class AppContainer {
                     }
                 }
 
-                // Gather up to 500 recent balanced IDs; `enrichUncachedVideos` skips every video already stored in SQLite (0 API calls).
+                // Gather up to 1,000 IDs: 3 newest per creator breadth pass, then global newest uploads.
                 var candidateIds: [String] = []
                 var seenIds: Set<String> = []
-                let maxBatchSample = 500
-                var depth = 0
-                while candidateIds.count < maxBatchSample {
-                    var addedAtDepth = false
+                let maxBatchSample = 1000
+                for depth in 0..<3 where candidateIds.count < maxBatchSample {
                     for channelStubs in stubsByChannel {
                         if depth < channelStubs.count {
                             let vid = channelStubs[depth].videoId
                             if seenIds.insert(vid).inserted {
                                 candidateIds.append(vid)
-                                addedAtDepth = true
                                 if candidateIds.count >= maxBatchSample { break }
                             }
                         }
                     }
-                    if !addedAtDepth { break }
-                    depth += 1
+                }
+                if candidateIds.count < maxBatchSample {
+                    let newestRemaining = allStubs
+                        .filter { !seenIds.contains($0.videoId) }
+                        .sorted { $0.publishedAt > $1.publishedAt }
+                    for stub in newestRemaining {
+                        if seenIds.insert(stub.videoId).inserted {
+                            candidateIds.append(stub.videoId)
+                            if candidateIds.count >= maxBatchSample { break }
+                        }
+                    }
                 }
                 syncActivityTracker.updateStep(
                     id: "rss",
                     state: .completed,
-                    detail: "Polled \(subscribedChannels.count) feeds (\(updatedFeeds) updated, \(notModifiedFeeds) cached 304) • \(candidateIds.count) candidate videos."
+                    detail: "Polled \(channelsToPoll.count) feeds (\(updatedFeeds) updated, \(notModifiedFeeds) cached 304) • \(candidateIds.count) candidate videos."
                 )
                 lastRSSPollCompletedAt = Int(Date().timeIntervalSince1970)
 
@@ -1386,17 +1436,32 @@ final class AppContainer {
                 syncActivityTracker.updateStep(id: "cache", state: .completed, detail: "Skipped (no RSS candidates).")
             }
 
-            syncActivityTracker.updateStep(id: "themes", state: .running, detail: "Assigning subscribed creators to matching themes…", progressFraction: 0.25)
+            syncActivityTracker.updateStep(id: "themes", state: .running, detail: "Syncing YouTube feeds & routing videos to themes…", progressFraction: 0.25)
+            let settings = try await store.fetchCurationSettings()
+            if isPremiumSignedIn && (settings.syncYouTubeHomeFeed || settings.syncWatchLaterFeed) {
+                if let feedSummary = try? await feedSyncService.syncFeedsNow() {
+                    _ = try? await StarterThemesCatalog.ensureSmartFeedChannelsOnce(
+                        in: store,
+                        includeForYou: feedSummary.homeFeedCount > 0,
+                        includeWatchLater: feedSummary.watchLaterCount > 0,
+                        now: nowUnix
+                    )
+                    feedSyncStatus = await feedSyncService.status()
+                }
+            }
             let allStoredVideos = try await store.fetchAllVideos()
             try await StarterThemesCatalog.assignSubscribedChannels(
                 subscribedChannels,
                 videos: allStoredVideos,
                 in: store
             )
+            if settings.autoRouteFeedVideosToThemes {
+                let routedCount = (try? await SmartThemeRouter().routeAndPersist(in: store, now: nowUnix)) ?? 0
+                feedSyncStatus.routedVideoCount = routedCount
+            }
 
             // When discovery is permitted (`preferSubscribedRatio < 1.0`), populate starter themes that
             // don't yet have enough locally stored videos (search results are cached 48h in SQLite).
-            let settings = try await store.fetchCurationSettings()
             var discoveredThemesCount = 0
             if settings.preferSubscribedRatio < 1.0 {
                 let activeThemes = try await store.fetchActiveThemes()
@@ -1753,6 +1818,26 @@ final class AppContainer {
             }
         }
 
+        // Refresh personalized YouTube Home/Subscriptions/Watch Later feeds + smart theme routing on New Lineup.
+        let regenSettings = (try? await store.fetchCurationSettings()) ?? CurationSettings()
+        let regenNow = Int(Date().timeIntervalSince1970)
+        if fetchFreshFromYouTube && isPremiumSignedIn && (regenSettings.syncYouTubeHomeFeed || regenSettings.syncWatchLaterFeed) {
+            if let feedSummary = try? await feedSyncService.syncFeedsNow() {
+                newlyFetchedCount += feedSummary.newlyEnrichedCount
+                _ = try? await StarterThemesCatalog.ensureSmartFeedChannelsOnce(
+                    in: store,
+                    includeForYou: feedSummary.homeFeedCount > 0,
+                    includeWatchLater: feedSummary.watchLaterCount > 0,
+                    now: regenNow
+                )
+                feedSyncStatus = await feedSyncService.status()
+            }
+        }
+        if regenSettings.autoRouteFeedVideosToThemes {
+            let routedCount = (try? await SmartThemeRouter().routeAndPersist(in: store, now: regenNow)) ?? 0
+            feedSyncStatus.routedVideoCount = routedCount
+        }
+
         // 4. Shuffle a completely fresh lineup preferring unseen videos
         syncActivityTracker.updateStep(
             id: "epg",
@@ -2001,6 +2086,7 @@ final class AppContainer {
             isOAuthSignedIn: isOAuthSignedIn,
             accountEmail: accountEmail,
             initialHistorySyncStatus: historySyncStatus,
+            initialFeedSyncStatus: feedSyncStatus,
             onSaveOAuthCredentials: { [weak self] clientID, clientSecret in
                 guard let self else { return }
                 try await self.saveOAuthCredentials(clientID: clientID, clientSecret: clientSecret)
@@ -2060,6 +2146,10 @@ final class AppContainer {
                 self.historySyncStatus = await self.historySyncService.status()
                 await self.watchHistoryViewModel.load()
                 return count
+            },
+            onSyncYouTubeFeedsNow: { [weak self] in
+                guard let self else { return "Unavailable." }
+                return try await self.syncYouTubeFeedsNow()
             },
             onTakeoutImportCompleted: { [weak self] _ in
                 guard let self else { return }
@@ -2295,6 +2385,205 @@ final class AppContainer {
         historySyncStatus = await historySyncService.status()
     }
 
+    func syncFeedSyncServiceState() async {
+        let settings = guideViewModel.settings
+        if isPremiumSignedIn && (settings.syncYouTubeHomeFeed || settings.syncWatchLaterFeed) {
+            await feedSyncService.startPeriodicSync()
+        } else {
+            await feedSyncService.stopPeriodicSync()
+        }
+        feedSyncStatus = await feedSyncService.status()
+    }
+
+    /// Manually syncs YouTube Home / Topic Chips / Subscriptions / Watch Later / Liked feeds,
+    /// provisions smart feed channels on first sync, runs semantic topic routing, and refreshes the guide.
+    func syncYouTubeFeedsNow() async throws -> String {
+        let summary = try await feedSyncService.syncFeedsNow()
+        let now = Int(Date().timeIntervalSince1970)
+        _ = try? await StarterThemesCatalog.ensureSmartFeedChannelsOnce(
+            in: store,
+            includeForYou: summary.homeFeedCount > 0,
+            includeWatchLater: summary.watchLaterCount > 0,
+            now: now
+        )
+        let settings = (try? await store.fetchCurationSettings()) ?? CurationSettings()
+        var routedCount = 0
+        if settings.autoRouteFeedVideosToThemes {
+            routedCount = (try? await SmartThemeRouter().routeAndPersist(in: store, now: now)) ?? 0
+        }
+        var updatedStatus = await feedSyncService.status()
+        updatedStatus.routedVideoCount = routedCount
+        feedSyncStatus = updatedStatus
+
+        try? await scheduler.ensureRollingSchedule(
+            now: guideViewModel.nowUnix,
+            preservingActiveVideo: currentPreservingActiveVideo()
+        )
+        await guideViewModel.loadGuide(ensureSchedule: false)
+        await themeEditorViewModel.load()
+        await settingsViewModel.load(preserveFeedback: true)
+        prefetchSponsorBlockInBackground()
+        markLocalScheduleMutationAndPublishSnapshot()
+
+        let text = "Synced \(summary.homeFeedCount) Home, \(summary.subscriptionsFeedCount) Sub Feed, \(summary.watchLaterCount) Watch Later (\(routedCount) smart-routed)."
+        syncActivityTracker.appendLog(stage: "Intelligent Feeds", message: text)
+        return text
+    }
+
+    private func handleBackgroundFeedsSynced(summary: FeedSyncSummary) async {
+        guard !isShutDown, !Task.isCancelled else { return }
+        let now = Int(Date().timeIntervalSince1970)
+        _ = try? await StarterThemesCatalog.ensureSmartFeedChannelsOnce(
+            in: store,
+            includeForYou: summary.homeFeedCount > 0,
+            includeWatchLater: summary.watchLaterCount > 0,
+            now: now
+        )
+        let settings = (try? await store.fetchCurationSettings()) ?? CurationSettings()
+        var routedCount = 0
+        if settings.autoRouteFeedVideosToThemes {
+            routedCount = (try? await SmartThemeRouter().routeAndPersist(in: store, now: now)) ?? 0
+        }
+        var updatedStatus = await feedSyncService.status()
+        updatedStatus.routedVideoCount = routedCount
+        feedSyncStatus = updatedStatus
+
+        syncActivityTracker.appendLog(
+            stage: "Intelligent Feeds",
+            message: "Synced \(summary.homeFeedCount) Home, \(summary.subscriptionsFeedCount) Subs, \(summary.watchLaterCount) Watch Later • \(routedCount) smart-routed."
+        )
+        let beforeFingerprint = currentScheduleFingerprint()
+        try? await scheduler.ensureRollingSchedule(
+            now: guideViewModel.nowUnix,
+            preservingActiveVideo: currentPreservingActiveVideo()
+        )
+        guard !isShutDown, !Task.isCancelled else { return }
+        await guideViewModel.loadGuide(ensureSchedule: false)
+        guard !isShutDown, !Task.isCancelled else { return }
+        await themeEditorViewModel.load()
+        await settingsViewModel.load(preserveFeedback: true)
+        prefetchSponsorBlockInBackground()
+        if beforeFingerprint != currentScheduleFingerprint() {
+            markLocalScheduleMutationAndPublishSnapshot()
+        }
+    }
+
+    /// Buffers passively harvested "Up Next" related videos for `sourceVideoId` until the user
+    /// confirms engagement (>= 50% watched, finished, or Thumbs Up).
+    func handleRelatedVideosHarvested(sourceVideoId: String, items: [RelatedVideoStub]) {
+        guard !isShutDown,
+              guideViewModel.settings.harvestUpNextRecommendations,
+              !sourceVideoId.isEmpty,
+              !items.isEmpty,
+              !committedRelatedSourceIds.contains(sourceVideoId) else {
+            return
+        }
+        pendingRelatedVideosBySourceId[sourceVideoId] = Array(items.prefix(12))
+        if pendingRelatedVideosBySourceId.count > 16 {
+            let overflow = pendingRelatedVideosBySourceId.count - 16
+            for key in pendingRelatedVideosBySourceId.keys.sorted().prefix(overflow) where key != sourceVideoId {
+                pendingRelatedVideosBySourceId.removeValue(forKey: key)
+            }
+        }
+    }
+
+    /// Commits buffered "Up Next" recommendations for `sourceVideoId` into SQLite once the user
+    /// watched >= 50%, finished, or liked the source video.
+    func commitHarvestedRelatedVideosIfReady(for sourceVideoId: String) {
+        guard !isShutDown,
+              guideViewModel.settings.harvestUpNextRecommendations,
+              !sourceVideoId.isEmpty,
+              !committedRelatedSourceIds.contains(sourceVideoId),
+              let stubs = pendingRelatedVideosBySourceId.removeValue(forKey: sourceVideoId),
+              !stubs.isEmpty else {
+            return
+        }
+        committedRelatedSourceIds.insert(sourceVideoId)
+        if committedRelatedSourceIds.count > 256 {
+            committedRelatedSourceIds.removeAll()
+            committedRelatedSourceIds.insert(sourceVideoId)
+        }
+
+        let db = self.store
+        let auth = self.authService
+        let api = self.apiClient
+        let shouldRoute = guideViewModel.settings.autoRouteFeedVideosToThemes
+        relatedVideosCommitTask = Task { [weak self] in
+            let now = Int(Date().timeIntervalSince1970)
+            let videoIds = stubs.map(\.videoId)
+            if await auth.isSignedIn() {
+                _ = try? await api.enrichUncachedVideos(videoIds: videoIds)
+            }
+            let existingVideos = (try? await db.fetchVideos(ids: videoIds)) ?? []
+            var playableIds = Set(existingVideos.filter { $0.rawDurationSec > 0 && !$0.isUnavailable }.map(\.videoId))
+
+            // Zero-OAuth fallback for unenriched stubs that already include duration + channelId.
+            var fallbackChannels: [Channel] = []
+            var fallbackVideos: [Video] = []
+            for stub in stubs where !playableIds.contains(stub.videoId) {
+                guard let channelId = stub.channelId, !channelId.isEmpty,
+                      let duration = stub.durationSec, duration >= 60 else {
+                    continue
+                }
+                fallbackChannels.append(
+                    Channel(
+                        channelId: channelId,
+                        title: stub.channelTitle ?? channelId,
+                        isSubscribed: false,
+                        isBlocked: false
+                    )
+                )
+                fallbackVideos.append(
+                    Video(
+                        videoId: stub.videoId,
+                        channelId: channelId,
+                        title: stub.title,
+                        publishedAt: now - 3 * 86_400,
+                        rawDurationSec: duration,
+                        effectiveDurationSec: duration,
+                        viewCount: stub.viewCount ?? 0,
+                        thumbnailURL: stub.thumbnailURL,
+                        fetchedAt: now
+                    )
+                )
+                playableIds.insert(stub.videoId)
+            }
+            if !fallbackChannels.isEmpty {
+                let existingChannels = (try? await db.fetchAllChannels()) ?? []
+                let existingChIds = Set(existingChannels.map(\.channelId))
+                let newChannels = fallbackChannels.filter { !existingChIds.contains($0.channelId) }
+                if !newChannels.isEmpty {
+                    try? await db.upsertChannels(newChannels)
+                }
+            }
+            if !fallbackVideos.isEmpty {
+                try? await db.upsertVideos(fallbackVideos)
+            }
+
+            let signals = stubs.compactMap { stub -> FeedSignal? in
+                guard playableIds.contains(stub.videoId) else { return nil }
+                return FeedSignal(
+                    videoId: stub.videoId,
+                    source: .relatedUpNext,
+                    rank: stub.rank,
+                    sourceVideoId: sourceVideoId,
+                    seenAt: now
+                )
+            }
+            guard !signals.isEmpty else { return }
+            try? await db.upsertFeedSignals(signals)
+            if shouldRoute {
+                _ = try? await SmartThemeRouter().routeAndPersist(in: db, now: now)
+            }
+            await MainActor.run {
+                self?.syncActivityTracker.appendLog(
+                    stage: "Up Next Discovery",
+                    message: "Learned \(signals.count) related videos from watched video \(sourceVideoId)."
+                )
+            }
+        }
+    }
+
     func markCurrentVideoAsWatchedAndSync() async {
         await guideViewModel.markCurrentVideoAsWatched()
         if guideViewModel.errorMessage == nil {
@@ -2327,6 +2616,35 @@ final class AppContainer {
 
     func handleVideoRatingBridgeResult(videoId: String, rating: VideoRating, ok: Bool, message: String) {
         guideViewModel.finishVideoRatingResult(videoId: videoId, rating: rating, ok: ok)
+        if ok && (rating == .like || rating == .dislike) {
+            let channelId = (guideViewModel.activeSlot?.video.videoId == videoId)
+                ? guideViewModel.activeSlot?.channel.channelId
+                : nil
+            let interactionKind: VideoInteractionKind = (rating == .like) ? .like : .dislike
+            let db = self.store
+            let now = Int(Date().timeIntervalSince1970)
+            Task {
+                let resolvedChannelId: String?
+                if let channelId, !channelId.isEmpty {
+                    resolvedChannelId = channelId
+                } else {
+                    resolvedChannelId = (try? await db.fetchVideo(id: videoId))?.channelId
+                }
+                if let cid = resolvedChannelId, !cid.isEmpty {
+                    try? await db.recordVideoInteraction(
+                        VideoInteractionSignal(
+                            videoId: videoId,
+                            channelId: cid,
+                            kind: interactionKind,
+                            recordedAt: now
+                        )
+                    )
+                }
+            }
+            if rating == .like {
+                commitHarvestedRelatedVideosIfReady(for: videoId)
+            }
+        }
         let actionLabel: String = {
             switch rating {
             case .like: return "Thumbs Up"
@@ -2404,6 +2722,18 @@ final class AppContainer {
             merged.estimatedLUFS = liveSnap.estimatedLUFS
         }
         await guideViewModel.handleTelemetry(merged)
+        if merged.isPlaying,
+           !activeId.isEmpty,
+           pendingRelatedVideosBySourceId[activeId] != nil,
+           !committedRelatedSourceIds.contains(activeId) {
+            let duration = merged.durationSec > 0
+                ? merged.durationSec
+                : Double(max(0, guideViewModel.activeSlot?.video.rawDurationSec ?? 0))
+            let ratio = duration > 0 ? (merged.currentTimeSec / duration) : 0
+            if ratio >= 0.50 || merged.currentTimeSec >= 180 {
+                commitHarvestedRelatedVideosIfReady(for: activeId)
+            }
+        }
     }
 
     // MARK: - True Native macOS Full Screen Synchronization
@@ -2698,6 +3028,27 @@ final class AppContainer {
             self.historySyncStatus = await self.historySyncService.status()
         }
 
+        feedSyncStartTask?.cancel()
+        feedSyncStartTask = Task { [weak self] in
+            if let initialSyncToAwait {
+                await initialSyncToAwait.value
+            }
+            // Brief yield so launch + history sync never compete with initial feed fetch.
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard let self, !Task.isCancelled, !self.isShutDown else { return }
+            await self.feedSyncService.setOnFeedSynced { [weak self] summary in
+                await MainActor.run {
+                    guard let self, !self.isShutDown else { return }
+                    self.feedSyncedTask?.cancel()
+                    self.feedSyncedTask = Task { [weak self] in
+                        await self?.handleBackgroundFeedsSynced(summary: summary)
+                    }
+                }
+            }
+            guard !Task.isCancelled, !self.isShutDown else { return }
+            await self.syncFeedSyncServiceState()
+        }
+
         rssPollTask?.cancel()
         rssPollTask = Task { [weak self] in
             // Short initial yield so launch stays 100% focused on instant UI responsiveness.
@@ -2891,8 +3242,19 @@ final class AppContainer {
 
     private func pollRSSOnce() async {
         guard !isShutDown, !Task.isCancelled, inFlightGuideSyncTask == nil else { return }
-        guard let channels = try? await store.fetchSubscribedChannels(), !channels.isEmpty else {
+        guard var channels = try? await store.fetchSubscribedChannels(), !channels.isEmpty else {
             return
+        }
+        let pollSettings = (try? await store.fetchCurationSettings()) ?? CurationSettings()
+        if pollSettings.pollImplicitFavoriteCreators && pollSettings.preferSubscribedRatio < 1.0 {
+            let implicitFavorites = (try? await ImplicitCreatorTracker().findImplicitFavoriteChannels(
+                in: store,
+                now: Int(Date().timeIntervalSince1970)
+            )) ?? []
+            let existingIds = Set(channels.map(\.channelId))
+            for fav in implicitFavorites where !existingIds.contains(fav.channelId) {
+                channels.append(fav)
+            }
         }
         guard !isShutDown, !Task.isCancelled else { return }
         let results = await rssPoller.pollChannels(channels)

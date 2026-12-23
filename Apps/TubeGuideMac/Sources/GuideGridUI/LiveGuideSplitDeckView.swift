@@ -899,6 +899,16 @@ public struct LiveGuideSplitDeckView<PlayerSurface: View>: View {
                     .foregroundStyle(BroadcastTheme.textSecondary)
                     .lineLimit(1)
 
+                if let badge = slot.provenanceBadge, !badge.isEmpty {
+                    Text(badge)
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(BroadcastTheme.premiumGold)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(BroadcastTheme.premiumGold.opacity(0.14), in: Capsule())
+                        .lineLimit(1)
+                }
+
                 Spacer(minLength: 6)
 
                 Text(
@@ -919,6 +929,18 @@ public struct LiveGuideSplitDeckView<PlayerSurface: View>: View {
                 .foregroundStyle(cleanedDesc.isEmpty ? BroadcastTheme.textMuted : BroadcastTheme.textSecondary)
                 .lineLimit(4)
                 .fixedSize(horizontal: false, vertical: true)
+
+            if let detail = slot.provenanceDetail, !detail.isEmpty {
+                HStack(spacing: 5) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(BroadcastTheme.premiumGold)
+                    Text(detail)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(BroadcastTheme.textSecondary)
+                        .lineLimit(1)
+                }
+            }
 
             HStack(spacing: 5) {
                 Image(systemName: "arrow.left.arrow.right")
@@ -1468,6 +1490,20 @@ private struct LiveGuideTopDeckView<PlayerSurface: View>: View {
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(BroadcastTheme.textSecondary)
                             .lineLimit(1)
+
+                        if let badge = activeSlot.provenanceBadge, !badge.isEmpty {
+                            HStack(spacing: 3) {
+                                Image(systemName: "sparkles")
+                                    .font(.system(size: 8.5, weight: .bold))
+                                Text(badge)
+                                    .font(.system(size: 9.5, weight: .bold))
+                            }
+                            .foregroundStyle(BroadcastTheme.premiumGold)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(BroadcastTheme.premiumGold.opacity(0.14), in: Capsule())
+                            .help(activeSlot.provenanceDetail ?? badge)
+                        }
 
                         Text("•")
                             .font(.system(size: 11))

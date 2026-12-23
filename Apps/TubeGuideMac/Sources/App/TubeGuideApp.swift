@@ -631,6 +631,9 @@ struct TubeGuideRootView: View {
                 onVideoEnded: {
                     let endedVideoId = container.guideViewModel.activeSlot?.video.videoId
                     let endedRequestId = container.guideViewModel.playbackRequestId
+                    if let endedVideoId {
+                        container.commitHarvestedRelatedVideosIfReady(for: endedVideoId)
+                    }
                     Task {
                         await container.guideViewModel.handleVideoEnded(
                             expectedVideoId: endedVideoId,
@@ -655,6 +658,12 @@ struct TubeGuideRootView: View {
                         rating: rating,
                         ok: ok,
                         message: message
+                    )
+                },
+                onRelatedVideos: { sourceVideoId, items in
+                    container.handleRelatedVideosHarvested(
+                        sourceVideoId: sourceVideoId,
+                        items: items
                     )
                 }
             )

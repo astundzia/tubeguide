@@ -353,6 +353,8 @@ public final class SettingsViewModel {
             || baseline.recencyWindow != updated.recencyWindow
             || baseline.sponsorBlockEnabled != updated.sponsorBlockEnabled
             || baseline.sponsorBlockCategoryRules != updated.sponsorBlockCategoryRules
+            || abs(baseline.personalizationStrength - updated.personalizationStrength) > 0.001
+            || baseline.autoRouteFeedVideosToThemes != updated.autoRouteFeedVideosToThemes
     }
 
     /// Formats UTC `YYYY-MM-DD` matching `YouTubeDataAPIClient` quota ledger keys.

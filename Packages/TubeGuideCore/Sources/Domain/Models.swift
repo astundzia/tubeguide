@@ -521,17 +521,23 @@ public struct EnrichedEPGSlot: Sendable, Codable, Equatable, Hashable, Identifia
     public var video: Video
     public var channel: Channel
     public var segments: [SponsorSegment]
+    public var provenanceBadge: String?
+    public var provenanceDetail: String?
 
     public init(
         slot: EPGSlot,
         video: Video,
         channel: Channel,
-        segments: [SponsorSegment] = []
+        segments: [SponsorSegment] = [],
+        provenanceBadge: String? = nil,
+        provenanceDetail: String? = nil
     ) {
         self.slot = slot
         self.video = video
         self.channel = channel
         self.segments = segments
+        self.provenanceBadge = provenanceBadge
+        self.provenanceDetail = provenanceDetail
     }
 }
 
@@ -769,6 +775,12 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
     public var skipEndScreenLeadSeconds: Int
     public var skipEndScreenLeadMs: Int
     public var maxNormalizationBoostDb: Double
+    public var syncYouTubeHomeFeed: Bool
+    public var syncWatchLaterFeed: Bool
+    public var harvestUpNextRecommendations: Bool
+    public var autoRouteFeedVideosToThemes: Bool
+    public var personalizationStrength: Double
+    public var pollImplicitFavoriteCreators: Bool
 
     /// Default end-screen skip lead time in milliseconds (400 ms trims only the final fraction of a second).
     public static let defaultSkipEndScreenLeadMs: Int = 400
@@ -812,7 +824,13 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
         skipEndScreenEnabled: Bool = true,
         skipEndScreenLeadSeconds: Int? = nil,
         skipEndScreenLeadMs: Int? = nil,
-        maxNormalizationBoostDb: Double = 6.0
+        maxNormalizationBoostDb: Double = 6.0,
+        syncYouTubeHomeFeed: Bool = true,
+        syncWatchLaterFeed: Bool = true,
+        harvestUpNextRecommendations: Bool = true,
+        autoRouteFeedVideosToThemes: Bool = true,
+        personalizationStrength: Double = 0.70,
+        pollImplicitFavoriteCreators: Bool = true
     ) {
         self.doNotReplayWatched = doNotReplayWatched
         self.recordWatchHistory = recordWatchHistory
@@ -853,6 +871,13 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
         self.skipEndScreenLeadSeconds = min(15, max(1, resolvedLeadSec))
         let safeMaxBoost = maxNormalizationBoostDb.isFinite ? maxNormalizationBoostDb : 6.0
         self.maxNormalizationBoostDb = min(ConfigConstants.audioNormMaxMakeupGainDb, max(0.0, safeMaxBoost))
+        self.syncYouTubeHomeFeed = syncYouTubeHomeFeed
+        self.syncWatchLaterFeed = syncWatchLaterFeed
+        self.harvestUpNextRecommendations = harvestUpNextRecommendations
+        self.autoRouteFeedVideosToThemes = autoRouteFeedVideosToThemes
+        let safePersonalization = personalizationStrength.isFinite ? personalizationStrength : 0.70
+        self.personalizationStrength = min(1.0, max(0.0, safePersonalization))
+        self.pollImplicitFavoriteCreators = pollImplicitFavoriteCreators
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -882,6 +907,12 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
         case skipEndScreenLeadSeconds
         case skipEndScreenLeadMs
         case maxNormalizationBoostDb
+        case syncYouTubeHomeFeed
+        case syncWatchLaterFeed
+        case harvestUpNextRecommendations
+        case autoRouteFeedVideosToThemes
+        case personalizationStrength
+        case pollImplicitFavoriteCreators
     }
 
     private static func decodeLossyEnum<E: RawRepresentable>(
@@ -1019,6 +1050,15 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
         self.maxNormalizationBoostDb = rawMaxBoost.isFinite
             ? min(ConfigConstants.audioNormMaxMakeupGainDb, max(0.0, rawMaxBoost))
             : defaults.maxNormalizationBoostDb
+        self.syncYouTubeHomeFeed = try container.decodeIfPresent(Bool.self, forKey: .syncYouTubeHomeFeed) ?? defaults.syncYouTubeHomeFeed
+        self.syncWatchLaterFeed = try container.decodeIfPresent(Bool.self, forKey: .syncWatchLaterFeed) ?? defaults.syncWatchLaterFeed
+        self.harvestUpNextRecommendations = try container.decodeIfPresent(Bool.self, forKey: .harvestUpNextRecommendations) ?? defaults.harvestUpNextRecommendations
+        self.autoRouteFeedVideosToThemes = try container.decodeIfPresent(Bool.self, forKey: .autoRouteFeedVideosToThemes) ?? defaults.autoRouteFeedVideosToThemes
+        let rawPersonalization = try container.decodeIfPresent(Double.self, forKey: .personalizationStrength) ?? defaults.personalizationStrength
+        self.personalizationStrength = rawPersonalization.isFinite
+            ? min(1.0, max(0.0, rawPersonalization))
+            : defaults.personalizationStrength
+        self.pollImplicitFavoriteCreators = try container.decodeIfPresent(Bool.self, forKey: .pollImplicitFavoriteCreators) ?? defaults.pollImplicitFavoriteCreators
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -1059,6 +1099,12 @@ public struct CurationSettings: Sendable, Codable, Equatable, Hashable {
         try container.encode(skipEndScreenLeadSeconds, forKey: .skipEndScreenLeadSeconds)
         try container.encode(skipEndScreenLeadMs, forKey: .skipEndScreenLeadMs)
         try container.encode(maxNormalizationBoostDb, forKey: .maxNormalizationBoostDb)
+        try container.encode(syncYouTubeHomeFeed, forKey: .syncYouTubeHomeFeed)
+        try container.encode(syncWatchLaterFeed, forKey: .syncWatchLaterFeed)
+        try container.encode(harvestUpNextRecommendations, forKey: .harvestUpNextRecommendations)
+        try container.encode(autoRouteFeedVideosToThemes, forKey: .autoRouteFeedVideosToThemes)
+        try container.encode(personalizationStrength, forKey: .personalizationStrength)
+        try container.encode(pollImplicitFavoriteCreators, forKey: .pollImplicitFavoriteCreators)
     }
 
     public func effectiveAudioMode(for themeId: String?) -> AudioNormalizationMode {

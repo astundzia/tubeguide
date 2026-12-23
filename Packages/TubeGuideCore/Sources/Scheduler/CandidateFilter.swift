@@ -16,6 +16,10 @@ public struct CandidateFilterContext: Sendable {
     /// Additional video IDs explicitly excluded for the current scheduling pass
     /// (e.g., an immediately skipped video when `doNotReplayWatched` is disabled).
     public var extraExcludedVideoIds: Set<String>
+    /// Active YouTube feed signals keyed by `videoId` (for dedicated smart channels like For You & Watch Later).
+    public var feedSignalsByVideoId: [String: [FeedSignal]]
+    /// Video IDs automatically routed into this theme by `SmartThemeRouter`.
+    public var smartAssignedVideoIds: Set<String>
 
     public init(
         theme: Theme,
@@ -28,7 +32,9 @@ public struct CandidateFilterContext: Sendable {
         scheduledVideoIds: Set<String> = [],
         settings: CurationSettings = CurationSettings(),
         now: Int,
-        extraExcludedVideoIds: Set<String> = []
+        extraExcludedVideoIds: Set<String> = [],
+        feedSignalsByVideoId: [String: [FeedSignal]] = [:],
+        smartAssignedVideoIds: Set<String> = []
     ) {
         self.theme = theme
         self.videos = videos
@@ -41,6 +47,8 @@ public struct CandidateFilterContext: Sendable {
         self.settings = settings
         self.now = now
         self.extraExcludedVideoIds = extraExcludedVideoIds
+        self.feedSignalsByVideoId = feedSignalsByVideoId
+        self.smartAssignedVideoIds = smartAssignedVideoIds
     }
 }
 
@@ -70,6 +78,10 @@ public struct CandidateFilter: Sendable {
             .filter { $0.ruleType == .exclude }
             .compactMap { CompiledKeywordRule(pattern: $0.pattern) }
 
+        let isForYouChannel = context.theme.themeId == SpecialThemeIDs.forYouFeed
+        let isWatchLaterChannel = context.theme.themeId == SpecialThemeIDs.watchLater
+        let isDedicatedFeedChannel = isForYouChannel || isWatchLaterChannel
+
         var hardPassed: [Video] = []
 
         for video in context.videos {
@@ -86,8 +98,10 @@ public struct CandidateFilter: Sendable {
                 continue
             }
             // In subscribed-only mode (p_sub >= 1.0), exclude non-subscribed videos before
-            // Rule 7 windowing so they cannot satisfy minCandidatePoolSize and block step-out.
-            if context.settings.preferSubscribedRatio >= 1.0, !channel.isSubscribed {
+            // Rule 7 windowing on regular channels so they cannot satisfy minCandidatePoolSize.
+            // Dedicated smart feed channels (For You & Watch Later) intentionally surface
+            // personalized YouTube recommendations and user-saved Watch Later items.
+            if !isDedicatedFeedChannel, context.settings.preferSubscribedRatio >= 1.0, !channel.isSubscribed {
                 continue
             }
 
@@ -116,10 +130,33 @@ public struct CandidateFilter: Sendable {
                 continue
             }
 
-            // Rule 4: Theme Membership & Keyword Rules
-            let isIncluded = context.themeChannelIds.contains(video.channelId)
-                || video.discoveryThemeId == context.theme.themeId
-                || includeRules.contains { $0.matches(video: video) }
+            // Rule 4: Theme Membership, Smart Feed Membership & Keyword Rules
+            let isIncluded: Bool
+            if isForYouChannel {
+                let signals = context.feedSignalsByVideoId[video.videoId] ?? []
+                let hasForYouSignal = signals.contains { signal in
+                    signal.source == .homeFeed
+                        || signal.source == .homeTopicChip
+                        || signal.source == .relatedUpNext
+                }
+                isIncluded = hasForYouSignal
+                    || context.themeChannelIds.contains(video.channelId)
+                    || video.discoveryThemeId == context.theme.themeId
+                    || includeRules.contains { $0.matches(video: video) }
+            } else if isWatchLaterChannel {
+                let signals = context.feedSignalsByVideoId[video.videoId] ?? []
+                let isInWatchLater = signals.contains { $0.source == .watchLater }
+                isIncluded = isInWatchLater
+                    || context.themeChannelIds.contains(video.channelId)
+                    || includeRules.contains { $0.matches(video: video) }
+            } else {
+                let isSmartAssigned = context.settings.autoRouteFeedVideosToThemes
+                    && context.smartAssignedVideoIds.contains(video.videoId)
+                isIncluded = context.themeChannelIds.contains(video.channelId)
+                    || video.discoveryThemeId == context.theme.themeId
+                    || isSmartAssigned
+                    || includeRules.contains { $0.matches(video: video) }
+            }
             guard isIncluded else {
                 continue
             }
@@ -137,6 +174,14 @@ public struct CandidateFilter: Sendable {
                 return lhs.publishedAt > rhs.publishedAt
             }
             return lhs.videoId < rhs.videoId
+        }
+
+        // Watch Later intentionally surfaces user-saved videos regardless of original upload age.
+        if isWatchLaterChannel {
+            return CandidateFilterResult(
+                candidates: hardPassed,
+                effectiveRecencyWindow: .allTime
+            )
         }
 
         // Rule 7: Recency Window with tier step-out (NEVER relaxes Rules 1–6).

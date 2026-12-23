@@ -225,6 +225,74 @@ public actor InnerTubeClient: StreamResolving {
         return InnerTubeBrowseParser.deduplicateChannels(allChannels)
     }
 
+    /// Fetches personalized YouTube Home ("For You") feed videos via quota-free InnerTube `/browse`
+    /// (`FEwhat_to_watch`), following `continuationCommand.token` pagination up to `maxPages`.
+    public func fetchHomeFeedVideos(maxPages: Int = 3) async throws -> [InnerTubeFeedVideo] {
+        try await fetchFeedVideos(browseId: "FEwhat_to_watch", maxPages: maxPages)
+    }
+
+    /// Fetches chronological subscribed-channel videos via quota-free InnerTube `/browse`
+    /// (`FEsubscriptions`), following `continuationCommand.token` pagination up to `maxPages`.
+    public func fetchSubscriptionFeedVideos(maxPages: Int = 3) async throws -> [InnerTubeFeedVideo] {
+        try await fetchFeedVideos(browseId: "FEsubscriptions", maxPages: maxPages)
+    }
+
+    private func fetchFeedVideos(browseId: String, maxPages: Int) async throws -> [InnerTubeFeedVideo] {
+        guard maxPages > 0 else { return [] }
+
+        var accessToken = try await fetchValidatedAccessToken()
+        let profiles = await profileStore.loadProfiles()
+        let syncedAt = clock.nowUnix
+
+        var allVideos: [InnerTubeFeedVideo] = []
+        var seenTokens: Set<String> = []
+        var continuationToken: String?
+
+        for pageIndex in 0..<maxPages {
+            let payload: InnerTubeBrowseRequest
+            if pageIndex == 0 {
+                payload = InnerTubeBrowseRequest(
+                    context: InnerTubeRequestContext(profile: profiles.primary),
+                    browseId: browseId,
+                    continuation: nil
+                )
+            } else if let token = continuationToken {
+                payload = InnerTubeBrowseRequest(
+                    context: InnerTubeRequestContext(profile: profiles.primary),
+                    browseId: nil,
+                    continuation: token
+                )
+            } else {
+                break
+            }
+
+            let data = try await performAuthorizedPOST(
+                url: browseEndpoint,
+                body: payload,
+                profile: profiles.primary,
+                accessToken: &accessToken,
+                operation: "browse(\(browseId))"
+            )
+
+            let page = try parser.parseFeedVideosPage(
+                data: data,
+                syncedAt: syncedAt,
+                startingRank: allVideos.count
+            )
+            allVideos.append(contentsOf: page.videos)
+
+            if let nextToken = page.continuationToken,
+               seenTokens.insert(nextToken).inserted
+            {
+                continuationToken = nextToken
+            } else {
+                break
+            }
+        }
+
+        return InnerTubeBrowseParser.deduplicateFeedVideos(allVideos)
+    }
+
     // MARK: - Private Player & HTTP Helpers
 
     private func requestStream(

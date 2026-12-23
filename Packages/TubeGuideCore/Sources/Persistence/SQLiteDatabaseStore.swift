@@ -2004,6 +2004,9 @@ extension SQLiteDatabaseStore {
         try connection.inTransaction {
             let statements = [
                 "DELETE FROM epg_schedule;",
+                "DELETE FROM smart_theme_assignments;",
+                "DELETE FROM feed_signals;",
+                "DELETE FROM video_interactions;",
                 "DELETE FROM theme_channels;",
                 "DELETE FROM theme_excluded_channels;",
                 "DELETE FROM theme_keyword_rules;",
@@ -2023,5 +2026,303 @@ extension SQLiteDatabaseStore {
                 try connection.execute(sql)
             }
         }
+    }
+}
+
+// MARK: - FeedSignalRepository
+
+extension SQLiteDatabaseStore {
+    private static let feedSignalUpsertSQL = """
+        INSERT INTO feed_signals (
+            video_id, source, rank, topic_label, source_video_id, seen_at
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(video_id, source) DO UPDATE SET
+            rank = excluded.rank,
+            topic_label = COALESCE(excluded.topic_label, feed_signals.topic_label),
+            source_video_id = COALESCE(excluded.source_video_id, feed_signals.source_video_id),
+            seen_at = MAX(feed_signals.seen_at, excluded.seen_at);
+        """
+
+    public func upsertFeedSignals(_ signals: [FeedSignal]) async throws {
+        guard !signals.isEmpty else { return }
+        try connection.inTransaction {
+            let stmt = try connection.prepare(Self.feedSignalUpsertSQL)
+            for signal in signals {
+                try stmt.bindText(signal.videoId, at: 1)
+                try stmt.bindText(signal.source.rawValue, at: 2)
+                try stmt.bindInt(signal.rank, at: 3)
+                try stmt.bindText(signal.topicLabel, at: 4)
+                try stmt.bindText(signal.sourceVideoId, at: 5)
+                try stmt.bindInt(signal.seenAt, at: 6)
+                try stmt.stepDone()
+                try stmt.reset()
+            }
+        }
+    }
+
+    public func fetchFeedSignals(forVideos videoIds: [String]) async throws -> [String: [FeedSignal]] {
+        guard !videoIds.isEmpty else { return [:] }
+        let uniqueIds = Array(Set(videoIds))
+        return try connection.inReadTransaction {
+            var grouped: [String: [FeedSignal]] = [:]
+            grouped.reserveCapacity(uniqueIds.count)
+
+            var offset = 0
+            while offset < uniqueIds.count {
+                let end = min(offset + Self.sqlInClauseBatchSize, uniqueIds.count)
+                let batchCount = end - offset
+                let placeholders = Array(repeating: "?", count: batchCount).joined(separator: ", ")
+                let stmt = try connection.prepare("""
+                    SELECT video_id, source, rank, topic_label, source_video_id, seen_at
+                    FROM feed_signals
+                    WHERE video_id IN (\(placeholders))
+                    ORDER BY seen_at DESC, rank ASC;
+                    """)
+                for index in 0..<batchCount {
+                    try stmt.bindText(uniqueIds[offset + index], at: Int32(index + 1))
+                }
+                while try stmt.step() {
+                    if let signal = readFeedSignal(from: stmt) {
+                        grouped[signal.videoId, default: []].append(signal)
+                    }
+                }
+                offset = end
+            }
+            return grouped
+        }
+    }
+
+    public func fetchAllFeedSignals(since cutoffUnix: Int?) async throws -> [FeedSignal] {
+        let stmt: SQLiteStatement
+        if let cutoffUnix {
+            stmt = try connection.prepare("""
+                SELECT video_id, source, rank, topic_label, source_video_id, seen_at
+                FROM feed_signals
+                WHERE seen_at >= ?
+                ORDER BY seen_at DESC, rank ASC, video_id ASC;
+                """)
+            try stmt.bindInt(cutoffUnix, at: 1)
+        } else {
+            stmt = try connection.prepare("""
+                SELECT video_id, source, rank, topic_label, source_video_id, seen_at
+                FROM feed_signals
+                ORDER BY seen_at DESC, rank ASC, video_id ASC;
+                """)
+        }
+        var results: [FeedSignal] = []
+        while try stmt.step() {
+            if let signal = readFeedSignal(from: stmt) {
+                results.append(signal)
+            }
+        }
+        return results
+    }
+
+    public func fetchFeedVideoIds(sources: [VideoFeedSource], since cutoffUnix: Int?) async throws -> Set<String> {
+        guard !sources.isEmpty else { return [] }
+        let placeholders = Array(repeating: "?", count: sources.count).joined(separator: ", ")
+        let sql: String
+        if cutoffUnix != nil {
+            sql = "SELECT DISTINCT video_id FROM feed_signals WHERE source IN (\(placeholders)) AND seen_at >= ?;"
+        } else {
+            sql = "SELECT DISTINCT video_id FROM feed_signals WHERE source IN (\(placeholders));"
+        }
+        let stmt = try connection.prepare(sql)
+        for (idx, source) in sources.enumerated() {
+            try stmt.bindText(source.rawValue, at: Int32(idx + 1))
+        }
+        if let cutoffUnix {
+            try stmt.bindInt(cutoffUnix, at: Int32(sources.count + 1))
+        }
+        var ids: Set<String> = []
+        while try stmt.step() {
+            ids.insert(stmt.columnString(0))
+        }
+        return ids
+    }
+
+    public func replaceWatchLaterSignals(_ signals: [FeedSignal]) async throws {
+        try connection.inTransaction {
+            let deleteStmt = try connection.prepare("DELETE FROM feed_signals WHERE source = ?;")
+            try deleteStmt.bindText(VideoFeedSource.watchLater.rawValue, at: 1)
+            try deleteStmt.stepDone()
+
+            guard !signals.isEmpty else { return }
+            let insertStmt = try connection.prepare(Self.feedSignalUpsertSQL)
+            for signal in signals where signal.source == .watchLater {
+                try insertStmt.bindText(signal.videoId, at: 1)
+                try insertStmt.bindText(VideoFeedSource.watchLater.rawValue, at: 2)
+                try insertStmt.bindInt(signal.rank, at: 3)
+                try insertStmt.bindText(signal.topicLabel, at: 4)
+                try insertStmt.bindText(signal.sourceVideoId, at: 5)
+                try insertStmt.bindInt(signal.seenAt, at: 6)
+                try insertStmt.stepDone()
+                try insertStmt.reset()
+            }
+        }
+    }
+
+    public func pruneFeedSignals(olderThan cutoffUnix: Int) async throws {
+        // Keep Watch Later and Liked signals intact; prune only ephemeral discovery feeds.
+        let stmt = try connection.prepare("""
+            DELETE FROM feed_signals
+            WHERE seen_at < ? AND source NOT IN (?, ?);
+            """)
+        try stmt.bindInt(cutoffUnix, at: 1)
+        try stmt.bindText(VideoFeedSource.watchLater.rawValue, at: 2)
+        try stmt.bindText(VideoFeedSource.likedVideos.rawValue, at: 3)
+        try stmt.stepDone()
+    }
+
+    public func upsertSmartThemeAssignments(_ assignments: [SmartThemeAssignment]) async throws {
+        guard !assignments.isEmpty else { return }
+        try connection.inTransaction {
+            let stmt = try connection.prepare("""
+                INSERT INTO smart_theme_assignments (
+                    video_id, theme_id, confidence, reason, assigned_at
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(video_id, theme_id) DO UPDATE SET
+                    confidence = excluded.confidence,
+                    reason = excluded.reason,
+                    assigned_at = excluded.assigned_at;
+                """)
+            for item in assignments {
+                try stmt.bindText(item.videoId, at: 1)
+                try stmt.bindText(item.themeId, at: 2)
+                try stmt.bindDouble(item.confidence, at: 3)
+                try stmt.bindText(item.reason, at: 4)
+                try stmt.bindInt(item.assignedAt, at: 5)
+                try stmt.stepDone()
+                try stmt.reset()
+            }
+        }
+    }
+
+    public func fetchSmartThemeAssignments(forTheme themeId: String) async throws -> [SmartThemeAssignment] {
+        let stmt = try connection.prepare("""
+            SELECT video_id, theme_id, confidence, reason, assigned_at
+            FROM smart_theme_assignments
+            WHERE theme_id = ?
+            ORDER BY confidence DESC, assigned_at DESC, video_id ASC;
+            """)
+        try stmt.bindText(themeId, at: 1)
+        var results: [SmartThemeAssignment] = []
+        while try stmt.step() {
+            results.append(readSmartThemeAssignment(from: stmt))
+        }
+        return results
+    }
+
+    public func fetchAllSmartThemeAssignments() async throws -> [SmartThemeAssignment] {
+        let stmt = try connection.prepare("""
+            SELECT video_id, theme_id, confidence, reason, assigned_at
+            FROM smart_theme_assignments
+            ORDER BY theme_id ASC, confidence DESC, video_id ASC;
+            """)
+        var results: [SmartThemeAssignment] = []
+        while try stmt.step() {
+            results.append(readSmartThemeAssignment(from: stmt))
+        }
+        return results
+    }
+
+    public func deleteSmartThemeAssignments(forTheme themeId: String) async throws {
+        let stmt = try connection.prepare("DELETE FROM smart_theme_assignments WHERE theme_id = ?;")
+        try stmt.bindText(themeId, at: 1)
+        try stmt.stepDone()
+    }
+
+    public func pruneSmartThemeAssignments(olderThan cutoffUnix: Int) async throws {
+        let stmt = try connection.prepare("DELETE FROM smart_theme_assignments WHERE assigned_at < ?;")
+        try stmt.bindInt(cutoffUnix, at: 1)
+        try stmt.stepDone()
+    }
+
+    public func recordVideoInteraction(_ interaction: VideoInteractionSignal) async throws {
+        try await recordVideoInteractions([interaction])
+    }
+
+    public func recordVideoInteractions(_ interactions: [VideoInteractionSignal]) async throws {
+        guard !interactions.isEmpty else { return }
+        try connection.inTransaction {
+            let stmt = try connection.prepare("""
+                INSERT INTO video_interactions (
+                    video_id, channel_id, kind, recorded_at
+                ) VALUES (?, ?, ?, ?)
+                ON CONFLICT(video_id, kind) DO UPDATE SET
+                    channel_id = excluded.channel_id,
+                    recorded_at = MAX(video_interactions.recorded_at, excluded.recorded_at);
+                """)
+            for item in interactions {
+                try stmt.bindText(item.videoId, at: 1)
+                try stmt.bindText(item.channelId, at: 2)
+                try stmt.bindText(item.kind.rawValue, at: 3)
+                try stmt.bindInt(item.recordedAt, at: 4)
+                try stmt.stepDone()
+                try stmt.reset()
+            }
+        }
+    }
+
+    public func fetchVideoInteractions(since cutoffUnix: Int?) async throws -> [VideoInteractionSignal] {
+        let stmt: SQLiteStatement
+        if let cutoffUnix {
+            stmt = try connection.prepare("""
+                SELECT video_id, channel_id, kind, recorded_at
+                FROM video_interactions
+                WHERE recorded_at >= ?
+                ORDER BY recorded_at DESC, video_id ASC;
+                """)
+            try stmt.bindInt(cutoffUnix, at: 1)
+        } else {
+            stmt = try connection.prepare("""
+                SELECT video_id, channel_id, kind, recorded_at
+                FROM video_interactions
+                ORDER BY recorded_at DESC, video_id ASC;
+                """)
+        }
+        var results: [VideoInteractionSignal] = []
+        while try stmt.step() {
+            if let item = readVideoInteraction(from: stmt) {
+                results.append(item)
+            }
+        }
+        return results
+    }
+
+    private func readFeedSignal(from stmt: SQLiteStatement) -> FeedSignal? {
+        guard let source = VideoFeedSource(rawValue: stmt.columnString(1)) else {
+            return nil
+        }
+        return FeedSignal(
+            videoId: stmt.columnString(0),
+            source: source,
+            rank: stmt.columnInt(2),
+            topicLabel: stmt.columnOptionalString(3),
+            sourceVideoId: stmt.columnOptionalString(4),
+            seenAt: stmt.columnInt(5)
+        )
+    }
+
+    private func readSmartThemeAssignment(from stmt: SQLiteStatement) -> SmartThemeAssignment {
+        SmartThemeAssignment(
+            videoId: stmt.columnString(0),
+            themeId: stmt.columnString(1),
+            confidence: stmt.columnDouble(2),
+            reason: stmt.columnString(3),
+            assignedAt: stmt.columnInt(4)
+        )
+    }
+
+    private func readVideoInteraction(from stmt: SQLiteStatement) -> VideoInteractionSignal? {
+        guard let kind = VideoInteractionKind(rawValue: stmt.columnString(2)) else {
+            return nil
+        }
+        return VideoInteractionSignal(
+            videoId: stmt.columnString(0),
+            channelId: stmt.columnString(1),
+            kind: kind,
+            recordedAt: stmt.columnInt(3)
+        )
     }
 }

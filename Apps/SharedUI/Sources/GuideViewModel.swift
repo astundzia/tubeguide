@@ -676,7 +676,9 @@ public final class GuideViewModel {
                 slot: shifted,
                 video: item.video,
                 channel: item.channel,
-                segments: item.segments
+                segments: item.segments,
+                provenanceBadge: item.provenanceBadge,
+                provenanceDetail: item.provenanceDetail
             )
         }
     }
@@ -717,7 +719,9 @@ public final class GuideViewModel {
                             slot: clipped,
                             video: item.video,
                             channel: item.channel,
-                            segments: item.segments
+                            segments: item.segments,
+                            provenanceBadge: item.provenanceBadge,
+                            provenanceDetail: item.provenanceDetail
                         )
                     )
                 }
@@ -737,7 +741,9 @@ public final class GuideViewModel {
                 slot: anchoredSlot,
                 video: anchorItem.video,
                 channel: anchorItem.channel,
-                segments: anchorItem.segments
+                segments: anchorItem.segments,
+                provenanceBadge: anchorItem.provenanceBadge,
+                provenanceDetail: anchorItem.provenanceDetail
             )
         )
 
@@ -761,7 +767,9 @@ public final class GuideViewModel {
                         slot: shifted,
                         video: item.video,
                         channel: item.channel,
-                        segments: item.segments
+                        segments: item.segments,
+                        provenanceBadge: item.provenanceBadge,
+                        provenanceDetail: item.provenanceDetail
                     )
                 )
                 cursor += dur
@@ -901,7 +909,14 @@ public final class GuideViewModel {
                     curationScore: item.slot.curationScore
                 )
                 prefixSlots.append(
-                    EnrichedEPGSlot(slot: slot, video: item.video, channel: item.channel, segments: item.segments)
+                    EnrichedEPGSlot(
+                        slot: slot,
+                        video: item.video,
+                        channel: item.channel,
+                        segments: item.segments,
+                        provenanceBadge: item.provenanceBadge,
+                        provenanceDetail: item.provenanceDetail
+                    )
                 )
             }
             repacked.append(contentsOf: prefixSlots.reversed())
@@ -920,7 +935,9 @@ public final class GuideViewModel {
                 slot: anchoredSlot,
                 video: anchorItem.video,
                 channel: anchorItem.channel,
-                segments: anchorItem.segments
+                segments: anchorItem.segments,
+                provenanceBadge: anchorItem.provenanceBadge,
+                provenanceDetail: anchorItem.provenanceDetail
             )
         )
 
@@ -942,7 +959,14 @@ public final class GuideViewModel {
                 )
                 forwardCursor += dur
                 repacked.append(
-                    EnrichedEPGSlot(slot: slot, video: item.video, channel: item.channel, segments: item.segments)
+                    EnrichedEPGSlot(
+                        slot: slot,
+                        video: item.video,
+                        channel: item.channel,
+                        segments: item.segments,
+                        provenanceBadge: item.provenanceBadge,
+                        provenanceDetail: item.provenanceDetail
+                    )
                 )
             }
         }
@@ -1165,7 +1189,9 @@ public final class GuideViewModel {
                 slot: shifted,
                 video: item.video,
                 channel: item.channel,
-                segments: item.segments
+                segments: item.segments,
+                provenanceBadge: item.provenanceBadge,
+                provenanceDetail: item.provenanceDetail
             ))
         }
 
@@ -1483,7 +1509,14 @@ public final class GuideViewModel {
                     curationScore: item.slot.curationScore
                 )
                 prefixSlots.append(
-                    EnrichedEPGSlot(slot: slot, video: item.video, channel: item.channel, segments: item.segments)
+                    EnrichedEPGSlot(
+                        slot: slot,
+                        video: item.video,
+                        channel: item.channel,
+                        segments: item.segments,
+                        provenanceBadge: item.provenanceBadge,
+                        provenanceDetail: item.provenanceDetail
+                    )
                 )
             }
             fullUpdatedThemeSlots.append(contentsOf: prefixSlots.reversed())
@@ -1501,7 +1534,9 @@ public final class GuideViewModel {
             slot: anchoredSlot,
             video: targetBeforeRepack.video,
             channel: targetBeforeRepack.channel,
-            segments: targetBeforeRepack.segments
+            segments: targetBeforeRepack.segments,
+            provenanceBadge: targetBeforeRepack.provenanceBadge,
+            provenanceDetail: targetBeforeRepack.provenanceDetail
         )
         fullUpdatedThemeSlots.append(finalTarget)
 
@@ -1526,7 +1561,9 @@ public final class GuideViewModel {
                         slot: newSlot,
                         video: item.video,
                         channel: item.channel,
-                        segments: item.segments
+                        segments: item.segments,
+                        provenanceBadge: item.provenanceBadge,
+                        provenanceDetail: item.provenanceDetail
                     )
                 )
                 cursor += duration
@@ -2094,7 +2131,9 @@ public final class GuideViewModel {
                     slot: current.slot,
                     video: current.video,
                     channel: target,
-                    segments: current.segments
+                    segments: current.segments,
+                    provenanceBadge: current.provenanceBadge,
+                    provenanceDetail: current.provenanceDetail
                 )
             }
             if let upcoming = nextSlot, upcoming.channel.channelId == trimmed {
@@ -2102,7 +2141,9 @@ public final class GuideViewModel {
                     slot: upcoming.slot,
                     video: upcoming.video,
                     channel: target,
-                    segments: upcoming.segments
+                    segments: upcoming.segments,
+                    provenanceBadge: upcoming.provenanceBadge,
+                    provenanceDetail: upcoming.provenanceDetail
                 )
             }
             var updatedMap = slotsByTheme
@@ -2115,7 +2156,9 @@ public final class GuideViewModel {
                             slot: item.slot,
                             video: item.video,
                             channel: target,
-                            segments: item.segments
+                            segments: item.segments,
+                            provenanceBadge: item.provenanceBadge,
+                            provenanceDetail: item.provenanceDetail
                         )
                     }
                     didMutateMap = true
@@ -2502,7 +2545,9 @@ public final class GuideViewModel {
                     slot: current.slot,
                     video: updatedVideo,
                     channel: current.channel,
-                    segments: sorted
+                    segments: sorted,
+                    provenanceBadge: current.provenanceBadge,
+                    provenanceDetail: current.provenanceDetail
                 )
                 activeChanged = true
             }
@@ -2518,7 +2563,9 @@ public final class GuideViewModel {
                     slot: upcoming.slot,
                     video: updatedVideo,
                     channel: upcoming.channel,
-                    segments: sorted
+                    segments: sorted,
+                    provenanceBadge: upcoming.provenanceBadge,
+                    provenanceDetail: upcoming.provenanceDetail
                 )
             }
         }
@@ -2540,7 +2587,9 @@ public final class GuideViewModel {
                     slot: entry.slot,
                     video: updatedVideo,
                     channel: entry.channel,
-                    segments: sorted
+                    segments: sorted,
+                    provenanceBadge: entry.provenanceBadge,
+                    provenanceDetail: entry.provenanceDetail
                 )
             }
             if mutated {
@@ -2711,9 +2760,20 @@ public final class GuideViewModel {
         }
         guard let themeId = activeSlot?.slot.themeId ?? activeThemeId else { return }
         let endedVideoId = activeSlot?.video.videoId
+        let endedChannelId = activeSlot?.channel.channelId
         let generation = bumpTuningGeneration()
 
         if let endedVideoId {
+            if let endedChannelId, settings.recordWatchHistory {
+                try? await store.recordVideoInteraction(
+                    VideoInteractionSignal(
+                        videoId: endedVideoId,
+                        channelId: endedChannelId,
+                        kind: .finish,
+                        recordedAt: clock.nowUnix
+                    )
+                )
+            }
             startedProgressByVideoId.removeValue(forKey: endedVideoId)
             lastPersistedProgressByVideo.removeValue(forKey: endedVideoId)
             await PlaybackResumeStore.remove(videoId: endedVideoId, now: clock.nowUnix, in: store)
@@ -2777,7 +2837,9 @@ public final class GuideViewModel {
                         slot: repacked,
                         video: item.video,
                         channel: item.channel,
-                        segments: item.segments
+                        segments: item.segments,
+                        provenanceBadge: item.provenanceBadge,
+                        provenanceDetail: item.provenanceDetail
                     )
                 }
                 do {
@@ -3070,6 +3132,13 @@ public final class GuideViewModel {
         }
 
         let segmentsByVideoId = try await store.fetchSegments(forVideos: uniqueVideoIds)
+        let feedSignalsByVideoId = (try? await store.fetchFeedSignals(forVideos: uniqueVideoIds)) ?? [:]
+        let smartAssignments = (try? await store.fetchAllSmartThemeAssignments()) ?? []
+        var smartAssignmentByKey: [String: SmartThemeAssignment] = [:]
+        smartAssignmentByKey.reserveCapacity(smartAssignments.count)
+        for assignment in smartAssignments {
+            smartAssignmentByKey["\(assignment.themeId)|\(assignment.videoId)"] = assignment
+        }
 
         guard snapshotGeneration == mySnapshotGen else { return }
 
@@ -3094,11 +3163,20 @@ public final class GuideViewModel {
             } else {
                 segments = segmentsByVideoId[slot.videoId] ?? []
             }
+            let provenance = Self.resolveProvenance(
+                video: video,
+                themeId: slot.themeId,
+                feedSignals: feedSignalsByVideoId[slot.videoId] ?? [],
+                smartAssignment: smartAssignmentByKey["\(slot.themeId)|\(slot.videoId)"],
+                now: now
+            )
             let enriched = EnrichedEPGSlot(
                 slot: slot,
                 video: video,
                 channel: channel,
-                segments: segments
+                segments: segments,
+                provenanceBadge: provenance.badge,
+                provenanceDetail: provenance.detail
             )
             grouped[slot.themeId, default: []].append(enriched)
         }
@@ -3524,5 +3602,58 @@ public final class GuideViewModel {
             isFullScreen = true
         }
         ensureSponsorSegmentsForActivePlayback()
+    }
+
+    /// Computes a concise, human-readable provenance badge and tooltip explaining why a video
+    /// appeared in this channel's schedule (e.g., `For You`, `Watch Later`, `Up Next`, `Smart Match`, `New`).
+    public static func resolveProvenance(
+        video: Video,
+        themeId: String,
+        feedSignals: [FeedSignal],
+        smartAssignment: SmartThemeAssignment?,
+        now: Int
+    ) -> (badge: String?, detail: String?) {
+        if let bestSignal = feedSignals
+            .filter({ $0.source != .likedVideos })
+            .max(by: { lhs, rhs in
+                if lhs.source.badgePriority != rhs.source.badgePriority {
+                    return lhs.source.badgePriority < rhs.source.badgePriority
+                }
+                return lhs.rank > rhs.rank
+            }) {
+            let detail: String
+            switch bestSignal.source {
+            case .watchLater:
+                detail = "Saved in your YouTube Watch Later playlist"
+            case .homeFeed:
+                detail = "Recommended on your YouTube Home feed"
+            case .homeTopicChip:
+                if let label = bestSignal.topicLabel, !label.isEmpty {
+                    detail = "From your YouTube Home \"\(label)\" topic feed"
+                } else {
+                    detail = "From your YouTube Home topic feed"
+                }
+            case .relatedUpNext:
+                detail = "Recommended in YouTube Up Next from a video you watched"
+            case .subscriptionsFeed:
+                detail = "From your YouTube Subscriptions feed"
+            case .likedVideos:
+                detail = "From your YouTube Liked Videos"
+            }
+            if let smartAssignment, !SpecialThemeIDs.isDedicatedFeedChannel(themeId) {
+                return (bestSignal.source.shortBadge, "\(detail) • \(smartAssignment.reason)")
+            }
+            return (bestSignal.source.shortBadge, detail)
+        }
+
+        if let smartAssignment, !SpecialThemeIDs.isDedicatedFeedChannel(themeId) {
+            return ("Smart Match", smartAssignment.reason)
+        }
+
+        if video.publishedAt > 0 && now >= video.publishedAt && (now - video.publishedAt) <= (48 * 3600) {
+            return ("New", "Uploaded within the last 48 hours")
+        }
+
+        return (nil, nil)
     }
 }

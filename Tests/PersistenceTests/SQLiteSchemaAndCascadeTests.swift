@@ -34,10 +34,10 @@ struct SQLiteSchemaAndCascadeTests {
         #expect(FileManager.default.fileExists(atPath: dbURL.path))
         #expect(try await store.journalMode().lowercased() == "wal")
         #expect(try await store.foreignKeysEnabled() == true)
-        #expect(DatabaseMigrator.latestVersion == 5)
+        #expect(DatabaseMigrator.latestVersion == 6)
         #expect(try await store.schemaVersion() == DatabaseMigrator.latestVersion)
 
-        // Verify all 15 tables exist
+        // Verify all 18 tables exist
         let expectedTables = [
             "channels",
             "themes",
@@ -53,7 +53,10 @@ struct SQLiteSchemaAndCascadeTests {
             "settings",
             "api_quota_ledger",
             "discovery_cache",
-            "sync_dirty_timestamps"
+            "sync_dirty_timestamps",
+            "feed_signals",
+            "smart_theme_assignments",
+            "video_interactions"
         ]
         for table in expectedTables {
             let found = try await store.queryScalarString(
@@ -76,7 +79,11 @@ struct SQLiteSchemaAndCascadeTests {
             "idx_sponsorblock_stats_skipped_at",
             "idx_channels_blocked",
             "idx_channels_subscribed",
-            "idx_sponsor_fetch_metadata_fetched_at"
+            "idx_sponsor_fetch_metadata_fetched_at",
+            "idx_feed_signals_source_seen",
+            "idx_feed_signals_seen_at",
+            "idx_smart_theme_assignments_theme",
+            "idx_video_interactions_channel"
         ]
         for idx in expectedIndexes {
             let found = try await store.queryScalarString(
@@ -295,7 +302,11 @@ struct SQLiteSchemaAndCascadeTests {
             "idx_epg_schedule_theme_end",
             "idx_channels_blocked",
             "idx_channels_subscribed",
-            "idx_sponsor_fetch_metadata_fetched_at"
+            "idx_sponsor_fetch_metadata_fetched_at",
+            "idx_feed_signals_source_seen",
+            "idx_feed_signals_seen_at",
+            "idx_smart_theme_assignments_theme",
+            "idx_video_interactions_channel"
         ] {
             let found = try await upgraded.queryScalarString(
                 "SELECT name FROM sqlite_master WHERE type = 'index' AND name = '\(idx)';"
@@ -478,5 +489,76 @@ struct SQLiteSchemaAndCascadeTests {
         }
         #expect(updated.sponsorBlockEnabled == false)
         #expect(try await store.fetchCurationSettings().sponsorBlockEnabled == false)
+    }
+
+    @Test("v6 FeedSignalRepository CRUD, Watch Later replacement, pruning, cascades, and purgeAllAccountData")
+    func v6FeedSignalsSmartAssignmentsAndInteractions() async throws {
+        let store = try SQLiteDatabaseStore(inMemory: true)
+        let now = 1_770_000_000
+
+        try await store.upsertChannel(TestFixtures.channel(id: "UC_FEED_1", title: "Feed Creator"))
+        try await store.upsertTheme(TestFixtures.theme(id: "theme-tech", channelNumber: 4, name: "Tech"))
+        try await store.upsertVideos([
+            TestFixtures.video(id: "vid_home_1", channelId: "UC_FEED_1", title: "Home Video"),
+            TestFixtures.video(id: "vid_wl_1", channelId: "UC_FEED_1", title: "Watch Later 1"),
+            TestFixtures.video(id: "vid_wl_2", channelId: "UC_FEED_1", title: "Watch Later 2")
+        ])
+
+        try await store.upsertFeedSignals([
+            FeedSignal(videoId: "vid_home_1", source: .homeFeed, rank: 0, seenAt: now),
+            FeedSignal(videoId: "vid_home_1", source: .homeTopicChip, rank: 1, topicLabel: "Programming", seenAt: now),
+            FeedSignal(videoId: "vid_wl_1", source: .watchLater, rank: 0, seenAt: now - 10_000),
+            FeedSignal(videoId: "vid_wl_2", source: .watchLater, rank: 1, seenAt: now - 10_000)
+        ])
+
+        let fetchedHome = try await store.fetchFeedSignals(forVideos: ["vid_home_1"])
+        #expect(fetchedHome["vid_home_1"]?.count == 2)
+
+        // Watch Later replacement removes vid_wl_1 and keeps vid_wl_2 without touching homeFeed signals.
+        try await store.replaceWatchLaterSignals([
+            FeedSignal(videoId: "vid_wl_2", source: .watchLater, rank: 0, seenAt: now)
+        ])
+        let wlIds = try await store.fetchFeedVideoIds(sources: [.watchLater], since: nil)
+        #expect(wlIds == ["vid_wl_2"])
+        let homeIds = try await store.fetchFeedVideoIds(sources: [.homeFeed], since: nil)
+        #expect(homeIds == ["vid_home_1"])
+
+        // Smart theme assignments upsert, fetch, and cascade on theme delete.
+        try await store.upsertSmartThemeAssignments([
+            SmartThemeAssignment(videoId: "vid_home_1", themeId: "theme-tech", confidence: 0.82, reason: "Topic chip", assignedAt: now)
+        ])
+        let techAssignments = try await store.fetchSmartThemeAssignments(forTheme: "theme-tech")
+        #expect(techAssignments.count == 1)
+        #expect(techAssignments[0].videoId == "vid_home_1")
+
+        // Video interactions record and fetch.
+        try await store.recordVideoInteractions([
+            VideoInteractionSignal(videoId: "vid_home_1", channelId: "UC_FEED_1", kind: .like, recordedAt: now),
+            VideoInteractionSignal(videoId: "vid_wl_1", channelId: "UC_FEED_1", kind: .quickSkip, recordedAt: now - 500)
+        ])
+        let allInteractions = try await store.fetchVideoInteractions(since: now - 1000)
+        #expect(allInteractions.count == 2)
+
+        // Pruning old feed signals & smart assignments.
+        try await store.upsertFeedSignals([
+            FeedSignal(videoId: "vid_wl_1", source: .subscriptionsFeed, rank: 0, seenAt: now - 20 * 86_400)
+        ])
+        try await store.pruneFeedSignals(olderThan: now - 14 * 86_400)
+        let subIds = try await store.fetchFeedVideoIds(sources: [.subscriptionsFeed], since: nil)
+        #expect(subIds.isEmpty)
+
+        // Theme deletion cascades smart_theme_assignments.
+        try await store.deleteTheme(themeId: "theme-tech")
+        #expect(try await store.fetchAllSmartThemeAssignments().isEmpty)
+
+        // Video deletion cascades feed_signals and video_interactions.
+        try await store.executeRawSQL("DELETE FROM videos WHERE video_id = 'vid_home_1';")
+        #expect(try await store.fetchFeedSignals(forVideos: ["vid_home_1"]).isEmpty)
+
+        // purgeAllAccountData clears remaining rows across all 3 v6 tables.
+        try await store.purgeAllAccountData()
+        #expect(try await store.fetchAllFeedSignals(since: nil).isEmpty)
+        #expect(try await store.fetchAllSmartThemeAssignments().isEmpty)
+        #expect(try await store.fetchVideoInteractions(since: nil).isEmpty)
     }
 }

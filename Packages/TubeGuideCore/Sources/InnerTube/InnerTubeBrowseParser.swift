@@ -25,6 +25,61 @@ public struct InnerTubeSubscriptionsPage: Sendable, Equatable {
     }
 }
 
+/// Parsed video item extracted from InnerTube `/browse` feeds (`FEwhat_to_watch`, `FEsubscriptions`, `VLWL`).
+public struct InnerTubeFeedVideo: Sendable, Equatable, Hashable {
+    public var videoId: String
+    public var title: String
+    public var channelId: String?
+    public var channelTitle: String?
+    public var durationSec: Int?
+    public var viewCount: Int?
+    public var thumbnailURL: String?
+    public var isShort: Bool
+    public var isLiveOrUpcoming: Bool
+    public var publishedTimeText: String?
+    public var estimatedPublishedAt: Int?
+    public var rank: Int
+
+    public init(
+        videoId: String,
+        title: String,
+        channelId: String? = nil,
+        channelTitle: String? = nil,
+        durationSec: Int? = nil,
+        viewCount: Int? = nil,
+        thumbnailURL: String? = nil,
+        isShort: Bool = false,
+        isLiveOrUpcoming: Bool = false,
+        publishedTimeText: String? = nil,
+        estimatedPublishedAt: Int? = nil,
+        rank: Int = 0
+    ) {
+        self.videoId = videoId
+        self.title = title
+        self.channelId = channelId
+        self.channelTitle = channelTitle
+        self.durationSec = durationSec
+        self.viewCount = viewCount
+        self.thumbnailURL = thumbnailURL
+        self.isShort = isShort
+        self.isLiveOrUpcoming = isLiveOrUpcoming
+        self.publishedTimeText = publishedTimeText
+        self.estimatedPublishedAt = estimatedPublishedAt
+        self.rank = max(0, rank)
+    }
+}
+
+/// Parsed single page of feed videos returned by InnerTube `/browse` (`FEwhat_to_watch`, `FEsubscriptions`).
+public struct InnerTubeFeedPage: Sendable, Equatable {
+    public var videos: [InnerTubeFeedVideo]
+    public var continuationToken: String?
+
+    public init(videos: [InnerTubeFeedVideo], continuationToken: String? = nil) {
+        self.videos = videos
+        self.continuationToken = continuationToken
+    }
+}
+
 // MARK: - Pure InnerTube Browse Parser
 
 /// Stateless parser extracting watch-history items (`FEhistory`), subscribed channels (`FEsubscriptions`),
@@ -38,6 +93,14 @@ public struct InnerTubeBrowseParser: Sendable {
 
     public func parseSubscriptionsPage(data: Data) throws -> InnerTubeSubscriptionsPage {
         try Self.parseSubscriptionsPage(data: data)
+    }
+
+    public func parseFeedVideosPage(
+        data: Data,
+        syncedAt: Int,
+        startingRank: Int = 0
+    ) throws -> InnerTubeFeedPage {
+        try Self.parseFeedVideosPage(data: data, syncedAt: syncedAt, startingRank: startingRank)
     }
 
     public static func parseHistoryPage(data: Data, syncedAt: Int) throws -> InnerTubeHistoryPage {
@@ -79,6 +142,33 @@ public struct InnerTubeBrowseParser: Sendable {
 
         let channels = deduplicateChannels(collected)
         return InnerTubeSubscriptionsPage(channels: channels, continuationToken: continuations.bestToken)
+    }
+
+    public static func parseFeedVideosPage(
+        data: Data,
+        syncedAt: Int,
+        startingRank: Int = 0
+    ) throws -> InnerTubeFeedPage {
+        let root = try decodeRootObject(from: data, context: "feed")
+        var collected: [InnerTubeFeedVideo] = []
+        var continuations = ContinuationCollector()
+        var nextRank = max(0, startingRank)
+
+        for node in browseContentRoots(from: root) {
+            traverseFeedVideoNode(
+                node,
+                syncedAt: syncedAt,
+                depth: 0,
+                insideReloadContinuationData: false,
+                insideContinuationItemRenderer: false,
+                nextRank: &nextRank,
+                into: &collected,
+                continuations: &continuations
+            )
+        }
+
+        let videos = deduplicateFeedVideos(collected)
+        return InnerTubeFeedPage(videos: videos, continuationToken: continuations.bestToken)
     }
 
     // MARK: - Shared Validation & Duration Helpers
@@ -184,6 +274,16 @@ public struct InnerTubeBrowseParser: Sendable {
                 indexByChannelId[channel.channelId] = deduped.count
                 deduped.append(channel)
             }
+        }
+        return deduped
+    }
+
+    internal static func deduplicateFeedVideos(_ videos: [InnerTubeFeedVideo]) -> [InnerTubeFeedVideo] {
+        var seen: Set<String> = []
+        var deduped: [InnerTubeFeedVideo] = []
+        deduped.reserveCapacity(videos.count)
+        for video in videos where seen.insert(video.videoId).inserted {
+            deduped.append(video)
         }
         return deduped
     }
@@ -529,6 +629,392 @@ private extension InnerTubeBrowseParser {
             thumbnailURL: extractBestThumbnailURL(from: renderer["thumbnail"]),
             isSubscribed: true
         )
+    }
+
+    // MARK: - Feed Video Renderers (`FEwhat_to_watch`, `FEsubscriptions`, `VLWL`)
+
+    static let ignoredFeedContainerKeys: Set<String> = [
+        "adSlotRenderer",
+        "inFeedAdLayoutRenderer",
+        "promotedSparklesWebRenderer",
+        "displayAdRenderer",
+        "reelShelfRenderer",
+        "reelItemRenderer",
+        "shortsLockupViewModel",
+        "radioRenderer",
+        "compactRadioRenderer",
+        "backstagePostRenderer",
+        "backstagePostThreadRenderer",
+        "topbar",
+        "header",
+        "responseContext",
+        "trackingParams"
+    ]
+
+    static func traverseFeedVideoNode(
+        _ node: Any,
+        syncedAt: Int,
+        depth: Int,
+        insideReloadContinuationData: Bool,
+        insideContinuationItemRenderer: Bool,
+        nextRank: inout Int,
+        into results: inout [InnerTubeFeedVideo],
+        continuations: inout ContinuationCollector
+    ) {
+        guard depth <= maxDepth else { return }
+        if let array = node as? [Any] {
+            for element in array {
+                traverseFeedVideoNode(
+                    element,
+                    syncedAt: syncedAt,
+                    depth: depth + 1,
+                    insideReloadContinuationData: insideReloadContinuationData,
+                    insideContinuationItemRenderer: insideContinuationItemRenderer,
+                    nextRank: &nextRank,
+                    into: &results,
+                    continuations: &continuations
+                )
+            }
+            return
+        }
+        guard let dict = node as? [String: Any] else { return }
+
+        continuations.inspect(
+            dict,
+            insideReloadContinuationData: insideReloadContinuationData,
+            insideContinuationItemRenderer: insideContinuationItemRenderer
+        )
+
+        var handledKeys: Set<String> = []
+        for key in ["videoRenderer", "gridVideoRenderer", "compactVideoRenderer", "playlistVideoRenderer"] {
+            if let renderer = dict[key] as? [String: Any] {
+                handledKeys.insert(key)
+                if let item = parseFeedVideoRenderer(renderer, syncedAt: syncedAt, rank: nextRank) {
+                    results.append(item)
+                    nextRank += 1
+                }
+            }
+        }
+        if let lockup = dict["lockupViewModel"] as? [String: Any] {
+            handledKeys.insert("lockupViewModel")
+            if let item = parseFeedLockupViewModel(lockup, syncedAt: syncedAt, rank: nextRank) {
+                results.append(item)
+                nextRank += 1
+            }
+        }
+
+        for key in dict.keys.sorted() where !handledKeys.contains(key) && !ignoredFeedContainerKeys.contains(key) {
+            if let child = dict[key] {
+                traverseFeedVideoNode(
+                    child,
+                    syncedAt: syncedAt,
+                    depth: depth + 1,
+                    insideReloadContinuationData: insideReloadContinuationData || key == "reloadContinuationData",
+                    insideContinuationItemRenderer: insideContinuationItemRenderer || key == "continuationItemRenderer",
+                    nextRank: &nextRank,
+                    into: &results,
+                    continuations: &continuations
+                )
+            }
+        }
+    }
+
+    static func parseFeedVideoRenderer(
+        _ renderer: [String: Any],
+        syncedAt: Int,
+        rank: Int
+    ) -> InnerTubeFeedVideo? {
+        guard let videoId = renderer["videoId"] as? String, isValidVideoID(videoId) else {
+            return nil
+        }
+        let nav = renderer["navigationEndpoint"] as? [String: Any]
+        if nav?["reelWatchEndpoint"] != nil {
+            return nil
+        }
+        let title = extractText(from: renderer["title"]) ?? ""
+        guard !title.isEmpty else { return nil }
+
+        let (channelId, channelTitle) = extractFeedChannelInfo(from: renderer)
+        let durationSec = extractDurationSeconds(fromRenderer: renderer)
+        let isShort = isShortRenderer(renderer, durationSec: durationSec)
+        let isLive = isLiveOrUpcomingRenderer(renderer)
+        guard !isShort, !isLive else { return nil }
+        let viewText = extractText(from: renderer["viewCountText"]) ?? extractText(from: renderer["shortViewCountText"])
+        let viewCount = viewText.flatMap(parseApproximateViewCount)
+        let publishedText = extractText(from: renderer["publishedTimeText"])
+        let estimatedPublishedAt = publishedText.flatMap { parseApproximatePublishedAt(from: $0, now: syncedAt) }
+
+        return InnerTubeFeedVideo(
+            videoId: videoId,
+            title: title,
+            channelId: channelId,
+            channelTitle: channelTitle,
+            durationSec: durationSec,
+            viewCount: viewCount,
+            thumbnailURL: extractBestThumbnailURL(from: renderer["thumbnail"]),
+            isShort: isShort,
+            isLiveOrUpcoming: isLive,
+            publishedTimeText: publishedText,
+            estimatedPublishedAt: estimatedPublishedAt,
+            rank: rank
+        )
+    }
+
+    static func parseFeedLockupViewModel(
+        _ lockup: [String: Any],
+        syncedAt: Int,
+        rank: Int
+    ) -> InnerTubeFeedVideo? {
+        if let contentType = lockup["contentType"] as? String {
+            let upper = contentType.uppercased()
+            guard upper.contains("VIDEO") || upper.contains("CLIP") else { return nil }
+            if upper.contains("SHORT") || upper.contains("PLAYLIST") || upper.contains("RADIO") {
+                return nil
+            }
+        }
+        guard let videoId = extractLockupVideoID(from: lockup), isValidVideoID(videoId) else {
+            return nil
+        }
+
+        let lockupMeta = (lockup["metadata"] as? [String: Any])?["lockupMetadataViewModel"] as? [String: Any]
+        let title = extractText(from: lockupMeta?["title"]) ?? extractText(from: lockup["title"]) ?? ""
+        guard !title.isEmpty else { return nil }
+
+        var channelTitle: String?
+        var channelId: String?
+        var viewCount: Int?
+        var publishedText: String?
+
+        if let contentMeta = (lockupMeta?["metadata"] as? [String: Any])?["contentMetadataViewModel"] as? [String: Any],
+           let rows = contentMeta["metadataRows"] as? [[String: Any]] {
+            for (rowIndex, row) in rows.enumerated() {
+                guard let parts = row["metadataParts"] as? [[String: Any]] else { continue }
+                for part in parts {
+                    guard let text = extractText(from: part["text"]) else { continue }
+                    if rowIndex == 0 && channelTitle == nil {
+                        channelTitle = text
+                    } else if viewCount == nil, let parsedViews = parseApproximateViewCount(text) {
+                        viewCount = parsedViews
+                    } else if publishedText == nil, text.lowercased().contains("ago") {
+                        publishedText = text
+                    }
+                }
+            }
+        }
+
+        if let image = lockupMeta?["image"] as? [String: Any],
+           let avatar = image["decoratedAvatarViewModel"] as? [String: Any],
+           let ctx = avatar["rendererContext"] as? [String: Any],
+           let cmdCtx = ctx["commandContext"] as? [String: Any],
+           let onTap = cmdCtx["onTap"] as? [String: Any],
+           let inner = onTap["innertubeCommand"] as? [String: Any],
+           let browse = inner["browseEndpoint"] as? [String: Any],
+           let browseId = browse["browseId"] as? String,
+           isValidChannelID(browseId) {
+            channelId = browseId
+        }
+
+        let durationSec = extractDurationSeconds(fromRenderer: lockup)
+            ?? findFirst(in: lockup["contentImage"]) { dict -> Int? in
+                if let badge = dict["thumbnailBadgeViewModel"] as? [String: Any],
+                   let text = extractText(from: badge["text"]) {
+                    return parseDurationSeconds(from: text)
+                }
+                if let status = dict["thumbnailOverlayTimeStatusRenderer"] as? [String: Any],
+                   let text = extractText(from: status["text"]) {
+                    return parseDurationSeconds(from: text)
+                }
+                return nil
+            }
+
+        let isLive: Bool = findFirst(in: lockup["contentImage"]) { dict -> Bool? in
+            if let badge = dict["thumbnailBadgeViewModel"] as? [String: Any] {
+                let style = (badge["badgeStyle"] as? String)?.uppercased() ?? ""
+                let text = extractText(from: badge["text"])?.uppercased() ?? ""
+                if style.contains("LIVE") || text == "LIVE" || text == "UPCOMING" || text == "PREMIERE" {
+                    return true
+                }
+            }
+            return nil
+        } ?? false
+
+        let thumbnailURL: String? = findFirst(in: lockup["contentImage"]) { dict -> String? in
+            if let sources = dict["sources"] as? [[String: Any]] {
+                var bestURL: String?
+                var bestWidth = -1
+                for source in sources {
+                    guard let raw = nonEmptyTrimmed(source["url"] as? String) else { continue }
+                    let normalized = raw.hasPrefix("//") ? "https:\(raw)" : raw
+                    let width = (source["width"] as? NSNumber)?.intValue ?? 0
+                    if bestURL == nil || width >= bestWidth {
+                        bestURL = normalized
+                        bestWidth = width
+                    }
+                }
+                return bestURL
+            }
+            return nil
+        } ?? extractBestThumbnailURL(from: lockup["thumbnail"])
+
+        let isShort = (durationSec ?? 61) <= 60 && title.lowercased().contains("#shorts")
+        guard !isShort, !isLive else { return nil }
+        let estimatedPublishedAt = publishedText.flatMap { parseApproximatePublishedAt(from: $0, now: syncedAt) }
+
+        return InnerTubeFeedVideo(
+            videoId: videoId,
+            title: title,
+            channelId: channelId,
+            channelTitle: channelTitle,
+            durationSec: durationSec,
+            viewCount: viewCount,
+            thumbnailURL: thumbnailURL,
+            isShort: isShort,
+            isLiveOrUpcoming: isLive,
+            publishedTimeText: publishedText,
+            estimatedPublishedAt: estimatedPublishedAt,
+            rank: rank
+        )
+    }
+
+    static func extractFeedChannelInfo(from renderer: [String: Any]) -> (String?, String?) {
+        let candidates: [Any?] = [
+            renderer["ownerText"],
+            renderer["longBylineText"],
+            renderer["shortBylineText"]
+        ]
+        for candidate in candidates {
+            guard let dict = candidate as? [String: Any] else { continue }
+            let title = extractText(from: dict)
+            var channelId: String?
+            if let runs = dict["runs"] as? [[String: Any]] {
+                for run in runs {
+                    if let nav = run["navigationEndpoint"] as? [String: Any],
+                       let browse = nav["browseEndpoint"] as? [String: Any],
+                       let browseId = nonEmptyTrimmed(browse["browseId"] as? String),
+                       isValidChannelID(browseId) {
+                        channelId = browseId
+                        break
+                    }
+                }
+            }
+            if title != nil || channelId != nil {
+                return (channelId, title)
+            }
+        }
+        return (nil, nil)
+    }
+
+    static func isShortRenderer(_ renderer: [String: Any], durationSec: Int?) -> Bool {
+        if let overlays = renderer["thumbnailOverlays"] as? [[String: Any]] {
+            for overlay in overlays {
+                if let status = overlay["thumbnailOverlayTimeStatusRenderer"] as? [String: Any],
+                   let style = (status["style"] as? String)?.uppercased(),
+                   style == "SHORTS" {
+                    return true
+                }
+            }
+        }
+        if let nav = renderer["navigationEndpoint"] as? [String: Any],
+           let meta = (nav["commandMetadata"] as? [String: Any])?["webCommandMetadata"] as? [String: Any],
+           let url = meta["url"] as? String,
+           url.hasPrefix("/shorts/") {
+            return true
+        }
+        if let durationSec, durationSec > 0, durationSec <= 60 {
+            let title = (extractText(from: renderer["title"]) ?? "").lowercased()
+            if title.contains("#shorts") || title.contains("#short") {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func isLiveOrUpcomingRenderer(_ renderer: [String: Any]) -> Bool {
+        if renderer["upcomingEventData"] != nil {
+            return true
+        }
+        if let badges = renderer["badges"] as? [[String: Any]] {
+            for badge in badges {
+                if let meta = badge["metadataBadgeRenderer"] as? [String: Any] {
+                    let style = (meta["style"] as? String)?.uppercased() ?? ""
+                    let label = (meta["label"] as? String)?.uppercased() ?? ""
+                    if style.contains("LIVE") || label == "LIVE" || label == "UPCOMING" || label == "PREMIERE" {
+                        return true
+                    }
+                }
+            }
+        }
+        if let overlays = renderer["thumbnailOverlays"] as? [[String: Any]] {
+            for overlay in overlays {
+                if let status = overlay["thumbnailOverlayTimeStatusRenderer"] as? [String: Any] {
+                    let style = (status["style"] as? String)?.uppercased() ?? ""
+                    let text = (extractText(from: status["text"]) ?? "").uppercased()
+                    if style == "LIVE" || style == "UPCOMING" || text == "LIVE" || text == "UPCOMING" {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    static func parseApproximateViewCount(_ raw: String) -> Int? {
+        let lower = raw.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !lower.isEmpty else { return nil }
+        if lower.contains("no views") { return 0 }
+        guard lower.contains("view") || lower.contains("watching") else { return nil }
+        let cleaned = lower
+            .replacingOccurrences(of: ",", with: "")
+            .replacingOccurrences(of: "views", with: "")
+            .replacingOccurrences(of: "view", with: "")
+            .replacingOccurrences(of: "watching", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let token = cleaned.split(separator: " ").first.map(String.init), !token.isEmpty else {
+            return nil
+        }
+        let multiplier: Double
+        let numberPart: String
+        if token.hasSuffix("b") {
+            multiplier = 1_000_000_000
+            numberPart = String(token.dropLast())
+        } else if token.hasSuffix("m") {
+            multiplier = 1_000_000
+            numberPart = String(token.dropLast())
+        } else if token.hasSuffix("k") {
+            multiplier = 1_000
+            numberPart = String(token.dropLast())
+        } else {
+            multiplier = 1
+            numberPart = token
+        }
+        guard let value = Double(numberPart), value.isFinite, value >= 0 else { return nil }
+        let scaled = value * multiplier
+        guard scaled <= Double(Int.max / 2) else { return nil }
+        return Int(scaled.rounded())
+    }
+
+    static func parseApproximatePublishedAt(from raw: String, now: Int) -> Int? {
+        let lower = raw.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !lower.isEmpty else { return nil }
+        if lower.contains("just now") { return now }
+        let tokens = lower.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+        for i in 0..<tokens.count {
+            guard let count = Int(tokens[i]), i + 1 < tokens.count else { continue }
+            let unit = tokens[i + 1]
+            let unitSec: Int?
+            if unit.hasPrefix("second") { unitSec = 1 }
+            else if unit.hasPrefix("minute") { unitSec = 60 }
+            else if unit.hasPrefix("hour") { unitSec = 3_600 }
+            else if unit.hasPrefix("day") { unitSec = 86_400 }
+            else if unit.hasPrefix("week") { unitSec = 7 * 86_400 }
+            else if unit.hasPrefix("month") { unitSec = 30 * 86_400 }
+            else if unit.hasPrefix("year") { unitSec = 365 * 86_400 }
+            else { unitSec = nil }
+            if let unitSec {
+                return max(0, now - count * unitSec)
+            }
+        }
+        return nil
     }
 }
 

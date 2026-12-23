@@ -92,6 +92,9 @@ public actor EPGScheduler: EPGScheduling {
         let watchHistoryByVideoId: [String: WatchHistoryEntry]
         let recentLocalWatchEvents: [(watchedAt: Int, videoId: String)]
         let activeSnoozedVideoIds: Set<String>
+        let feedSignalsByVideoId: [String: [FeedSignal]]
+        let smartAssignedVideoIdsByTheme: [String: Set<String>]
+        let personalizationProfile: PersonalizationProfile
     }
 
     private struct ThemeRepairTarget: Sendable {
@@ -135,6 +138,7 @@ public actor EPGScheduler: EPGScheduling {
     private let prefetchSponsorBlockOnSchedule: Bool
     private let candidateFilter: CandidateFilter
     private let scorer: CompositeScorer
+    private let personalizationEngine: PersonalizationEngine
 
     // FIFO async serialization gate preventing Swift 6 actor reentrancy across await points.
     private var isOperationActive: Bool = false
@@ -170,6 +174,7 @@ public actor EPGScheduler: EPGScheduling {
         self.prefetchSponsorBlockOnSchedule = prefetchSponsorBlockOnSchedule
         self.candidateFilter = CandidateFilter()
         self.scorer = CompositeScorer()
+        self.personalizationEngine = PersonalizationEngine()
     }
 
     // MARK: - Actor Reentrancy Serialization Gate
@@ -758,6 +763,16 @@ public actor EPGScheduler: EPGScheduling {
         }
 
         let label = priorVideo.map { "Skipped \"\($0.title)\"" } ?? "Skipped video"
+        if watchedSec < ConfigConstants.quickSkipDismissThresholdSec, let channelId = priorVideo?.channelId {
+            try? await store.recordVideoInteraction(
+                VideoInteractionSignal(
+                    videoId: videoId,
+                    channelId: channelId,
+                    kind: .quickSkip,
+                    recordedAt: now
+                )
+            )
+        }
         let action = CurationUndoAction(
             kind: .skipVideo,
             message: label,
@@ -879,6 +894,23 @@ public actor EPGScheduler: EPGScheduling {
             throw error
         }
 
+        if let channelId = priorVideo?.channelId {
+            let interactionKind: VideoInteractionKind
+            switch scope {
+            case .once: interactionKind = .quickSkip
+            case .thirtyDays: interactionKind = .snooze
+            case .forever: interactionKind = .dismiss
+            }
+            try? await store.recordVideoInteraction(
+                VideoInteractionSignal(
+                    videoId: videoId,
+                    channelId: channelId,
+                    kind: interactionKind,
+                    recordedAt: now
+                )
+            )
+        }
+
         let action = CurationUndoAction(
             kind: .skipVideo,
             message: message,
@@ -929,6 +961,17 @@ public actor EPGScheduler: EPGScheduling {
             restoreDisplacedCreators(previousDisplaced)
             try? await store.setVideoDismissed(videoId: videoId, isDismissed: previousDismissed)
             throw error
+        }
+
+        if let channelId = priorVideo?.channelId {
+            try? await store.recordVideoInteraction(
+                VideoInteractionSignal(
+                    videoId: videoId,
+                    channelId: channelId,
+                    kind: .dismiss,
+                    recordedAt: now
+                )
+            )
         }
 
         let label = priorVideo.map { "Dismissed \"\($0.title)\"" } ?? "Dismissed video"
@@ -1614,8 +1657,12 @@ public actor EPGScheduler: EPGScheduling {
         var videosById = Dictionary(uniqueKeysWithValues: candidateVideos.map { ($0.videoId, $0) })
         let recentWatchCutoff = now - ConfigConstants.epgPastHorizonSec
         var recentLocalWatchEvents: [(watchedAt: Int, videoId: String)] = []
-        var missingRecentWatchedIds: [String] = []
-        for entry in allWatchHistory {
+        var missingWatchedIds: Set<String> = []
+        let sortedWatchForAffinity = allWatchHistory.sorted { $0.watchedAt > $1.watchedAt }
+        for (idx, entry) in sortedWatchForAffinity.enumerated() {
+            if idx < 600, videosById[entry.videoId] == nil {
+                missingWatchedIds.insert(entry.videoId)
+            }
             guard (entry.source == .local || entry.source == .tvos),
                   entry.watchedAt >= recentWatchCutoff,
                   entry.watchedAt <= now + 60 else {
@@ -1623,19 +1670,37 @@ public actor EPGScheduler: EPGScheduling {
             }
             recentLocalWatchEvents.append((watchedAt: entry.watchedAt, videoId: entry.videoId))
             if videosById[entry.videoId] == nil {
-                missingRecentWatchedIds.append(entry.videoId)
+                missingWatchedIds.insert(entry.videoId)
             }
         }
         recentLocalWatchEvents.sort { lhs, rhs in
             if lhs.watchedAt != rhs.watchedAt { return lhs.watchedAt < rhs.watchedAt }
             return lhs.videoId < rhs.videoId
         }
-        if !missingRecentWatchedIds.isEmpty {
-            let fetchedWatched = try await store.fetchVideos(ids: missingRecentWatchedIds)
+        if !missingWatchedIds.isEmpty {
+            let fetchedWatched = try await store.fetchVideos(ids: Array(missingWatchedIds))
             for video in fetchedWatched {
                 videosById[video.videoId] = video
             }
         }
+
+        let signalCutoff = now - ConfigConstants.feedSignalRetentionSec
+        let feedSignals = (try? await store.fetchAllFeedSignals(since: signalCutoff)) ?? []
+        let smartAssignments = (try? await store.fetchAllSmartThemeAssignments()) ?? []
+        let interactions = (try? await store.fetchVideoInteractions(since: now - 180 * 86_400)) ?? []
+
+        var smartAssignedVideoIdsByTheme: [String: Set<String>] = [:]
+        for assignment in smartAssignments where assignment.confidence >= ConfigConstants.smartThemeMinConfidence {
+            smartAssignedVideoIdsByTheme[assignment.themeId, default: []].insert(assignment.videoId)
+        }
+
+        let personalizationProfile = personalizationEngine.buildProfile(
+            watchHistory: allWatchHistory,
+            videosById: videosById,
+            feedSignals: feedSignals,
+            interactions: interactions,
+            now: now
+        )
 
         return SharedScheduleSnapshot(
             settings: settings,
@@ -1644,7 +1709,10 @@ public actor EPGScheduler: EPGScheduling {
             channelsById: Dictionary(uniqueKeysWithValues: allChannels.map { ($0.channelId, $0) }),
             watchHistoryByVideoId: Dictionary(uniqueKeysWithValues: allWatchHistory.map { ($0.videoId, $0) }),
             recentLocalWatchEvents: recentLocalWatchEvents,
-            activeSnoozedVideoIds: activeSnoozed
+            activeSnoozedVideoIds: activeSnoozed,
+            feedSignalsByVideoId: personalizationProfile.feedSignalsByVideoId,
+            smartAssignedVideoIdsByTheme: smartAssignedVideoIdsByTheme,
+            personalizationProfile: personalizationProfile
         )
     }
 
@@ -1969,7 +2037,9 @@ public actor EPGScheduler: EPGScheduling {
                 scheduledVideoIds: scheduledVideoIds,
                 settings: shared.settings,
                 now: now,
-                extraExcludedVideoIds: extraExcludedVideoIds.union(shared.activeSnoozedVideoIds)
+                extraExcludedVideoIds: extraExcludedVideoIds.union(shared.activeSnoozedVideoIds),
+                feedSignalsByVideoId: shared.feedSignalsByVideoId,
+                smartAssignedVideoIds: shared.smartAssignedVideoIdsByTheme[theme.themeId] ?? []
             )
         )
 
@@ -1977,17 +2047,24 @@ public actor EPGScheduler: EPGScheduling {
             return (slots: [], endCursor: packStart, nextSlotIndex: startingSlotIndex, trailingChannelIds: [])
         }
 
-        // Step 2: Partition into P_sub and P_disc; when p_sub >= 1.0, strictly exclude P_disc.
-        let pSubSetting = shared.settings.preferSubscribedRatio
+        // Step 2: Partition into P_sub and P_disc; when p_sub >= 1.0 on regular channels,
+        // strictly exclude P_disc. Dedicated smart feed channels (For You & Watch Later)
+        // evaluate all feed-qualified candidates in a unified pool ranked by personalization.
+        let isDedicatedFeedChannel = SpecialThemeIDs.isDedicatedFeedChannel(theme.themeId)
+        let pSubSetting = isDedicatedFeedChannel ? 1.0 : shared.settings.preferSubscribedRatio
         var subVideos: [Video] = []
         var discVideos: [Video] = []
 
-        for video in filterResult.candidates {
-            let isSubscribed = shared.channelsById[video.channelId]?.isSubscribed ?? false
-            if isSubscribed {
-                subVideos.append(video)
-            } else if pSubSetting < 1.0 {
-                discVideos.append(video)
+        if isDedicatedFeedChannel {
+            subVideos = filterResult.candidates
+        } else {
+            for video in filterResult.candidates {
+                let isSubscribed = shared.channelsById[video.channelId]?.isSubscribed ?? false
+                if isSubscribed {
+                    subVideos.append(video)
+                } else if pSubSetting < 1.0 {
+                    discVideos.append(video)
+                }
             }
         }
 
@@ -2009,7 +2086,9 @@ public actor EPGScheduler: EPGScheduling {
             channelsById: shared.channelsById,
             viewPriority: shared.settings.viewPriority,
             activeRecencyWindow: filterResult.effectiveRecencyWindow,
-            now: now
+            now: now,
+            personalization: shared.personalizationProfile,
+            personalizationStrength: shared.settings.personalizationStrength
         )
 
         func makePreSortedPool(_ videos: [Video]) -> [PreSortedCandidate] {
